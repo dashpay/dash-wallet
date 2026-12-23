@@ -61,6 +61,7 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntit
 import org.dashfoundation.dashsdk.wallet.ShieldedBalanceSource
 import org.dashfoundation.dashsdk.wallet.ShieldedLocalAccountBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
@@ -397,17 +398,23 @@ class ShieldedBalanceServiceTest {
             tipSend()
         }
 
-        /** Every transfer plan the service asked for: wallet id, account, amount. */
+        /** The kind and Core fee rate of every plan in [transferPlans]. */
+        val planKinds = java.util.Collections.synchronizedList(mutableListOf<Pair<ShieldedSpendKind, Int?>>())
+
+        /** Every plan the service asked for: wallet id, account, amount. */
         val transferPlans = java.util.Collections.synchronizedList(
             mutableListOf<Triple<ByteArray, Int, org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount>>()
         )
 
-        override suspend fun planShieldedTransfer(
+        override suspend fun planShieldedSpend(
             walletId: ByteArray,
             account: Int,
-            amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount
+            amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount,
+            kind: ShieldedSpendKind,
+            coreFeePerByte: Int?
         ): org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan {
             transferPlans += Triple(walletId, account, amount)
+            planKinds += kind to coreFeePerByte
             return sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000)
         }
 
@@ -614,22 +621,37 @@ class ShieldedBalanceServiceTest {
 
         // ── account-explicit writes (MO-1269) ──
 
+        /** The plan of every account-explicit spend, as the SDK gets it. */
+        val spentPlans = java.util.Collections.synchronizedList(
+            mutableListOf<org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan>()
+        )
+
         /** Every account-explicit write: "<call>@<account>". */
         val accountCalls = java.util.Collections.synchronizedList(mutableListOf<String>())
 
-        override suspend fun transferFromAccount(walletId: ByteArray, account: Int, recipientRaw43: ByteArray, amountCredits: Long) {
+        override suspend fun transferFromAccount(
+            walletId: ByteArray,
+            account: Int,
+            recipientRaw43: ByteArray,
+            plan: org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan
+        ) {
             broadcastCalls++
             accountCalls += "transfer@$account"
             lastRecipientRaw43 = recipientRaw43
-            lastAmountCredits = amountCredits
+            spentPlans += plan
             onTransfer()
         }
 
-        override suspend fun unshieldFromAccount(walletId: ByteArray, account: Int, toPlatformAddress: String, amountCredits: Long) {
+        override suspend fun unshieldFromAccount(
+            walletId: ByteArray,
+            account: Int,
+            toPlatformAddress: String,
+            plan: org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan
+        ) {
             broadcastCalls++
             accountCalls += "unshield@$account"
             lastPlatformTarget = toPlatformAddress
-            lastAmountCredits = amountCredits
+            spentPlans += plan
             onUnshield()
         }
 
@@ -637,23 +659,29 @@ class ShieldedBalanceServiceTest {
             walletId: ByteArray,
             account: Int,
             toCoreAddress: String,
-            amountCredits: Long,
-            coreFeePerByte: Int
+            plan: org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan
         ) {
             broadcastCalls++
             accountCalls += "withdraw@$account"
             lastCoreAddress = toCoreAddress
-            lastAmountCredits = amountCredits
-            lastCoreFeePerByte = coreFeePerByte
+            spentPlans += plan
             onWithdraw()
         }
 
-        override suspend fun identityTopUpFromAccount(walletId: ByteArray, account: Int, identityId: ByteArray, amountCredits: Long) {
+        override suspend fun identityTopUpFromAccount(
+            walletId: ByteArray,
+            account: Int,
+            identityId: ByteArray,
+            plan: org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan
+        ) {
             broadcastCalls++
             accountCalls += "topUp@$account"
             lastIdentityId = identityId
-            lastAmountCredits = amountCredits
+            spentPlans += plan
+            onIdentityTopUpFromAccount()
         }
+
+        var onIdentityTopUpFromAccount: () -> Unit = {}
 
         override suspend fun shieldIntoAccount(walletId: ByteArray, account: Int, amountCredits: Long) {
             broadcastCalls++
@@ -2537,23 +2565,23 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
-    fun planShieldedTransfer_runtimeNotReady_isNothingToPlan_andNeverBringsItUp() = runBlocking {
+    fun planShieldedSpend_runtimeNotReady_isNothingToPlan_andNeverBringsItUp() = runBlocking {
         val source = readySource()
         val service = service(source)
 
-        assertNull(service.planShieldedTransfer(ShieldedPaySource.SHIELDED, SdkSweepAll))
+        assertNull(service.planShieldedSpend(ShieldedPaySource.SHIELDED, SdkSweepAll))
         assertEquals("no bind from a plan", 0, source.bindCalls)
         assertEquals("no sync loop from a plan", 0, source.startCalls)
         assertTrue(source.transferPlans.isEmpty())
     }
 
     @Test
-    fun planShieldedTransfer_shielded_plansAccountZeroOfTheReadyWallet() = runBlocking {
+    fun planShieldedSpend_shielded_plansAccountZeroOfTheReadyWallet() = runBlocking {
         val source = readySource()
         val service = service(source)
         assertTrue(service.ensureShieldedReady())
 
-        val planned = service.planShieldedTransfer(ShieldedPaySource.SHIELDED, SdkSweepAll)
+        val planned = service.planShieldedSpend(ShieldedPaySource.SHIELDED, SdkSweepAll)
 
         assertEquals(walletIdHex, planned?.walletIdHex)
         assertEquals(0, planned?.account)
@@ -2564,41 +2592,41 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
-    fun planShieldedTransfer_identity_plansTheAccountTheSdkReportsForTheIdentity() = runBlocking {
+    fun planShieldedSpend_identity_plansTheAccountTheSdkReportsForTheIdentity() = runBlocking {
         val source = readySource()
         source.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT + 2, 9_000L) }
         val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
         assertTrue(service.ensureShieldedReady())
 
         val exact = org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount.Exact(5_000)
-        val planned = service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, exact)
+        val planned = service.planShieldedSpend(ShieldedPaySource.IDENTITY_SHIELDED, exact)
 
         assertEquals(IDENTITY_ACCOUNT + 2, planned?.account)
         assertEquals(IDENTITY_ACCOUNT + 2 to exact, source.transferPlans.single().let { it.second to it.third })
     }
 
     @Test
-    fun planShieldedTransfer_identity_withoutAnEstablishedAccount_isNothingToPlan() = runBlocking {
+    fun planShieldedSpend_identity_withoutAnEstablishedAccount_isNothingToPlan() = runBlocking {
         val source = readySource()
         val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
         assertTrue(service.ensureShieldedReady())
 
         // Not proved in this session: never a guessed account, and a plan proves nothing.
         source.identityBalance = { ShieldedIdentityBalance.Unverified }
-        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertNull(service.planShieldedSpend(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
         assertEquals(0, source.prepareAttempts.get())
         // Proved, but its ledger is not established: its notes may be incomplete.
         source.identityBalance = { ShieldedIdentityBalance.Unavailable(IDENTITY_ACCOUNT) }
-        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertNull(service.planShieldedSpend(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
         assertTrue(source.transferPlans.isEmpty())
 
         val noIdentity = service(readySource())
         assertTrue(noIdentity.ensureShieldedReady())
-        assertNull(noIdentity.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertNull(noIdentity.planShieldedSpend(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
     }
 
     @Test
-    fun planShieldedTransfer_identity_readsTheAccountFromTheRunningSdkOnly() = runBlocking {
+    fun planShieldedSpend_identity_readsTheAccountFromTheRunningSdkOnly() = runBlocking {
         val source = readySource()
         source.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000L) }
         val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
@@ -2606,7 +2634,7 @@ class ShieldedBalanceServiceTest {
 
         // The SDK stopped after the ready snapshot: nothing to plan from, and nothing started.
         source.sdkRunning = false
-        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertNull(service.planShieldedSpend(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
         assertEquals(1, source.runningIdentityReads.get())
         assertTrue(source.transferPlans.isEmpty())
     }
@@ -6816,51 +6844,176 @@ class ShieldedBalanceServiceTest {
     private fun identityService(source: FakeSource, progress: () -> ShadowSyncProgress = { ShadowSyncProgress.IDLE }) =
         service(source, progress = progress, ownIdentityId = { flowOf(ownIdentityBase58) })
 
+    /** A confirmed plan of 250 duffs into the own [to] balance, made on the bound wallet. */
+    private fun move(to: SendBalance, walletIdHex: String = this.walletIdHex): ShieldedSpendPlan.Planned {
+        useSdkWithdrawalCoreFeeRate()
+        return plannedMoveForTest(to, 250_000L, walletIdHex = walletIdHex)
+    }
+
+    /** Every move out of [from], each with its own plan. */
+    private suspend fun everySpend(
+        service: ShieldedBalanceService,
+        from: ShieldedPaySource,
+        walletIdHex: String = this.walletIdHex
+    ): List<SdkWriteResult<Unit>> = listOf(
+        service.transferBetweenOwnShieldedAccounts(from, move(SendBalance.SHIELDED, walletIdHex)),
+        service.withdrawOwnShieldedToCore(from, "yWithdrawTarget", move(SendBalance.CORE, walletIdHex)),
+        service.unshieldOwnShieldedToPlatform(from, move(SendBalance.PLATFORM, walletIdHex)),
+        service.topUpIdentityFromOwnShielded(from, identity32, move(SendBalance.IDENTITY, walletIdHex))
+    )
+
     @Test
-    fun identityShieldedMoves_useTheAccountTheSdkReportsForTheIdentity() = runBlocking {
+    fun ownShieldedMoves_spendExactlyTheConfirmedPlan_fromTheSourcesOwnAccount() = runBlocking {
+        val identityAccount = IDENTITY_ACCOUNT + 2
+        val sources = listOf(ShieldedPaySource.SHIELDED to 0, ShieldedPaySource.IDENTITY_SHIELDED to identityAccount)
+        for ((from, account) in sources) {
+            val source = identityReadySource(ShieldedIdentityBalance.Available(identityAccount, 9_000_000L))
+            val service = identityService(source)
+
+            for (result in everySpend(service, from)) assertTrue("$from $result", result is SdkWriteResult.Broadcast)
+
+            assertEquals(
+                listOf("transfer@$account", "withdraw@$account", "unshield@$account", "topUp@$account"),
+                source.accountCalls
+            )
+            // The SDK gets the very plans confirmed: a withdrawal's gross, fee rate and digest included.
+            assertEquals(
+                listOf(SendBalance.SHIELDED, SendBalance.CORE, SendBalance.PLATFORM, SendBalance.IDENTITY)
+                    .map { move(it).sdkPlan },
+                source.spentPlans
+            )
+            assertEquals("yWithdrawTarget", source.lastCoreAddress)
+            // To the other own account: account 0's default address, or the identity's prepared one.
+            val expected = if (from == ShieldedPaySource.SHIELDED) {
+                identityShieldedAddress
+            } else {
+                ByteArray(ORCHARD_RAW_ADDRESS_SIZE) { 3 }
+            }
+            assertArrayEquals(expected, source.lastRecipientRaw43)
+        }
+    }
+
+    @Test
+    fun ownShieldedMoves_aPlanThatNoLongerHolds_isNotBroadcast_onceAndNamed() = runBlocking {
+        for (from in ShieldedPaySource.entries) {
+            val source = identityReadySource(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000_000L))
+            val changed = { throw DashSdkError.PlatformWallet.ShieldedPlanChanged("moved") }
+            source.onTransfer = changed
+            source.onUnshield = changed
+            source.onWithdraw = changed
+            source.onIdentityTopUpFromAccount = changed
+            for (result in everySpend(identityService(source), from)) {
+                assertTrue("$from $result", result is SdkWriteResult.NotBroadcast)
+                assertEquals(REASON_SHIELDED_PLAN_CHANGED, (result as SdkWriteResult.NotBroadcast).reason)
+                assertEquals(NotSentReason.BALANCE_CHANGED, notSentReasonFor(result))
+            }
+            assertEquals("$from: one attempt each", 4, source.broadcastCalls)
+        }
+    }
+
+    @Test
+    fun ownShieldedMoves_anUnconfirmedSpend_isAmbiguous() = runBlocking {
+        val source = identityReadySource(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000_000L))
+        source.onUnshield = { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("maybe") }
+        val result = identityService(source)
+            .unshieldOwnShieldedToPlatform(ShieldedPaySource.SHIELDED, move(SendBalance.PLATFORM))
+        assertTrue("$result", result is SdkWriteResult.Ambiguous)
+        assertEquals(1, source.broadcastCalls)
+    }
+
+    @Test
+    fun ownShieldedMoves_aPlanOfAnotherKind_orOfAnotherWallet_reachesNoSdkCall() = runBlocking {
+        val source = identityReadySource(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000_000L))
+        val service = identityService(source)
+        for (from in ShieldedPaySource.entries) {
+            for (result in everySpend(service, from, walletIdHex = "cd".repeat(32))) {
+                assertTrue("$from $result", result is SdkWriteResult.NotBroadcast)
+            }
+            val unshield = move(SendBalance.PLATFORM)
+            val transfer = move(SendBalance.SHIELDED)
+            for (result in listOf(
+                service.transferBetweenOwnShieldedAccounts(from, unshield),
+                service.withdrawOwnShieldedToCore(from, "yWithdrawTarget", unshield),
+                service.unshieldOwnShieldedToPlatform(from, transfer),
+                service.topUpIdentityFromOwnShielded(from, identity32, transfer)
+            )) {
+                assertTrue("$from $result", result is SdkWriteResult.NotBroadcast)
+            }
+        }
+        assertEquals(0, source.broadcastCalls)
+        assertTrue("no destination held for a refused plan", service.heldSelfPaymentAddressHashes().isEmpty())
+    }
+
+    @Test
+    fun ownShieldedUnshield_holdsItsOwnPlatformDestination_whateverTheOutcome() = runBlocking {
+        for (from in ShieldedPaySource.entries) {
+            for (refused in listOf(false, true)) {
+                val balance = ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000_000L)
+                val source = identityReadySource(balance).apply {
+                    platformRows = listOf(
+                        FakeSource.Row("tdash1rowa", 0, hex20(0xA)),
+                        FakeSource.Row("tdash1rowb", 1, hex20(0xB))
+                    )
+                }
+                if (refused) source.onUnshield = { throw DashSdkError.PlatformWallet.ShieldedPlanChanged("moved") }
+                val service = identityService(source)
+                service.unshieldOwnShieldedToPlatform(from, move(SendBalance.PLATFORM))
+                // Never the advertised row, and never released.
+                assertEquals("tdash1rowb", source.lastPlatformTarget)
+                assertEquals(setOf(hex20(0xB)), service.heldSelfPaymentAddressHashes())
+                assertEquals("tdash1rowa", service.platformReceiveAddress())
+            }
+        }
+    }
+
+    @Test
+    fun planShieldedSpend_passesTheKindAndTheWithdrawalsCoreFeeRate() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+        service.planShieldedSpend(ShieldedPaySource.SHIELDED, SdkSweepAll)
+        service.planShieldedSpend(ShieldedPaySource.SHIELDED, SdkSweepAll, ShieldedSpendKind.Unshield)
+        service.planShieldedSpend(ShieldedPaySource.SHIELDED, SdkSweepAll, ShieldedSpendKind.Withdrawal, 144)
+        assertEquals(
+            listOf(
+                ShieldedSpendKind.Transfer to null,
+                ShieldedSpendKind.Unshield to null,
+                ShieldedSpendKind.Withdrawal to 144
+            ),
+            source.planKinds
+        )
+    }
+
+    @Test
+    fun identityShieldedMoves_intoIt_useTheAccountTheSdkReportsForTheIdentity() = runBlocking {
         val account = IDENTITY_ACCOUNT + 2
         val source = identityReadySource(ShieldedIdentityBalance.Available(account, 9_000_000L))
         val service = identityService(source)
         val amount = Dash(250)
-
-        assertTrue(service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.IDENTITY_SHIELDED, amount, walletIdHex) is SdkWriteResult.Broadcast)
-        // Out of the identity account into account 0's own default address.
-        assertArrayEquals(ByteArray(ORCHARD_RAW_ADDRESS_SIZE) { 3 }, source.lastRecipientRaw43)
-        assertTrue(service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.SHIELDED, amount, walletIdHex) is SdkWriteResult.Broadcast)
-        // Out of account 0 into the identity's prepared address.
-        assertArrayEquals(identityShieldedAddress, source.lastRecipientRaw43)
-        assertTrue(service.withdrawIdentityShieldedToCore("yWithdrawTarget", amount, walletIdHex) is SdkWriteResult.Broadcast)
-        assertTrue(service.topUpIdentityFromIdentityShielded(identity32, amount, walletIdHex) is SdkWriteResult.Broadcast)
         assertTrue(service.shieldFromCreditsToIdentityShielded(amount, walletIdHex) is SdkWriteResult.Broadcast)
-        assertTrue(service.shieldFromIdentityToIdentityShielded(identity32, amount, walletIdHex) is SdkWriteResult.Broadcast)
-        service.withIdentityShieldedUnshieldDestination(walletIdHex) { unshield ->
-            assertTrue(unshield(amount) is SdkWriteResult.Broadcast)
-        }
-        assertEquals(
-            listOf(
-                "transfer@$account", "transfer@0", "withdraw@$account", "topUp@$account",
-                "shield@$account", "shieldFromIdentity@$account", "unshield@$account"
-            ),
-            source.accountCalls
-        )
+        val fromIdentity = service.shieldFromIdentityToIdentityShielded(identity32, amount, walletIdHex)
+        assertTrue(fromIdentity is SdkWriteResult.Broadcast)
+        assertEquals(listOf("shield@$account", "shieldFromIdentity@$account"), source.accountCalls)
         assertEquals(250_000L, source.lastAmountCredits)
     }
 
     @Test
     fun identityShieldedMoves_withAnAccountNotProved_orNoIdentity_areNotBroadcast() = runBlocking {
-        suspend fun everyMove(service: ShieldedBalanceService): List<SdkWriteResult<*>> = listOf(
-            service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.IDENTITY_SHIELDED, Dash(250), walletIdHex),
-            service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.SHIELDED, Dash(250), walletIdHex),
-            service.withdrawIdentityShieldedToCore("yWithdrawTarget", Dash(250), walletIdHex),
-            service.topUpIdentityFromIdentityShielded(identity32, Dash(250), walletIdHex),
-            service.shieldFromCreditsToIdentityShielded(Dash(250), walletIdHex),
-            service.shieldFromIdentityToIdentityShielded(identity32, Dash(250), walletIdHex),
-            service.shieldFromWalletToIdentityShielded(Dash.COIN, walletIdHex),
-            service.withIdentityShieldedUnshieldDestination(walletIdHex) { unshield -> unshield(Dash(250)) }
-        )
+        suspend fun everyMove(service: ShieldedBalanceService): List<SdkWriteResult<*>> =
+            everySpend(service, ShieldedPaySource.IDENTITY_SHIELDED) + listOf(
+                service.transferBetweenOwnShieldedAccounts(
+                    ShieldedPaySource.SHIELDED, move(SendBalance.IDENTITY_SHIELDED)
+                ),
+                service.shieldFromCreditsToIdentityShielded(Dash(250), walletIdHex),
+                service.shieldFromIdentityToIdentityShielded(identity32, Dash(250), walletIdHex),
+                service.shieldFromWalletToIdentityShielded(Dash.COIN, walletIdHex)
+            )
         // Not proved in this session: never a guessed account, for a spend or a move into it.
         val unverified = identityReadySource(ShieldedIdentityBalance.Unverified)
-        for (result in everyMove(identityService(unverified))) assertTrue("$result", result is SdkWriteResult.NotBroadcast)
+        val unverifiedService = identityService(unverified)
+        for (result in everyMove(unverifiedService)) assertTrue("$result", result is SdkWriteResult.NotBroadcast)
+        // The paying account is proved before a destination is held.
+        assertTrue(unverifiedService.heldSelfPaymentAddressHashes().isEmpty())
         // The SDK not running: nothing to read the account from.
         val stopped = identityReadySource(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 1L)).apply { sdkRunning = false }
         for (result in everyMove(identityService(stopped))) assertTrue("$result", result is SdkWriteResult.NotBroadcast)
@@ -6881,11 +7034,16 @@ class ShieldedBalanceServiceTest {
         val source = identityReadySource(ShieldedIdentityBalance.Unavailable(IDENTITY_ACCOUNT))
         val service = identityService(source)
         // Spends select the account's notes: refused while its ledger is not established.
-        assertTrue(service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.IDENTITY_SHIELDED, Dash(250), walletIdHex) is SdkWriteResult.NotBroadcast)
-        assertTrue(service.topUpIdentityFromIdentityShielded(identity32, Dash(250), walletIdHex) is SdkWriteResult.NotBroadcast)
+        for (result in everySpend(service, ShieldedPaySource.IDENTITY_SHIELDED)) {
+            assertTrue("$result", result is SdkWriteResult.NotBroadcast)
+        }
         assertTrue(source.accountCalls.isEmpty())
         // A move into it only needs the proved account.
-        assertTrue(service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.SHIELDED, Dash(250), walletIdHex) is SdkWriteResult.Broadcast)
+        assertTrue(
+            service.transferBetweenOwnShieldedAccounts(
+                ShieldedPaySource.SHIELDED, move(SendBalance.IDENTITY_SHIELDED)
+            ) is SdkWriteResult.Broadcast
+        )
         assertTrue(service.shieldFromCreditsToIdentityShielded(Dash(250), walletIdHex) is SdkWriteResult.Broadcast)
         assertEquals(listOf("transfer@0", "shield@$IDENTITY_ACCOUNT"), source.accountCalls)
     }
@@ -6894,12 +7052,15 @@ class ShieldedBalanceServiceTest {
     fun identityShieldedMoves_otherWallet_orAnIdentityAddressThatIsAccountZerosOwn_areNotBroadcast() = runBlocking {
         val source = identityReadySource(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000_000L))
         val service = identityService(source)
-        val other = "cd".repeat(32)
-        assertTrue(service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.IDENTITY_SHIELDED, Dash(250), other) is SdkWriteResult.NotBroadcast)
-        assertTrue(service.shieldFromWalletToIdentityShielded(Dash.COIN, other) is SdkWriteResult.NotBroadcast)
+        val otherWallet = service.shieldFromWalletToIdentityShielded(Dash.COIN, "cd".repeat(32))
+        assertTrue(otherWallet is SdkWriteResult.NotBroadcast)
         // Account 0's address is never the identity's: a transfer into it would stay in account 0.
         source.defaultAddress = identityShieldedAddress
-        assertTrue(service.transferBetweenOwnShieldedAccounts(ShieldedPaySource.SHIELDED, Dash(250), walletIdHex) is SdkWriteResult.NotBroadcast)
+        assertTrue(
+            service.transferBetweenOwnShieldedAccounts(
+                ShieldedPaySource.SHIELDED, move(SendBalance.IDENTITY_SHIELDED)
+            ) is SdkWriteResult.NotBroadcast
+        )
         assertEquals(0, source.broadcastCalls)
     }
 

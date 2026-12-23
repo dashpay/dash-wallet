@@ -459,9 +459,10 @@ interface ShieldedBalanceService {
     ): ContactTipReview? = null
 
     /**
-     * Plan a shielded transfer of [amount] from [paySource]'s account on the bound wallet
-     * (`shieldedPlanSpend`, [org.dashfoundation.dashsdk.wallet.ShieldedSpendKind.Transfer]): the
-     * notes the SDK would select now and their exact fee (MO-1246). [ShieldedPaySource.SHIELDED]
+     * Plan a shielded spend of [amount] from [paySource]'s account on the bound wallet
+     * (`shieldedPlanSpend`): the notes the SDK would select now for a spend of [kind] and their
+     * exact fee (MO-1246). For a withdrawal [amount] is the gross one and [coreFeePerByte] (its
+     * Core fee rate) is needed; the SDK takes no rate for the other kinds. [ShieldedPaySource.SHIELDED]
      * is Orchard account [ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT];
      * [ShieldedPaySource.IDENTITY_SHIELDED] is the registered identity's own account as the SDK
      * reports it for that identity (`shieldedIdentityBalance`), the account a tip paid from the
@@ -470,10 +471,13 @@ interface ShieldedBalanceService {
      * or for [ShieldedPaySource.IDENTITY_SHIELDED] there is no registered identity, or its account
      * is not proved in this session or its ledger not established. Throws what the SDK throws.
      */
-    suspend fun planShieldedTransfer(
+    suspend fun planShieldedSpend(
         paySource: ShieldedPaySource,
-        amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount
-    ): PlannedShieldedTransfer? = null
+        amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount,
+        kind: org.dashfoundation.dashsdk.wallet.ShieldedSpendKind =
+            org.dashfoundation.dashsdk.wallet.ShieldedSpendKind.Transfer,
+        coreFeePerByte: Int? = null
+    ): PlannedShieldedSpend? = null
 
     /**
      * Send the private payment to a username the user confirmed (MO-1247): the SDK's plan-bound
@@ -1140,6 +1144,12 @@ interface ShieldedBalanceService {
     // [SdkWriteResult.NotBroadcast] with nothing submitted. Every write is pinned to
     // [expectedWalletIdHex] as the External Send's are, and blocks for the ~30s proof. The
     // defaults (fakes) send nothing.
+    //
+    // The moves OUT of a shielded balance (either one) take the [ShieldedSpendPlan.Planned] the
+    // user confirmed and run exactly it, on the wallet it was made on: the SDK spends the plan's
+    // own notes for its own amount and fee, or refuses with nothing reserved or sent
+    // ([REASON_SHIELDED_PLAN_CHANGED]). One attempt, never with another amount. A plan of another
+    // kind is a [SdkWriteResult.NotBroadcast].
 
     /**
      * A shielded transfer (Type 16) between the wallet's two own shielded accounts: from
@@ -1149,31 +1159,33 @@ interface ShieldedBalanceService {
      */
     suspend fun transferBetweenOwnShieldedAccounts(
         from: ShieldedPaySource,
-        amount: Dash,
-        expectedWalletIdHex: String
-    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
-
-    /** [withdrawToCoreExternal] from the Identity Shielded account's notes. */
-    suspend fun withdrawIdentityShieldedToCore(
-        addressBase58: String,
-        amount: Dash,
-        expectedWalletIdHex: String
+        plan: ShieldedSpendPlan.Planned
     ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
 
     /**
-     * [withSelfUnshieldDestination] from the Identity Shielded account's notes: every call in the
-     * scope unshields to ONE held own Platform destination, with the same hold and retry rules.
+     * Withdraw [plan] (Type 19) from [from]'s notes to the wallet's own Core address
+     * [addressBase58], at the plan's own Core fee rate.
      */
-    suspend fun <T> withIdentityShieldedUnshieldDestination(
-        expectedWalletIdHex: String,
-        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
-    ): T = block { SdkWriteResult.NotBroadcast("not supported") }
+    suspend fun withdrawOwnShieldedToCore(
+        from: ShieldedPaySource,
+        addressBase58: String,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
 
-    /** [topUpIdentityFromShielded] from the Identity Shielded account's notes. */
-    suspend fun topUpIdentityFromIdentityShielded(
+    /**
+     * Unshield [plan] (Type 17) from [from]'s notes to an own Platform address, picked and held as
+     * [unshieldToCredits]'s (never released).
+     */
+    suspend fun unshieldOwnShieldedToPlatform(
+        from: ShieldedPaySource,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /** Top up the identity [identityId] (32 bytes) with [plan] (Type 22) from [from]'s notes. */
+    suspend fun topUpIdentityFromOwnShielded(
+        from: ShieldedPaySource,
         identityId: ByteArray,
-        amount: Dash,
-        expectedWalletIdHex: String
+        plan: ShieldedSpendPlan.Planned
     ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
 
     /**

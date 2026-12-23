@@ -23,6 +23,9 @@ import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
+import de.schildbach.wallet.service.platform.sdk.dashToCredits
+import de.schildbach.wallet.service.platform.sdk.plannedMoveForTest
 import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -43,7 +46,15 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class InternalTransferExecutorTest {
 
-    private val request = InternalTransferRequest(SendBalance.SHIELDED, SendBalance.CORE, Dash.COIN, false, "wallet-a")
+    /** Out of a shielded balance: it carries the confirmed plan, which must reach the service. */
+    private val request = InternalTransferRequest(
+        SendBalance.SHIELDED,
+        SendBalance.PLATFORM,
+        Dash.COIN,
+        false,
+        "wallet-a",
+        plannedMoveForTest(SendBalance.PLATFORM, dashToCredits(Dash.COIN), walletIdHex = "wallet-a")
+    )
 
     private class FakeService : InternalTransferService {
         var gate: CompletableDeferred<ExternalSendResult>? = null
@@ -62,9 +73,10 @@ class InternalTransferExecutorTest {
             to: SendBalance,
             amount: Dash,
             isMax: Boolean,
-            expectedWalletIdHex: String?
+            expectedWalletIdHex: String?,
+            plan: ShieldedSpendPlan.Planned?
         ): ExternalSendResult {
-            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex)
+            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex, plan)
             return gate?.await() ?: result
         }
     }

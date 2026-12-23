@@ -107,6 +107,8 @@ internal fun notSentReasonFor(result: SdkWriteResult.NotBroadcast): NotSentReaso
     return when {
         // The top-up's own refusal, matched exactly (it carries no cause).
         result.reason == BELOW_IDENTITY_TOP_UP_MINIMUM_REASON -> NotSentReason.BELOW_TOP_UP_MINIMUM
+        // Only a plan-bound spend (the Internal Transfer's), matched exactly.
+        result.reason == REASON_SHIELDED_PLAN_CHANGED -> NotSentReason.BALANCE_CHANGED
         any(L1_PENDING_PAYMENT_UNPROTECTED_REASON, REASON_SHIELDED_IDENTITY_DEBIT_PENDING) ->
             NotSentReason.PAYMENT_STILL_CONFIRMING
         any(L1_SIGNER_LOCKED_REASON, REASON_PRE_BROADCAST_ASSET_LOCK_SIGNING) -> NotSentReason.SIGNER_LOCKED

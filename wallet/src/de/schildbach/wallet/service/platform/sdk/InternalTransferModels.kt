@@ -17,6 +17,8 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
+
 // Pure, host-testable model of the Advanced-mode "Internal Transfers" (MO-1125): moving
 // funds between the user's OWN balances. No native, no Android, no I/O.
 
@@ -112,6 +114,21 @@ internal fun needsIdentity(balance: SendBalance): Boolean =
  */
 internal fun asShieldedKind(balance: SendBalance): SendBalance =
     if (balance == SendBalance.IDENTITY_SHIELDED) SendBalance.SHIELDED else balance
+
+/** The shielded account a transfer out of [balance] spends from; null when it is not a shielded balance. */
+internal fun shieldedPaySourceOf(balance: SendBalance): ShieldedPaySource? = when (balance) {
+    SendBalance.SHIELDED -> ShieldedPaySource.SHIELDED
+    SendBalance.IDENTITY_SHIELDED -> ShieldedPaySource.IDENTITY_SHIELDED
+    SendBalance.CORE, SendBalance.PLATFORM, SendBalance.IDENTITY -> null
+}
+
+/** The shielded spend that moves money out of a shielded balance into the own [to] balance. */
+internal fun shieldedSpendKindFor(to: SendBalance): ShieldedSpendKind = when (to) {
+    SendBalance.CORE -> ShieldedSpendKind.Withdrawal
+    SendBalance.PLATFORM -> ShieldedSpendKind.Unshield
+    SendBalance.IDENTITY -> ShieldedSpendKind.IdentityTopUp
+    SendBalance.SHIELDED, SendBalance.IDENTITY_SHIELDED -> ShieldedSpendKind.Transfer
+}
 
 /** An ordered pair of own balances; [from] != [to] always. [toString] carries no amounts or ids. */
 data class InternalTransferPair(val from: SendBalance, val to: SendBalance) {

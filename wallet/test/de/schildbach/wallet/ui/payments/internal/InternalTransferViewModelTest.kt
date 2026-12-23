@@ -32,12 +32,22 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY_SHIELDED
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
+import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
+import de.schildbach.wallet.service.platform.sdk.dashToCredits
+import de.schildbach.wallet.service.platform.sdk.plannedMoveForTest
+import de.schildbach.wallet.service.platform.sdk.shieldedSpendKindFor
 import de.schildbach.wallet.service.platform.sdk.useSdkWithdrawalCoreFeeRate
+import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeCredits
 import de.schildbach.wallet.service.platform.sdk.withdrawalCoreFeeDuffs
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ConfirmNote
 import de.schildbach.wallet.ui.payments.send.ExternalSendInFlightMarker
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
+import de.schildbach.wallet.ui.payments.username.PlanKey
+import de.schildbach.wallet.ui.payments.username.PlanReading
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet_test.R
 import io.mockk.every
@@ -58,11 +68,14 @@ import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.ExchangeRatesProvider
+import org.dash.wallet.common.util.readRetryDelayMs
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -72,6 +85,9 @@ class InternalTransferViewModelTest {
 
     private companion object {
         const val WALLET_A = "wallet-a"
+
+        /** The fake planner's pool fee: 1 000 duffs. */
+        const val POOL_FEE_CREDITS = 1_000_000L
     }
 
     private val oneDash = Dash.COIN
@@ -116,10 +132,58 @@ class InternalTransferViewModelTest {
             to: SendBalance,
             amount: Dash,
             isMax: Boolean,
-            expectedWalletIdHex: String?
+            expectedWalletIdHex: String?,
+            plan: ShieldedSpendPlan.Planned?
         ): ExternalSendResult {
-            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex)
+            transfers += InternalTransferRequest(from, to, amount, isMax, expectedWalletIdHex, plan)
             return gate?.await() ?: result
+        }
+    }
+
+    /** One plan the form asked for. */
+    private data class Asked(
+        val source: ShieldedPaySource,
+        val amount: ShieldedSpendAmount,
+        val kind: ShieldedSpendKind
+    )
+
+    /**
+     * A fake planner over the balances of [service]: every plan costs [feeCredits] (and the Core
+     * fee to Core), and Max is the whole balance less that, or [maxCredits] when notes limit it.
+     */
+    private class FakePlanner(private val service: FakeService) : ShieldedSpendPlanner {
+        var feeCredits = POOL_FEE_CREDITS
+        var maxCredits: Long? = null
+        var walletId = WALLET_A
+        val asked = mutableListOf<Asked>()
+        val plans = mutableListOf<ShieldedSpendPlan.Planned>()
+
+        /** When it returns non-null, that is the answer (or it suspends: a plan being made). */
+        var answer: suspend (Asked) -> ShieldedSpendPlan? = { null }
+
+        override suspend fun plan(
+            source: ShieldedPaySource,
+            amount: ShieldedSpendAmount,
+            kind: ShieldedSpendKind
+        ): ShieldedSpendPlan {
+            val ask = Asked(source, amount, kind).also { asked += it }
+            answer(ask)?.let { return it }
+            val from = if (source == ShieldedPaySource.SHIELDED) SHIELDED else IDENTITY_SHIELDED
+            val balance = service.balances.getValue(from).value ?: return ShieldedSpendPlan.Unavailable
+            val coreFee = if (kind == ShieldedSpendKind.Withdrawal) withdrawalCoreFeeCredits() else 0L
+            val max = maxCredits ?: (dashToCredits(balance) - feeCredits - coreFee)
+            val recipient = when (amount) {
+                is ShieldedSpendAmount.Exact -> amount.credits
+                ShieldedSpendAmount.SweepAll -> max
+            }
+            if (recipient > max || max <= 0) return ShieldedSpendPlan.InsufficientFunds
+            val to = when (kind) {
+                ShieldedSpendKind.Transfer -> SHIELDED
+                ShieldedSpendKind.Unshield -> PLATFORM
+                ShieldedSpendKind.Withdrawal -> CORE
+                ShieldedSpendKind.IdentityTopUp -> IDENTITY
+            }
+            return plannedMoveForTest(to, recipient, feeCredits, walletId).also { plans += it }
         }
     }
 
@@ -135,6 +199,7 @@ class InternalTransferViewModelTest {
     }
 
     private val service = FakeService()
+    private val planner = FakePlanner(service)
     private val rate = MutableStateFlow<ExchangeRate?>(null)
     private val marker = FakeMarker()
     private lateinit var executor: InternalTransferExecutor
@@ -167,7 +232,7 @@ class InternalTransferViewModelTest {
             every { observeExchangeRate(any()) } returns rate
         }
         // The page on show, as the fragment reports when it resumes.
-        return InternalTransferViewModel(service, executor, walletUIConfig, rates, savedState)
+        return InternalTransferViewModel(service, executor, planner, walletUIConfig, rates, savedState)
             .also { it.onPageVisible(true) }
     }
 
@@ -176,6 +241,27 @@ class InternalTransferViewModelTest {
     }
 
     private val InternalTransferViewModel.state get() = uiState.value
+
+    /** The form on [from] → [to], both shielded balances holding 2 DASH. */
+    private fun shieldedViewModel(from: SendBalance, to: SendBalance): InternalTransferViewModel {
+        service.balances.getValue(SHIELDED).value = twoDash
+        service.balances.getValue(IDENTITY_SHIELDED).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.FROM)
+        viewModel.onBalancePicked(from)
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(to)
+        assertEquals(from to to, viewModel.state.from to viewModel.state.to)
+        return viewModel
+    }
+
+    /** What a transfer to [to] costs on top of the amount, by the fake planner's fee. */
+    private fun costOf(to: SendBalance, poolFeeCredits: Long = POOL_FEE_CREDITS): Dash =
+        Dash(poolFeeCredits / 1_000L + if (to == CORE) withdrawalCoreFeeDuffs() else 0L)
+
+    private val shieldedSourcePairs = listOf(SHIELDED, IDENTITY_SHIELDED).flatMap { from ->
+        (SendBalance.entries - from).map { to -> from to to }
+    }
 
     // ── pair ─────────────────────────────────────────────────────────────────
 
@@ -578,16 +664,17 @@ class InternalTransferViewModelTest {
     @Test
     fun `a Shielded to Core Max confirms the Max as received, and the Total is amount plus fee`() {
         service.balances.getValue(SHIELDED).value = twoDash
-        service.max[SHIELDED to CORE] = oneDash
+        planner.maxCredits = dashToCredits(oneDash)
         val fee = Dash(1000 + withdrawalCoreFeeDuffs())
-        service.fee = FeeEstimate(fee, exact = false)
         service.gate = CompletableDeferred()
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
         viewModel.onMaxClick()
         viewModel.onContinue()
         val confirm = requireNotNull(viewModel.state.confirm)
-        assertEquals(InternalTransferRequest(SHIELDED, CORE, oneDash, true, WALLET_A), confirm.request)
+        val request = InternalTransferRequest(SHIELDED, CORE, oneDash, true, WALLET_A, planner.plans.last())
+        assertEquals(request, confirm.request)
+        assertEquals(FeeEstimate(fee, exact = true), confirm.fee)
         // D-60S4-01: the Max is what the own Core balance receives; the fee (pool + Core fee)
         // is on top, so the Total is the whole shielded spend.
         assertEquals(oneDash, confirm.recipientAmount)
@@ -597,21 +684,22 @@ class InternalTransferViewModelTest {
         assertNull(confirm.copy(fee = null, feeLoading = false).total)
 
         assertTrue(viewModel.submit(confirm.request))
-        assertEquals(listOf(InternalTransferRequest(SHIELDED, CORE, oneDash, true, WALLET_A)), service.transfers)
+        assertEquals(listOf(request), service.transfers)
     }
 
     @Test
     fun `a typed Shielded to Core amount is received in full, with the fee on top`() {
         service.balances.getValue(SHIELDED).value = twoDash
-        service.max[SHIELDED to CORE] = twoDash - Dash(2000)
         val fee = Dash(1000 + withdrawalCoreFeeDuffs())
-        service.fee = FeeEstimate(fee, exact = false)
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
         viewModel.type("1")
         viewModel.onContinue()
         val confirm = requireNotNull(viewModel.state.confirm)
-        assertEquals(InternalTransferRequest(SHIELDED, CORE, oneDash, false, WALLET_A), confirm.request)
+        assertEquals(
+            InternalTransferRequest(SHIELDED, CORE, oneDash, false, WALLET_A, planner.plans.last()),
+            confirm.request
+        )
         assertEquals(oneDash, confirm.recipientAmount)
         assertEquals(oneDash + fee, confirm.total)
     }
@@ -619,7 +707,7 @@ class InternalTransferViewModelTest {
     @Test
     fun `a typed Shielded to Core amount and a Max share the Max bound`() {
         service.balances.getValue(SHIELDED).value = twoDash
-        service.max[SHIELDED to CORE] = oneDash
+        planner.maxCredits = dashToCredits(oneDash)
         val viewModel = buildViewModel()
         viewModel.onSwap() // Shielded → Core
         // The Max is net of the Core fee, so a typed amount may reach it.
@@ -1063,7 +1151,10 @@ class InternalTransferViewModelTest {
         viewModel.onContinue()
         val request = checkNotNull(viewModel.confirmedRequest())
         assertTrue(viewModel.submit(request))
-        assertEquals(listOf(InternalTransferRequest(IDENTITY_SHIELDED, SHIELDED, oneDash, false, WALLET_A)), service.transfers)
+        assertEquals(
+            InternalTransferRequest(IDENTITY_SHIELDED, SHIELDED, oneDash, false, WALLET_A, planner.plans.last()),
+            service.transfers.single()
+        )
 
         // As To: the swap makes it Shielded → Identity Shielded.
         viewModel.onResultAcknowledged()
@@ -1098,6 +1189,268 @@ class InternalTransferViewModelTest {
         assertEquals(CORE to IDENTITY_SHIELDED, viewModel.state.from to viewModel.state.to)
         service.hasIdentity.value = false
         assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+    }
+
+    // ── out of a shielded balance: the exact fee, Max and plan ───────────────
+
+    private fun InternalTransferViewModel.waitForNextPlan() {
+        mainDispatcher.scheduler.advanceTimeBy(readRetryDelayMs(0) + 1)
+        mainDispatcher.scheduler.runCurrent()
+    }
+
+    @Test
+    fun `every route out of a shielded balance shows its plan's exact fee and Max, and sends that plan`() {
+        for ((from, to) in shieldedSourcePairs) {
+            for (isMax in listOf(false, true)) {
+                val pair = "$from → $to (max=$isMax)"
+                service.transfers.clear()
+                val viewModel = shieldedViewModel(from, to)
+                val max = twoDash - costOf(to)
+                assertEquals(pair, max, viewModel.state.maxAvailable)
+                if (isMax) viewModel.onMaxClick() else viewModel.type("1")
+                val amount = if (isMax) max else oneDash
+                assertEquals(pair, amount, viewModel.state.amount)
+                assertTrue(pair, viewModel.state.canContinue)
+
+                viewModel.onContinue()
+                val confirm = requireNotNull(viewModel.state.confirm)
+                // Known when the sheet opens: exact, never "~" or loading.
+                assertEquals(pair, FeeEstimate(costOf(to), exact = true), confirm.fee)
+                assertFalse(pair, confirm.feeLoading)
+                assertEquals(pair, amount, confirm.recipientAmount)
+                assertEquals(pair, amount + costOf(to), confirm.total)
+                val plan = requireNotNull(confirm.request.plan)
+                assertSame(pair, viewModel.state.currentPlan, plan)
+                assertEquals(pair, shieldedSpendKindFor(to), plan.sdkPlan.kind)
+                assertEquals(pair, dashToCredits(amount + costOf(to)), plan.totalDebitedCredits)
+
+                assertTrue(pair, viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+                assertEquals(pair, amount, service.transfers.single().amount)
+                assertSame(pair, plan, service.transfers.single().plan)
+                viewModel.onResultAcknowledged()
+            }
+        }
+        assertEquals("no estimate is asked for", 0, service.feeReads)
+    }
+
+    @Test
+    fun `a plan that changed sends nothing more, and the new one needs its own confirmation`() {
+        for ((from, to) in shieldedSourcePairs) {
+            for (isMax in listOf(false, true)) {
+                val pair = "$from → $to (max=$isMax)"
+                service.transfers.clear()
+                planner.feeCredits = POOL_FEE_CREDITS
+                service.result = ExternalSendResult.NotSent(NotSentReason.BALANCE_CHANGED)
+                val viewModel = shieldedViewModel(from, to)
+                if (isMax) viewModel.onMaxClick() else viewModel.type("1")
+                viewModel.onContinue()
+                val first = requireNotNull(viewModel.confirmedRequest())
+                // The notes changed with the balance (so the form's key) the same: a dearer plan.
+                planner.feeCredits = 3 * POOL_FEE_CREDITS
+                assertTrue(pair, viewModel.submit(first))
+                assertEquals(pair, listOf(first), service.transfers)
+                assertEquals(pair, ExternalSendStatus.Done(service.result), viewModel.state.status)
+
+                viewModel.onResultAcknowledged()
+                assertEquals(pair, ExternalSendStatus.Idle, viewModel.state.status)
+                assertNull(pair, viewModel.state.confirm)
+                assertEquals("$pair: nothing sent by itself", 1, service.transfers.size)
+                // Back on the form with the new plan: a Max follows it, a typed amount stays.
+                val amount = if (isMax) twoDash - costOf(to, planner.feeCredits) else oneDash
+                assertEquals(pair, isMax, viewModel.state.isMax)
+                assertEquals(pair, amount, viewModel.state.amount)
+                assertEquals(pair, amount.toKeypadString(), viewModel.state.amountText)
+
+                service.result = ExternalSendResult.Sent(null)
+                viewModel.onContinue()
+                val newFee = FeeEstimate(costOf(to, planner.feeCredits), exact = true)
+                assertEquals(pair, newFee, viewModel.state.confirm?.fee)
+                val second = requireNotNull(viewModel.confirmedRequest())
+                assertTrue(pair, viewModel.submit(second))
+                assertEquals(pair, listOf(first, second), service.transfers)
+                assertEquals(pair, planner.feeCredits, second.plan?.feeCredits)
+                viewModel.onResultAcknowledged()
+            }
+        }
+    }
+
+    @Test
+    fun `with more notes than one transfer can spend, Max is what it can, and more is insufficient`() {
+        // 2 DASH in many notes: the largest legal sweep delivers 0.6.
+        planner.maxCredits = 60_000_000_000L
+        for ((from, to) in shieldedSourcePairs) {
+            // The SDK refuses a typed amount above it as too many notes: a failed plan.
+            planner.answer = { ask ->
+                val exact = ask.amount as? ShieldedSpendAmount.Exact
+                if (exact != null && exact.credits > 60_000_000_000L) ShieldedSpendPlan.Failed else null
+            }
+            val viewModel = shieldedViewModel(from, to)
+            assertEquals(Dash(60_000_000L), viewModel.state.maxAvailable)
+            viewModel.type("1")
+            assertEquals(AmountEntryProblem.InsufficientFunds, viewModel.state.amountProblem)
+            assertFalse(viewModel.state.canContinue)
+            viewModel.onContinue()
+            assertNull(viewModel.state.confirm)
+
+            viewModel.onMaxClick()
+            assertEquals(Dash(60_000_000L), viewModel.state.amount)
+            assertTrue(viewModel.state.canContinue)
+            viewModel.onContinue()
+            val confirm = requireNotNull(viewModel.state.confirm)
+            assertEquals(60_000_000_000L, confirm.request.plan?.recipientCredits)
+            assertEquals(Dash(60_000_000L) + costOf(to), confirm.total)
+        }
+    }
+
+    @Test
+    fun `an unavailable or failed plan blocks Continue and Max, and is asked again until it is known`() {
+        for (unknown in listOf(ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed)) {
+            for ((from, to) in shieldedSourcePairs) {
+                val pair = "$from → $to ($unknown)"
+                planner.answer = { unknown }
+                val viewModel = shieldedViewModel(from, to)
+                assertNull(pair, viewModel.state.maxAvailable)
+                assertTrue(pair, viewModel.state.feeUnavailable)
+                viewModel.onMaxClick()
+                assertFalse(pair, viewModel.state.isMax)
+                viewModel.type("1")
+                assertTrue(pair, viewModel.state.feeUnavailable)
+                assertFalse(pair, viewModel.state.canContinue)
+                viewModel.onContinue()
+                assertNull(pair, viewModel.state.confirm)
+
+                // The same balance and amount: only asking again can recover.
+                planner.answer = { null }
+                viewModel.waitForNextPlan()
+                assertFalse(pair, viewModel.state.feeUnavailable)
+                assertEquals(pair, twoDash - costOf(to), viewModel.state.maxAvailable)
+                assertTrue(pair, viewModel.state.canContinue)
+            }
+        }
+    }
+
+    @Test
+    fun `Continue waits for the plan of the amount on show, never the one of an earlier amount`() {
+        val viewModel = shieldedViewModel(SHIELDED, PLATFORM)
+        viewModel.type("1")
+        assertTrue(viewModel.state.canContinue)
+        val making = CompletableDeferred<ShieldedSpendPlan?>()
+        planner.answer = { ask -> if (ask.amount is ShieldedSpendAmount.Exact) making.await() else null }
+        viewModel.type(".5")
+        assertNull(viewModel.state.currentPlan)
+        assertFalse(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm)
+
+        making.complete(null)
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertEquals(150_000_000_000L, viewModel.state.confirm?.request?.plan?.recipientCredits)
+    }
+
+    @Test
+    fun `a pair change plans the new kind, and the old plan is not used for it`() {
+        val viewModel = shieldedViewModel(SHIELDED, PLATFORM)
+        viewModel.type("1")
+        planner.asked.clear()
+        planner.answer = { ShieldedSpendPlan.Unavailable }
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(IDENTITY)
+        assertFalse(viewModel.state.canContinue)
+        assertEquals(setOf(ShieldedSpendKind.IdentityTopUp), planner.asked.map { it.kind }.toSet())
+        assertEquals(setOf(ShieldedPaySource.SHIELDED), planner.asked.map { it.source }.toSet())
+    }
+
+    @Test
+    fun `an amount its fee does not fit is insufficient, though the balance covers it`() {
+        val viewModel = shieldedViewModel(SHIELDED, IDENTITY)
+        viewModel.type("2")
+        assertEquals(AmountEntryProblem.InsufficientFunds, viewModel.state.amountProblem)
+        assertFalse(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `a plan the balance no longer covers is refused at Confirm, one it covers is sent as confirmed`() {
+        val viewModel = shieldedViewModel(SHIELDED, PLATFORM)
+        viewModel.type("1")
+        viewModel.onContinue()
+        val request = requireNotNull(viewModel.confirmedRequest())
+        // Covers the amount but not the plan's fee.
+        service.balances.getValue(SHIELDED).value = oneDash
+        assertFalse(viewModel.submit(request))
+        assertNull(viewModel.state.confirm)
+        assertTrue(viewModel.state.confirmRefused)
+        assertTrue(service.transfers.isEmpty())
+
+        service.balances.getValue(SHIELDED).value = twoDash
+        viewModel.onContinue()
+        val next = requireNotNull(viewModel.confirmedRequest())
+        // The live plan moves on with the balance; what was confirmed is what is sent (the SDK
+        // refuses it if its notes are gone).
+        planner.feeCredits = 2 * POOL_FEE_CREDITS
+        service.balances.getValue(SHIELDED).value = oneDash + Dash(500_000)
+        assertTrue(viewModel.submit(next))
+        assertSame(next.plan, service.transfers.single().plan)
+    }
+
+    @Test
+    fun `a plan made on another wallet than the bound one is refused, and planned again`() {
+        planner.walletId = "wallet-b"
+        val viewModel = shieldedViewModel(SHIELDED, CORE)
+        viewModel.type("1")
+        viewModel.onContinue()
+        assertEquals("wallet-b", viewModel.state.confirm?.request?.expectedWalletIdHex)
+        planner.walletId = WALLET_A
+        assertNull(viewModel.confirmedRequest())
+        assertTrue(viewModel.state.confirmRefused)
+        viewModel.onContinue()
+        assertEquals(WALLET_A, viewModel.confirmedRequest()?.expectedWalletIdHex)
+        assertTrue(service.transfers.isEmpty())
+    }
+
+    @Test
+    fun `a Max follows its plan as the balance changes, and a key edits the amount on show`() {
+        val viewModel = shieldedViewModel(IDENTITY_SHIELDED, SHIELDED)
+        viewModel.onMaxClick()
+        service.balances.getValue(IDENTITY_SHIELDED).value = oneDash
+        assertTrue(viewModel.state.isMax)
+        assertEquals(oneDash - costOf(SHIELDED), viewModel.state.amount)
+        assertEquals("0.99999", viewModel.state.amountText)
+        assertTrue(viewModel.state.canContinue)
+
+        // A key that changes nothing keeps the Max; one that does edits its digits.
+        viewModel.onKeyInput(".")
+        assertTrue(viewModel.state.isMax)
+        viewModel.onKeyInput("back")
+        assertFalse(viewModel.state.isMax)
+        assertEquals("0.9999", viewModel.state.amountText)
+        assertEquals(Dash(99_990_000L), viewModel.state.amount)
+        assertTrue(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `a Max of a shielded balance that went away is no amount of the default pair`() {
+        service.balances.getValue(CORE).value = twoDash
+        val viewModel = shieldedViewModel(IDENTITY_SHIELDED, SHIELDED)
+        viewModel.onMaxClick()
+        service.hasIdentity.value = false
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+        assertFalse(viewModel.state.isMax)
+        assertEquals("0", viewModel.state.amountText)
+        assertEquals(Dash.ZERO, viewModel.state.amount)
+    }
+
+    @Test
+    fun `a pair not out of a shielded balance plans nothing`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onMaxClick()
+        assertFalse(viewModel.state.isPlanned)
+        assertTrue(viewModel.state.canContinue)
+        viewModel.onContinue()
+        assertNull(viewModel.state.confirm?.request?.plan)
+        assertTrue(planner.asked.isEmpty())
     }
 
     // ── rate changes ─────────────────────────────────────────────────────────
@@ -1339,7 +1692,10 @@ class InternalTransferViewModelTest {
 
     // ── amount entry: insufficient funds and the pair minimums ───────────────
 
-    /** The form for [from] → [to] with [amount] entered, a 2 DASH From balance and a 1 DASH Max. */
+    /**
+     * The form for [from] → [to] with [amount] entered, a 2 DASH From balance and a 1 DASH Max; out
+     * of a shielded balance both come with their plans.
+     */
     private fun amountState(from: SendBalance, to: SendBalance, amount: Dash, isMax: Boolean = false) =
         InternalTransferUIState(
             from = from,
@@ -1351,7 +1707,16 @@ class InternalTransferViewModelTest {
             maxAmount = if (isMax) amount else null,
             balance = twoDash,
             maxSendable = if (isMax) amount else oneDash
-        )
+        ).let { state ->
+            if (!state.isPlanned) return@let state
+            fun reading(key: PlanKey?, delivers: Dash) = key?.let {
+                PlanReading(it, plannedMoveForTest(to, dashToCredits(delivers), walletIdHex = WALLET_A))
+            }
+            state.copy(
+                amountPlan = reading(state.amountPlanKey, amount),
+                maxPlan = reading(state.maxPlanKey, if (isMax) amount else oneDash)
+            )
+        }
 
     private fun assertBelowMinimum(state: InternalTransferUIState, minimum: Long) {
         assertEquals(InternalTransferSupport.SUPPORTED, state.support)

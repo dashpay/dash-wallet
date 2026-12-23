@@ -27,6 +27,7 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onStart
@@ -63,7 +64,6 @@ class DashSdkInternalTransferSourceTest {
         every { observeIdentityShieldedBalance() } answers {
             identityBalance.onStart { emit(IdentityShieldedBalance.Unknown) }
         }
-        coEvery { estimateShieldedFeeCredits(any()) } returns 1_000_000L
     }
     private val external = mockk<ExternalSendService> {
         // The External Send's own predicate, which follows the creation workflow.
@@ -80,8 +80,6 @@ class DashSdkInternalTransferSourceTest {
     private fun service() = InternalTransferServiceImpl(
         external, source(), Dispatchers.Unconfined, retryDelayMs = { 0L }, fundingSelection = FundingSelectionLock()
     )
-
-    private suspend fun maxNow(): Dash? = service().maxSendable(SendBalance.IDENTITY_SHIELDED, SendBalance.SHIELDED)
 
     @Test
     fun aKnownBalance_isNotOfferedWhileASpendReconciles_thenReadAgain() = runBlocking {
@@ -103,20 +101,10 @@ class DashSdkInternalTransferSourceTest {
     }
 
     @Test
-    fun aReconciliationRestoredFromItsMarker_offersNothing_norItsMax() = runBlocking {
+    fun aReconciliationRestoredFromItsMarker_offersNothing() = runBlocking {
         reconciling.value = true
         assertEquals(IdentityShieldedBalance.Unknown, source().observeIdentityShieldedBalance().first())
         assertNull(service().observeBalance(SendBalance.IDENTITY_SHIELDED).first())
-
-        // The Max waits for the settled balance, never the one on file.
-        var max: Dash? = null
-        val job = launch(Dispatchers.Unconfined) { max = maxNow() }
-        assertNull(max)
-        assertTrue(job.isActive)
-        identityBalance.value = IdentityShieldedBalance.Known(Dash(5_000))
-        reconciling.value = false
-        job.join()
-        assertEquals(Dash(4_000), max)
     }
 
     @Test
@@ -127,7 +115,7 @@ class DashSdkInternalTransferSourceTest {
             assertEquals("$notReady", IdentityShieldedBalance.Unknown, source().observeIdentityShieldedBalance().first())
         }
         status.value = ShieldedSyncStatus.READY
-        assertEquals(Dash(Dash.COIN.duffs - 1_000), maxNow())
+        assertEquals(Dash.COIN, service().observeBalance(SendBalance.IDENTITY_SHIELDED).filterNotNull().first())
     }
 
     @Test

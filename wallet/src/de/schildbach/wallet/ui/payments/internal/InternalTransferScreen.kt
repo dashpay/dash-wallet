@@ -222,8 +222,8 @@ private fun AmountPage(uiState: InternalTransferUIState, actions: InternalTransf
         } else {
             null
         },
-        // Max is offered only when the service knows the max sendable (balance minus fee).
-        onMaxClick = if (uiState.maxSendable != null) actions.onMaxClick else null,
+        // Max is offered only when the max sendable (balance minus fee) is known.
+        onMaxClick = if (uiState.maxAvailable != null) actions.onMaxClick else null,
         belowAmount = {
             // Figma 40202:15318: 20dp between the amount row and the cards group.
             Spacer(modifier = Modifier.height(20.dp))
@@ -409,8 +409,9 @@ private fun DirectionRow(
 }
 
 /**
- * Under the cards: why the pair cannot be transferred, a refused Confirm, or why the amount
- * blocks Continue ("Insufficient funds" (AC7) or below the pair's minimum, [AmountProblemText]).
+ * Under the cards: why the pair cannot be transferred, a refused Confirm, why the amount
+ * blocks Continue ("Insufficient funds" (AC7) or below the pair's minimum, [AmountProblemText]), or
+ * that the fee of a transfer out of a shielded balance is not known yet.
  */
 @Composable
 private fun PairStatus(uiState: InternalTransferUIState) {
@@ -420,6 +421,8 @@ private fun PairStatus(uiState: InternalTransferUIState) {
             StatusText(stringResource(R.string.internal_transfer_unavailable), colors.textSecondary)
         uiState.confirmRefused ->
             StatusText(stringResource(R.string.internal_transfer_confirm_refused), colors.red)
+        uiState.amountProblem == null && uiState.feeUnavailable ->
+            StatusText(stringResource(R.string.username_pay_problem_fee_unavailable), colors.textSecondary)
         else -> AmountProblemText(uiState.amountProblem)
     }
 }

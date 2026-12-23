@@ -22,8 +22,10 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY_SHIELDED
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -221,5 +223,22 @@ class InternalTransferModelsTest {
         assertEquals(SHIELDED, asShieldedKind(IDENTITY_SHIELDED))
         assertEquals(CORE, asShieldedKind(CORE))
         assertEquals(ShieldedFeeKind.TRANSFER, shieldedFeeKindFor(IDENTITY_SHIELDED))
+    }
+
+    @Test
+    fun `out of a shielded balance the plan is of the source's account and the destination's kind of spend`() {
+        assertEquals(ShieldedPaySource.SHIELDED, shieldedPaySourceOf(SHIELDED))
+        assertEquals(ShieldedPaySource.IDENTITY_SHIELDED, shieldedPaySourceOf(IDENTITY_SHIELDED))
+        for (from in listOf(CORE, PLATFORM, IDENTITY)) assertNull(shieldedPaySourceOf(from))
+        assertEquals(
+            mapOf(
+                CORE to ShieldedSpendKind.Withdrawal,
+                SHIELDED to ShieldedSpendKind.Transfer,
+                IDENTITY_SHIELDED to ShieldedSpendKind.Transfer,
+                PLATFORM to ShieldedSpendKind.Unshield,
+                IDENTITY to ShieldedSpendKind.IdentityTopUp
+            ),
+            SendBalance.entries.associateWith(::shieldedSpendKindFor)
+        )
     }
 }

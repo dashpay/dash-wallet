@@ -22,7 +22,6 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.payments.FundingSelectionLock
 import de.schildbach.wallet.payments.SubmissionMark
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import de.schildbach.wallet.ui.shielded.shieldedMaxFeeAdjustment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +36,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.common.util.retryReadErrors
@@ -105,15 +103,33 @@ internal interface InternalTransferSource {
     /** [ShieldedBalanceService.shieldFromIdentity]: the Type 21 self-shield from [identityId]. */
     suspend fun shieldFromIdentity(identityId: ByteArray, amount: Dash, walletIdHex: String): SdkWriteResult<Unit>
 
-    /**
-     * [ShieldedBalanceService.withSelfUnshieldDestination]: runs [block] with an `unshield`
-     * pinned to [walletIdHex] whose calls all credit one held own Platform destination, so a
-     * Max's fee-adjusted retry reuses the first attempt's row instead of holding another.
-     */
-    suspend fun <T> withSelfUnshieldDestination(
-        walletIdHex: String,
-        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
-    ): T
+    // ── Out of a shielded balance: [ShieldedBalanceService]'s plan-bound moves ──
+
+    /** [ShieldedBalanceService.transferBetweenOwnShieldedAccounts]. */
+    suspend fun transferBetweenOwnShieldedAccounts(
+        from: ShieldedPaySource,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit>
+
+    /** [ShieldedBalanceService.withdrawOwnShieldedToCore]. */
+    suspend fun withdrawOwnShieldedToCore(
+        from: ShieldedPaySource,
+        address: String,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit>
+
+    /** [ShieldedBalanceService.unshieldOwnShieldedToPlatform]. */
+    suspend fun unshieldOwnShieldedToPlatform(
+        from: ShieldedPaySource,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit>
+
+    /** [ShieldedBalanceService.topUpIdentityFromOwnShielded]. */
+    suspend fun topUpIdentityFromOwnShielded(
+        from: ShieldedPaySource,
+        identityId: ByteArray,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit>
 
     // ── Identity Shielded (MO-1269): [ShieldedBalanceService]'s Identity Shielded moves ──
 
@@ -124,29 +140,6 @@ internal interface InternalTransferSource {
      * ([shieldedBalanceSettled], the Shielded balance's rule).
      */
     fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance>
-
-    /** [ShieldedBalanceService.transferBetweenOwnShieldedAccounts]. */
-    suspend fun transferBetweenOwnShieldedAccounts(
-        from: ShieldedPaySource,
-        amount: Dash,
-        walletIdHex: String
-    ): SdkWriteResult<Unit>
-
-    /** [ShieldedBalanceService.withdrawIdentityShieldedToCore]. */
-    suspend fun withdrawIdentityShieldedToCore(address: String, amount: Dash, walletIdHex: String): SdkWriteResult<Unit>
-
-    /** [ShieldedBalanceService.withIdentityShieldedUnshieldDestination]. */
-    suspend fun <T> withIdentityShieldedUnshieldDestination(
-        walletIdHex: String,
-        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
-    ): T
-
-    /** [ShieldedBalanceService.topUpIdentityFromIdentityShielded]. */
-    suspend fun topUpIdentityFromIdentityShielded(
-        identityId: ByteArray,
-        amount: Dash,
-        walletIdHex: String
-    ): SdkWriteResult<Unit>
 
     /** [ShieldedBalanceService.shieldFromWalletToIdentityShielded]. */
     suspend fun shieldFromWalletToIdentityShielded(
@@ -215,11 +208,6 @@ internal class DashSdkInternalTransferSource(
     override suspend fun shieldFromIdentity(identityId: ByteArray, amount: Dash, walletIdHex: String) =
         shieldedBalanceService.shieldFromIdentity(identityId, amount, walletIdHex)
 
-    override suspend fun <T> withSelfUnshieldDestination(
-        walletIdHex: String,
-        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
-    ): T = shieldedBalanceService.withSelfUnshieldDestination(walletIdHex, block)
-
     // Observed anew each time the balance settles: the account is read again after a spend, so
     // the amount read before it is never offered.
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -236,19 +224,23 @@ internal class DashSdkInternalTransferSource(
             }
         }
 
-    override suspend fun transferBetweenOwnShieldedAccounts(from: ShieldedPaySource, amount: Dash, walletIdHex: String) =
-        shieldedBalanceService.transferBetweenOwnShieldedAccounts(from, amount, walletIdHex)
+    override suspend fun transferBetweenOwnShieldedAccounts(from: ShieldedPaySource, plan: ShieldedSpendPlan.Planned) =
+        shieldedBalanceService.transferBetweenOwnShieldedAccounts(from, plan)
 
-    override suspend fun withdrawIdentityShieldedToCore(address: String, amount: Dash, walletIdHex: String) =
-        shieldedBalanceService.withdrawIdentityShieldedToCore(address, amount, walletIdHex)
+    override suspend fun withdrawOwnShieldedToCore(
+        from: ShieldedPaySource,
+        address: String,
+        plan: ShieldedSpendPlan.Planned
+    ) = shieldedBalanceService.withdrawOwnShieldedToCore(from, address, plan)
 
-    override suspend fun <T> withIdentityShieldedUnshieldDestination(
-        walletIdHex: String,
-        block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
-    ): T = shieldedBalanceService.withIdentityShieldedUnshieldDestination(walletIdHex, block)
+    override suspend fun unshieldOwnShieldedToPlatform(from: ShieldedPaySource, plan: ShieldedSpendPlan.Planned) =
+        shieldedBalanceService.unshieldOwnShieldedToPlatform(from, plan)
 
-    override suspend fun topUpIdentityFromIdentityShielded(identityId: ByteArray, amount: Dash, walletIdHex: String) =
-        shieldedBalanceService.topUpIdentityFromIdentityShielded(identityId, amount, walletIdHex)
+    override suspend fun topUpIdentityFromOwnShielded(
+        from: ShieldedPaySource,
+        identityId: ByteArray,
+        plan: ShieldedSpendPlan.Planned
+    ) = shieldedBalanceService.topUpIdentityFromOwnShielded(from, identityId, plan)
 
     override suspend fun shieldFromWalletToIdentityShielded(amount: Dash, walletIdHex: String) =
         shieldedBalanceService.shieldFromWalletToIdentityShielded(amount, walletIdHex)
@@ -265,21 +257,30 @@ internal class DashSdkInternalTransferSource(
  * [ExternalSendService.send] to the resolved OWN destination (that route's gating, pinning and
  * classification apply unchanged) or one of [ShieldedBalanceService]'s pinned self routes.
  *
+ * Out of a shielded balance (Shielded or Identity Shielded), every route runs exactly the
+ * [ShieldedSpendPlan.Planned] the user confirmed ([spendShielded]): one attempt, with the plan's own
+ * notes, amount and fee. A plan that no longer holds sends nothing
+ * ([NotSentReason.BALANCE_CHANGED]); no route tries another amount after the confirmation.
+ *
  * Routes (all 12 pairs of [internalTransferSupport]):
  * - Core → Shielded: [ShieldedBalanceService.shieldFromWallet] (pinned) of `amount + pool fee`
  *   ([shieldPoolFeeDuffs]), so the own shielded balance receives the confirmed amount (the
  *   External Send's Core → Shielded convention). A lock that went out with the shield still
  *   pending is [ExternalSendResult.CompletesAutomatically].
- * - Core → Identity, Shielded → Identity, Platform → Identity: [ExternalSendService.send] to
+ * - Core → Identity, Platform → Identity: [ExternalSendService.send] to
  *   the user's own identity id, only when the confirmed wallet manages it (not watched-only);
  *   otherwise Not sent, never the External Send's top-up of someone else's identity.
- * - Shielded → Core, Platform → Core, Identity → Core: [ExternalSendService.send] to the
+ * - Platform → Core, Identity → Core: [ExternalSendService.send] to the
  *   UNADVERTISED Core address ([InternalTransferSource.unadvertisedCoreAddress]); unavailable =
  *   Not sent. Platform → Core is the External Send's partial withdrawal: [amount] is the gross
  *   withdrawal (the asset unlock's Core fee comes out of it) and one below the withdrawal
  *   minimum is refused there before anything is signed.
- * - Shielded → Platform: [ShieldedBalanceService.withSelfUnshieldDestination] (pinned; own Platform address),
- *   with the shielded Max fee retry.
+ * - Shielded → Core: [ShieldedBalanceService.withdrawOwnShieldedToCore] to the same unadvertised
+ *   Core address.
+ * - Shielded → Platform: [ShieldedBalanceService.unshieldOwnShieldedToPlatform], to a held own
+ *   Platform address.
+ * - Shielded → Identity: [ShieldedBalanceService.topUpIdentityFromOwnShielded] of the user's own
+ *   managed identity.
  * - Platform → Shielded: [ShieldedBalanceService.shieldFromCredits] (pinned).
  * - Identity → Shielded: [ShieldedBalanceService.shieldFromIdentity] (pinned), the Type 21
  *   self-shield (`shieldedShieldFromIdentity`) from the user's own identity, which must be one
@@ -301,13 +302,13 @@ internal class DashSdkInternalTransferSource(
  * - Core → Identity Shielded: [ShieldedBalanceService.shieldFromWalletToIdentityShielded] of
  *   `amount + pool fee`, as Core → Shielded.
  * - Shielded ↔ Identity Shielded: [ShieldedBalanceService.transferBetweenOwnShieldedAccounts],
- *   a shielded transfer that never leaves the pool, with the shielded Max fee retry.
+ *   a shielded transfer that never leaves the pool.
  * - Platform → Identity Shielded: [ShieldedBalanceService.shieldFromCreditsToIdentityShielded].
  * - Identity → Identity Shielded: [ShieldedBalanceService.shieldFromIdentityToIdentityShielded]
  *   from the user's own managed identity (fee metered by Rust: no estimate, no Max).
  * - Identity Shielded → Core / Platform / Identity: the Shielded source's routes from the
  *   identity account's notes, to the same own destinations (the unadvertised Core address, a
- *   held own Platform address, the user's own managed identity), with the shielded Max fee retry.
+ *   held own Platform address, the user's own managed identity).
  *
  * Funds safety, in order, for every [transfer]: single-flight; positive amount; the pair matrix;
  * cutover committed and (for a shielded leg) the shielded flag, error-preserving; the wallet
@@ -316,9 +317,8 @@ internal class DashSdkInternalTransferSource(
  * NotBroadcast → Not sent, Ambiguous or anything unclassified → may have gone through.
  *
  * Reset Wallet: the delegated routes hold the wallet-wipe barrier inside
- * [ExternalSendService.send]; the self routes this class submits itself (Core → Shielded,
- * Shielded → Platform, Platform → Shielded, Identity → Shielded and every Identity Shielded
- * route) hold it here ([submitUnderWipeBarrier]), with the final wallet re-check inside the hold.
+ * [ExternalSendService.send]; the self routes this class submits itself (every route out of or
+ * into a shielded balance) hold it here ([submitUnderWipeBarrier]), with the final wallet re-check inside the hold.
  */
 @Singleton
 class InternalTransferServiceImpl internal constructor(
@@ -388,49 +388,31 @@ class InternalTransferServiceImpl internal constructor(
      * Every supported pair's figure depends only on the pair, so the External Send's per-pair
      * estimate applies ([ExternalSendService.estimateFee]): Core → Shielded the shield
      * pool fee (on top), Core → Platform the L1 lock reserve plus the Platform-fee margin (on
-     * top), Core → Identity the L1 lock reserve (on top), Shielded → * the flat single-note pool
-     * fee, Platform → * and Identity → Core / Platform the iOS wallet's approximate figures (Rust
+     * top), Core → Identity the L1 lock reserve (on top), Platform → * and Identity → Core /
+     * Platform the iOS wallet's approximate figures (Rust
      * meters the real fee at execution; Platform / Identity → Core add the asset unlock's Core
      * fee, withdrawn on top). Identity → Shielded is this class's own self route (no
-     * External Send pair), so null here.
+     * External Send pair), so null here. Out of a shielded balance the flat single-note fee is not
+     * what several notes cost: the confirmed plan carries the exact fee, and there is no estimate.
      */
     override suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate? =
-        if (from != to && !isIdentitySelfShield(from, to)) {
-            // Identity Shielded pays and receives as Shielded does: the same flat pool fees, from
-            // or into another own account ([asShieldedKind]). Shielded ↔ Identity Shielded is a
-            // shielded transfer.
-            externalSendService.estimateFee(asShieldedKind(from), asShieldedKind(to))
+        if (from != to && !isShieldedBalance(from) && !isIdentitySelfShield(from, to)) {
+            // Identity Shielded receives as Shielded does: the same flat pool fees ([asShieldedKind]).
+            externalSendService.estimateFee(from, asShieldedKind(to))
         } else {
             null
         }
 
     /**
-     * [ExternalSendService.maxSendable] for two different balances (null for metered pairs). From
-     * Identity Shielded: its known balance less the pool fee of the spend, as the Shielded source
-     * computes it ([shieldedMaxSendable]); null while the balance or the fee is unknown.
+     * [ExternalSendService.maxSendable] for two different balances (null for metered pairs, and out
+     * of a shielded balance, whose Max is its sweep plan's).
      */
-    override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? = when {
-        from == to || isIdentitySelfShield(from, to) -> null
-        from == SendBalance.IDENTITY_SHIELDED -> identityShieldedMaxSendable(asShieldedKind(to))
-        else -> externalSendService.maxSendable(from, asShieldedKind(to))
-    }
-
-    private suspend fun identityShieldedMaxSendable(destinationKind: SendBalance): Dash? = try {
-        // The first emission of a fresh read is Unknown: wait, bounded, for the SDK's answer.
-        val read = withTimeoutOrNull(IDENTITY_SHIELDED_READ_TIMEOUT_MS) {
-            source.observeIdentityShieldedBalance().first { it != IdentityShieldedBalance.Unknown }
+    override suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash? =
+        if (from == to || isShieldedBalance(from) || isIdentitySelfShield(from, to)) {
+            null
+        } else {
+            externalSendService.maxSendable(from, asShieldedKind(to))
         }
-        val balance = (read as? IdentityShieldedBalance.Known)?.balance
-        val feeCredits = balance?.let {
-            withContext(ioDispatcher) { source.shieldedFeeCredits(shieldedFeeKindFor(destinationKind)) }
-        }
-        if (balance == null || feeCredits == null) null else shieldedMaxSendable(balance, feeCredits, destinationKind)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        log.warn("internal transfer: identity shielded max unknown ({})", safeErrorSummary(e))
-        null
-    }
 
     /**
      * [ExternalSendService.coreTopUpRoute] for the user's own identity, the one a Core → Identity
@@ -457,14 +439,15 @@ class InternalTransferServiceImpl internal constructor(
         to: SendBalance,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        plan: ShieldedSpendPlan.Planned?
     ): ExternalSendResult {
         if (!inFlight.compareAndSet(false, true)) {
             log.warn("internal transfer refused: another internal transfer is in progress")
             return ExternalSendResult.NotSent(NotSentReason.IN_PROGRESS)
         }
         return try {
-            withContext(ioDispatcher) { transferInner(from, to, amount, isMax, expectedWalletIdHex) }
+            withContext(ioDispatcher) { transferInner(from, to, amount, isMax, expectedWalletIdHex, plan) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -477,12 +460,14 @@ class InternalTransferServiceImpl internal constructor(
         }
     }
 
+    @Suppress("LongParameterList")
     private suspend fun transferInner(
         from: SendBalance,
         to: SendBalance,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        plan: ShieldedSpendPlan.Planned?
     ): ExternalSendResult {
         val pair = "$from → $to"
         if (!amount.isPositive) return notSent(pair, NotSentReason.GENERIC, "non-positive amount")
@@ -515,20 +500,17 @@ class InternalTransferServiceImpl internal constructor(
             ?: return notSent(pair, NotSentReason.GENERIC, "no SDK wallet captured at confirmation")
         if (!stillBound(pair, walletIdHex)) return ExternalSendResult.NotSent(NotSentReason.GENERIC)
 
-        if (from == SendBalance.IDENTITY_SHIELDED || to == SendBalance.IDENTITY_SHIELDED) {
-            return identityShieldedTransfer(pair, walletIdHex, from, to, ownIdentityId, amount, isMax)
+        val shieldedSource = shieldedPaySourceOf(from)
+        if (shieldedSource != null) {
+            return shieldedTransfer(pair, walletIdHex, shieldedSource, from, to, ownIdentityId, amount, plan)
+        }
+        if (to == SendBalance.IDENTITY_SHIELDED) {
+            return transferIntoIdentityShielded(pair, walletIdHex, from, ownIdentityId, amount)
         }
         return when (to) {
             SendBalance.CORE -> {
-                // Never the advertised receive address (checklist 4.15): no fallback.
-                val address = try {
-                    source.unadvertisedCoreAddress()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    log.warn("internal transfer {}: no unadvertised Core address; not sent ({})", pair, safeErrorSummary(e))
-                    return ExternalSendResult.NotSent(NotSentReason.GENERIC)
-                }
+                val address = unadvertisedCoreAddressOrNull(pair)
+                    ?: return ExternalSendResult.NotSent(NotSentReason.GENERIC)
                 delegate(pair, walletIdHex, from, SendDestination.Core(address), amount, isMax)
             }
             SendBalance.IDENTITY -> {
@@ -541,10 +523,7 @@ class InternalTransferServiceImpl internal constructor(
                         delegate(pair, walletIdHex, from, SendDestination.Identity(managed.base58), amount, isMax)
                 }
             }
-            SendBalance.PLATFORM -> when (from) {
-                SendBalance.SHIELDED -> unshieldToOwnPlatform(pair, walletIdHex, amount, isMax)
-                else -> toOwnPlatformAddress(pair, walletIdHex, from, amount, isMax)
-            }
+            SendBalance.PLATFORM -> toOwnPlatformAddress(pair, walletIdHex, from, amount, isMax)
             SendBalance.SHIELDED -> when (from) {
                 SendBalance.CORE -> shieldFromOwnCore(pair, walletIdHex, amount)
                 SendBalance.PLATFORM -> mapWrite(
@@ -555,143 +534,132 @@ class InternalTransferServiceImpl internal constructor(
                     }
                 )
                 SendBalance.IDENTITY -> shieldFromOwnIdentity(pair, walletIdHex, ownIdentityId, amount)
-                SendBalance.SHIELDED -> notSent(pair, NotSentReason.NOT_SUPPORTED, "same balance")
-                SendBalance.IDENTITY_SHIELDED -> notSent(pair, NotSentReason.NOT_SUPPORTED, "routed above")
+                SendBalance.SHIELDED, SendBalance.IDENTITY_SHIELDED ->
+                    notSent(pair, NotSentReason.NOT_SUPPORTED, "routed above")
             }
             SendBalance.IDENTITY_SHIELDED -> notSent(pair, NotSentReason.NOT_SUPPORTED, "routed above")
         }
     }
 
     /**
-     * Every pair with an Identity Shielded side (MO-1269), after the checks every transfer runs
-     * ([transferInner]). [ShieldedBalanceService]'s Identity Shielded moves resolve the identity's
-     * proved account themselves; this picks the move and the own destination.
+     * The wallet's own UNADVERTISED Core address, null when there is none: never the advertised
+     * receive address (checklist 4.15), no fallback.
+     */
+    private fun unadvertisedCoreAddressOrNull(pair: String): String? = try {
+        source.unadvertisedCoreAddress()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("internal transfer {}: no unadvertised Core address; not sent ({})", pair, safeErrorSummary(e))
+        null
+    }
+
+    /**
+     * Every pair out of a shielded balance, after the checks every transfer runs ([transferInner]):
+     * exactly the confirmed [plan] ([spendShielded]) to the own destination. Refused with nothing
+     * submitted without a plan, and with one that is not of this confirmation: made on another
+     * wallet than the confirmed one, of another kind of spend than the pair's, or delivering
+     * another amount than [amount]. [ShieldedBalanceService]'s moves resolve the paying account
+     * themselves (Identity Shielded: the account the SDK proved for the identity).
      */
     @Suppress("LongParameterList")
-    private suspend fun identityShieldedTransfer(
+    private suspend fun shieldedTransfer(
         pair: String,
         walletIdHex: String,
+        shieldedSource: ShieldedPaySource,
         from: SendBalance,
         to: SendBalance,
         ownIdentityId: String?,
         amount: Dash,
-        isMax: Boolean
+        plan: ShieldedSpendPlan.Planned?
     ): ExternalSendResult {
+        if (plan == null) return notSent(pair, NotSentReason.GENERIC, "no confirmed spend plan")
+        if (!plan.walletIdHex.equals(walletIdHex, ignoreCase = true)) {
+            return notSent(pair, NotSentReason.GENERIC, "the plan was made on another wallet")
+        }
+        if (plan.sdkPlan.kind != shieldedSpendKindFor(to) || creditsToDash(plan.recipientCredits) != amount) {
+            return notSent(pair, NotSentReason.GENERIC, "the plan is not the confirmed transfer's")
+        }
         // The pair's static protocol minimum, as the External Send's routes apply it.
         val minimum = minimumSendAmount(from, to)
         if (minimum != null && amount.isLessThan(minimum)) {
             return notSent(pair, NotSentReason.GENERIC, "below the minimum amount of the pair")
         }
-        return when (from) {
-            SendBalance.IDENTITY_SHIELDED -> when (to) {
-                SendBalance.SHIELDED -> spendShielded(pair, walletIdHex, amount, isMax, toCore = false) { value ->
-                    source.transferBetweenOwnShieldedAccounts(ShieldedPaySource.IDENTITY_SHIELDED, value, walletIdHex)
-                }
-                SendBalance.CORE -> {
-                    // Never the advertised receive address (checklist 4.15): no fallback.
-                    val address = try {
-                        source.unadvertisedCoreAddress()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        log.warn("internal transfer {}: no unadvertised Core address; not sent ({})", pair, safeErrorSummary(e))
-                        return ExternalSendResult.NotSent(NotSentReason.GENERIC)
-                    }
-                    // The Core fee rate sizes the gross withdrawal: unreadable is unknown, never guessed.
-                    WithdrawalCoreFeeRate.duffsPerByteOrNull()
-                        ?: return notSent(pair, NotSentReason.GENERIC, "withdrawal Core fee rate unreadable")
-                    spendShielded(pair, walletIdHex, amount, isMax, toCore = true) { value ->
-                        source.withdrawIdentityShieldedToCore(address, value, walletIdHex)
-                    }
-                }
-                SendBalance.PLATFORM -> source.withIdentityShieldedUnshieldDestination(walletIdHex) { unshield ->
-                    spendShielded(pair, walletIdHex, amount, isMax, toCore = false) { value -> unshield(value) }
-                }
-                SendBalance.IDENTITY -> when (val managed = managedOwnIdentity(pair, walletIdHex, ownIdentityId)) {
-                    is ManagedIdentity.Refused -> managed.result
-                    is ManagedIdentity.Managed -> spendShielded(pair, walletIdHex, amount, isMax, toCore = false) { value ->
-                        source.topUpIdentityFromIdentityShielded(managed.bytes, value, walletIdHex)
-                    }
-                }
-                SendBalance.IDENTITY_SHIELDED -> notSent(pair, NotSentReason.NOT_SUPPORTED, "same balance")
+        return when (to) {
+            SendBalance.CORE -> {
+                val address = unadvertisedCoreAddressOrNull(pair)
+                    ?: return ExternalSendResult.NotSent(NotSentReason.GENERIC)
+                spendShielded(pair, walletIdHex) { source.withdrawOwnShieldedToCore(shieldedSource, address, plan) }
             }
-            SendBalance.CORE -> shieldFromOwnCore(
-                pair,
-                walletIdHex,
-                amount,
-                shield = { lock -> source.shieldFromWalletToIdentityShielded(lock, walletIdHex) },
-                pending = ExternalSendResult.CompletesAutomaticallyToIdentityShielded
-            )
-            SendBalance.SHIELDED -> spendShielded(pair, walletIdHex, amount, isMax, toCore = false) { value ->
-                source.transferBetweenOwnShieldedAccounts(ShieldedPaySource.SHIELDED, value, walletIdHex)
+            SendBalance.PLATFORM -> spendShielded(pair, walletIdHex) {
+                source.unshieldOwnShieldedToPlatform(shieldedSource, plan)
             }
-            SendBalance.PLATFORM -> mapWrite(
-                pair,
-                submitUnderWipeBarrier(pair, walletIdHex) { mark ->
-                    mark.submitting()
-                    source.shieldFromCreditsToIdentityShielded(amount, walletIdHex)
+            SendBalance.IDENTITY -> when (val managed = managedOwnIdentity(pair, walletIdHex, ownIdentityId)) {
+                is ManagedIdentity.Refused -> managed.result
+                is ManagedIdentity.Managed -> spendShielded(pair, walletIdHex) {
+                    source.topUpIdentityFromOwnShielded(shieldedSource, managed.bytes, plan)
                 }
-            )
-            SendBalance.IDENTITY -> {
-                val identityId = when (val managed = managedOwnIdentity(pair, walletIdHex, ownIdentityId)) {
-                    is ManagedIdentity.Refused -> return managed.result
-                    is ManagedIdentity.Managed -> managed.bytes
-                }
-                mapWrite(
-                    pair,
-                    submitUnderWipeBarrier(pair, walletIdHex) { mark ->
-                        mark.submitting()
-                        source.shieldFromIdentityToIdentityShielded(identityId, amount, walletIdHex)
-                    }
-                )
+            }
+            SendBalance.SHIELDED, SendBalance.IDENTITY_SHIELDED -> spendShielded(pair, walletIdHex) {
+                source.transferBetweenOwnShieldedAccounts(shieldedSource, plan)
             }
         }
     }
 
     /**
-     * A spend of shielded notes, as the External Send's Shielded source runs one: [write] of
-     * [amount] (to Core plus the asset unlock's Core fee, withdrawn on top so the own Core address
-     * receives exactly [amount]), each attempt under [submitUnderWipeBarrier]; a Max that comes
-     * back short by the pool fee is retried once with the reported deficit
-     * ([shieldedMaxFeeAdjustment]), never below DPP's minimum withdrawal to Core.
+     * [write], the one attempt of the confirmed plan, under [submitUnderWipeBarrier]. Never run
+     * again, whatever its outcome: another amount needs a new plan and a new confirmation.
      */
     private suspend fun spendShielded(
         pair: String,
         walletIdHex: String,
-        amount: Dash,
-        isMax: Boolean,
-        toCore: Boolean,
-        write: suspend (value: Dash) -> SdkWriteResult<Unit>
-    ): ExternalSendResult {
-        suspend fun attempt(value: Dash): SdkWriteResult<Unit> = submitUnderWipeBarrier(pair, walletIdHex) { mark ->
+        write: suspend () -> SdkWriteResult<Unit>
+    ): ExternalSendResult = mapWrite(
+        pair,
+        submitUnderWipeBarrier(pair, walletIdHex) { mark ->
             mark.submitting()
-            write(value)
+            write()
         }
-        val value = if (toCore) {
-            try {
-                Dash(Math.addExact(amount.duffs, withdrawalCoreFeeDuffs()))
-            } catch (e: ArithmeticException) {
-                return notSent(pair, NotSentReason.GENERIC, "amount out of range")
-            } catch (e: IllegalStateException) {
-                return notSent(pair, NotSentReason.GENERIC, "withdrawal Core fee rate unreadable")
+    )
+
+    /**
+     * A transfer into Identity Shielded from a balance that is not shielded (MO-1269), after the
+     * checks every transfer runs ([transferInner]). [ShieldedBalanceService]'s Identity Shielded
+     * moves resolve the identity's proved account themselves.
+     */
+    private suspend fun transferIntoIdentityShielded(
+        pair: String,
+        walletIdHex: String,
+        from: SendBalance,
+        ownIdentityId: String?,
+        amount: Dash
+    ): ExternalSendResult = when (from) {
+        SendBalance.CORE -> shieldFromOwnCore(
+            pair,
+            walletIdHex,
+            amount,
+            shield = { lock -> source.shieldFromWalletToIdentityShielded(lock, walletIdHex) },
+            pending = ExternalSendResult.CompletesAutomaticallyToIdentityShielded
+        )
+        SendBalance.PLATFORM -> mapWrite(
+            pair,
+            submitUnderWipeBarrier(pair, walletIdHex) { mark ->
+                mark.submitting()
+                source.shieldFromCreditsToIdentityShielded(amount, walletIdHex)
             }
-        } else {
-            amount
-        }
-        var result = attempt(value)
-        val first = result
-        if (isMax && first is SdkWriteResult.NotBroadcast) {
-            val adjustment = shieldedMaxFeeAdjustment(value, first)
-            if (adjustment != null) {
-                if (toCore && adjustment.adjustedAmount.duffs * CREDITS_PER_DUFF < platformMinWithdrawalCredits()) {
-                    log.info("internal transfer {}: max retry would fall below the withdrawal minimum; not retried", pair)
-                    return mapWrite(pair, first)
+        )
+        SendBalance.IDENTITY -> when (val managed = managedOwnIdentity(pair, walletIdHex, ownIdentityId)) {
+            is ManagedIdentity.Refused -> managed.result
+            is ManagedIdentity.Managed -> mapWrite(
+                pair,
+                submitUnderWipeBarrier(pair, walletIdHex) { mark ->
+                    mark.submitting()
+                    source.shieldFromIdentityToIdentityShielded(managed.bytes, amount, walletIdHex)
                 }
-                log.info("internal transfer {}: max spend short by the pool fee; retrying once", pair)
-                result = attempt(adjustment.adjustedAmount)
-            }
+            )
         }
-        return mapWrite(pair, result)
+        SendBalance.SHIELDED, SendBalance.IDENTITY_SHIELDED ->
+            notSent(pair, NotSentReason.NOT_SUPPORTED, "routed above")
     }
 
     /**
@@ -818,33 +786,6 @@ class InternalTransferServiceImpl internal constructor(
         return ManagedIdentity.Managed(id, bytes)
     }
 
-    /**
-     * Unshield to the own Platform address; a Max retries once with the reported fee deficit, to
-     * the same held destination as the first attempt
-     * ([InternalTransferSource.withSelfUnshieldDestination]).
-     */
-    private suspend fun unshieldToOwnPlatform(
-        pair: String,
-        walletIdHex: String,
-        amount: Dash,
-        isMax: Boolean
-    ): ExternalSendResult = source.withSelfUnshieldDestination(walletIdHex) { unshield ->
-        suspend fun attempt(value: Dash): SdkWriteResult<Unit> = submitUnderWipeBarrier(pair, walletIdHex) { mark ->
-            mark.submitting()
-            unshield(value)
-        }
-        var result = attempt(amount)
-        val first = result
-        if (isMax && first is SdkWriteResult.NotBroadcast) {
-            val adjustment = shieldedMaxFeeAdjustment(amount, first)
-            if (adjustment != null) {
-                log.info("internal transfer {}: max spend short by the pool fee; retrying once", pair)
-                result = attempt(adjustment.adjustedAmount)
-            }
-        }
-        mapWrite(pair, result)
-    }
-
     private fun mapWrite(pair: String, result: SdkWriteResult<*>): ExternalSendResult = when (result) {
         is SdkWriteResult.Broadcast -> {
             log.info("internal transfer {}: sent", pair)
@@ -913,8 +854,5 @@ class InternalTransferServiceImpl internal constructor(
 
     private companion object {
         private val log = LoggerFactory.getLogger(InternalTransferServiceImpl::class.java)
-
-        /** How long a Max waits for the Identity Shielded balance's first answer before it is unknown. */
-        private const val IDENTITY_SHIELDED_READ_TIMEOUT_MS = 10_000L
     }
 }

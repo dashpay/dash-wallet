@@ -72,6 +72,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import kotlin.coroutines.resume
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class UsernamePayAmountViewModelTest {
@@ -167,7 +168,12 @@ class UsernamePayAmountViewModelTest {
         /** When set, what a Max plan answers instead of a plan. */
         var maxAnswer: ShieldedSpendPlan? = null
 
-        override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan {
+        override suspend fun plan(
+            source: ShieldedPaySource,
+            amount: ShieldedSpendAmount,
+            kind: ShieldedSpendKind
+        ): ShieldedSpendPlan {
+            assertEquals(ShieldedSpendKind.Transfer, kind)
             calls += source to amount
             gate?.await()
             if (amount == ShieldedSpendAmount.SweepAll) maxAnswer?.let { return it }
@@ -566,7 +572,11 @@ class UsernamePayAmountViewModelTest {
     fun aFailedPlan_isNotAFee() = runTest {
         val vm = viewModel(
             object : ShieldedSpendPlanner {
-                override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan =
+                override suspend fun plan(
+                    source: ShieldedPaySource,
+                    amount: ShieldedSpendAmount,
+                    kind: ShieldedSpendKind
+                ): ShieldedSpendPlan =
                     throw IllegalStateException("boom")
             }
         )
@@ -584,7 +594,11 @@ class UsernamePayAmountViewModelTest {
     fun whenThePlannerIsUnavailable_continueAndMaxAreDisabled_withTheReason() = runTest {
         val vm = viewModel(
             object : ShieldedSpendPlanner {
-                override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan =
+                override suspend fun plan(
+                    source: ShieldedPaySource,
+                    amount: ShieldedSpendAmount,
+                    kind: ShieldedSpendKind
+                ): ShieldedSpendPlan =
                     ShieldedSpendPlan.Unavailable
             }
         )

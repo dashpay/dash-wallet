@@ -29,7 +29,11 @@ import de.schildbach.wallet.service.platform.sdk.InternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
 import de.schildbach.wallet.service.platform.sdk.coreTopUpMinimumAmount
+import de.schildbach.wallet.service.platform.sdk.dashToCredits
 import de.schildbach.wallet.service.platform.sdk.defaultInternalTransferPair
 import de.schildbach.wallet.service.platform.sdk.hasShieldedLeg
 import de.schildbach.wallet.service.platform.sdk.internalTransferSupport
@@ -39,10 +43,17 @@ import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
+import de.schildbach.wallet.service.platform.sdk.shieldedPaySourceOf
+import de.schildbach.wallet.service.platform.sdk.shieldedSpendKindFor
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
+import de.schildbach.wallet.ui.payments.username.PlanKey
+import de.schildbach.wallet.ui.payments.username.PlanReading
+import de.schildbach.wallet.ui.payments.username.dashOfCredits
+import de.schildbach.wallet.ui.payments.username.feeDashOf
+import de.schildbach.wallet.ui.payments.username.maxCreditsOf
 import de.schildbach.wallet.ui.shielded.fiatTextToDashOrNull
 import de.schildbach.wallet.ui.shielded.isShownAsFiat
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
@@ -55,10 +66,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
@@ -68,6 +81,7 @@ import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
+import org.dash.wallet.common.util.readRetryDelayMs
 import javax.inject.Inject
 
 /** Which balance picker sheet is open. */
@@ -75,7 +89,8 @@ enum class InternalTransferPicker { FROM, TO }
 
 /**
  * The confirm sheet: [request] is exactly what Confirm sends. [fee] null with [feeLoading] false
- * means the fee cannot be known before the transfer (never fabricated). The fee is paid on top.
+ * means the fee cannot be known before the transfer (never fabricated). The fee is paid on top. Out
+ * of a shielded balance it is the exact cost of the request's plan, known when the sheet opens.
  */
 data class InternalTransferConfirm(
     val request: InternalTransferRequest,
@@ -84,7 +99,8 @@ data class InternalTransferConfirm(
 ) {
     /**
      * What the To balance receives: the amount. A withdrawal to Core, a Shielded → Core Max
-     * included, withdraws the asset unlock's Core fee on top of it.
+     * included, withdraws the asset unlock's Core fee on top of it (out of a shielded balance, as
+     * the plan quotes it: [ShieldedSpendPlan.Planned]).
      */
     val recipientAmount: Dash
         get() = request.amount
@@ -109,7 +125,10 @@ data class InternalTransferConfirm(
  * @property balance the From balance; null = unknown (never 0), and it blocks Continue.
  * @property maxSendable null = unknown: Max is unavailable and [balance] bounds the amount, except
  *   for a pair whose Max is its bound ([maxBoundsAmount]: Platform → Core / Identity), where
- *   unknown blocks Continue.
+ *   unknown blocks Continue. Not read out of a shielded balance ([maxAvailable] is its plan's).
+ * @property amountPlan out of a shielded balance ([isPlanned]), the plan of the typed amount, and
+ *   [maxPlan] that of Max ([ShieldedSpendAmount.SweepAll]); each is used only while its [PlanKey]
+ *   is the current one ([currentPlan], [currentMaxPlan]). Null for every other pair.
  * @property sendingHidden the user closed the sending overlay of a shielded leg; the transfer
  *   continues and the form stays disabled until its outcome. Reset when the status changes.
  * @property pinnedAmount the exact amount while [amountText] is only its rendering (see the
@@ -140,6 +159,8 @@ data class InternalTransferUIState(
     val rate: Fiat? = null,
     val balance: Dash? = null,
     val maxSendable: Dash? = null,
+    val amountPlan: PlanReading? = null,
+    val maxPlan: PlanReading? = null,
     val picker: InternalTransferPicker? = null,
     val confirm: InternalTransferConfirm? = null,
     val status: ExternalSendStatus = ExternalSendStatus.Idle,
@@ -202,21 +223,96 @@ data class InternalTransferUIState(
         }
 
     /**
+     * Out of a shielded balance (Shielded or Identity Shielded): the SDK's plan of the spend is its
+     * exact fee and Max, and Continue needs one for exactly the amount, pair and balance on show.
+     */
+    val isPlanned: Boolean get() = isShieldedBalance(from)
+
+    /** What [amount] is planned for on this pair now; null when it is not [isPlanned] or cannot be sent anyway. */
+    private fun planKeyOf(amount: ShieldedSpendAmount): PlanKey? {
+        val source = shieldedPaySourceOf(from) ?: return null
+        val known = balance ?: return null
+        if (support != InternalTransferSupport.SUPPORTED) return null
+        return PlanKey(source, amount, known, kind = shieldedSpendKindFor(to))
+    }
+
+    /** What Max is planned for now: null while the balance is not known. */
+    val maxPlanKey: PlanKey? get() = planKeyOf(ShieldedSpendAmount.SweepAll)
+
+    val currentMaxPlan: ShieldedSpendPlan?
+        get() = maxPlan?.takeIf { it.key == maxPlanKey }?.plan
+
+    /**
+     * What the typed amount is planned for now: null for a zero amount, one above the balance
+     * (insufficient whatever the fee) or below the pair's minimum, and for a Max ([currentMaxPlan]).
+     */
+    val amountPlanKey: PlanKey?
+        get() {
+            if (!isPlanned || isMax) return null
+            val amount = amount
+            if (!amount.isPositive || balance?.let { amount.isGreaterThan(it) } != false) return null
+            if (minimumAmount?.let { amount.isLessThan(it) } == true) return null
+            val credits = try {
+                dashToCredits(amount)
+            } catch (e: ArithmeticException) {
+                return null // more credits than a Long holds: never planned
+            }
+            return planKeyOf(ShieldedSpendAmount.Exact(credits))
+        }
+
+    /** The plan of what Continue would send: the Max plan for a Max, else the typed amount's. */
+    val currentPlan: ShieldedSpendPlan?
+        get() = if (isMax) currentMaxPlan else amountPlan?.takeIf { it.key == amountPlanKey }?.plan
+
+    /**
+     * The Max offered; null while unknown. Out of a shielded balance, what the current Max plan
+     * delivers: with several notes not the balance minus one fee, and with more notes than one
+     * transition can spend, the most one can.
+     */
+    val maxAvailable: Dash?
+        get() = if (isPlanned) {
+            (currentMaxPlan as? ShieldedSpendPlan.Planned)?.let { dashOfCredits(it.recipientCredits) }
+        } else {
+            maxSendable
+        }
+
+    /** The planner says the source cannot pay the amount and its fee. */
+    private val planInsufficient: Boolean
+        get() = when (val plan = currentPlan) {
+            ShieldedSpendPlan.InsufficientFunds -> true
+            is ShieldedSpendPlan.Planned -> balance?.let { plan.totalDebitedCredits > maxCreditsOf(it) } == true
+            else -> false
+        }
+
+    /**
+     * There is nothing to plan from now, or the plan failed: the fee is not known, and Continue
+     * (with no amount yet, Max) waits while it is planned again.
+     */
+    val feeUnavailable: Boolean
+        get() = when (if (amount.isPositive) currentPlan else currentMaxPlan) {
+            ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed -> true
+            else -> false
+        }
+
+    /**
      * What the amount may not exceed: Max (balance minus fee) when known, else the balance; for a
      * pair whose Max is its bound ([maxBoundsAmount]) Max only (null blocks): the balance would
      * overstate what the send accepts. The same for a Max and a typed amount: a Shielded → Core Max
      * is what the recipient receives, the Core fee withdrawn on top as for a typed amount.
      */
     val limit: Dash?
-        get() = if (maxBoundsAmount(from, to)) maxSendable else maxSendable ?: balance
+        get() = if (maxBoundsAmount(from, to)) maxAvailable else maxAvailable ?: balance
 
     /**
      * AC7: the amount is above [limit], or above the known From [balance] even while [limit] is
      * unknown (a pair whose Max is its bound, with that Max not read): no pair can transfer more
-     * than the From balance holds. Shown as "Insufficient funds" and blocks Continue.
+     * than the From balance holds; or its plan says the source cannot pay it and its fee. Shown as
+     * "Insufficient funds" and blocks Continue.
      */
     val insufficientBalance: Boolean
-        get() = limit?.let { amount.isGreaterThan(it) } == true || balance?.let { amount.isGreaterThan(it) } == true
+        get() = limit?.let { amount.isGreaterThan(it) } == true ||
+            balance?.let { amount.isGreaterThan(it) } == true ||
+            planInsufficient
 
     /**
      * The least amount the pair accepts ([minimumSendAmount]), or for a Core top-up that builds a
@@ -228,6 +324,9 @@ data class InternalTransferUIState(
     /** Why Continue is blocked for the amount entered, shown under the cards ([amountEntryProblem]). */
     val amountProblem: AmountEntryProblem? get() = amountEntryProblem(amount, insufficientBalance, minimumAmount)
 
+    /**
+     * In fiat only while the number on show stands for the amount ([isShownAsFiat]).
+     */
     val canContinue: Boolean
         get() = support == InternalTransferSupport.SUPPORTED &&
             amount.isPositive &&
@@ -235,6 +334,7 @@ data class InternalTransferUIState(
             limit != null &&
             !insufficientBalance &&
             amountProblem == null &&
+            (!isPlanned || currentPlan is ShieldedSpendPlan.Planned) &&
             (dashMode || amount.isShownAsFiat(amountText, fiatCode, rate)) &&
             formEditable
 }
@@ -243,12 +343,18 @@ data class InternalTransferUIState(
  * The Advanced-mode Internal tab (MO-1125): pick From and To among the user's own balances, an
  * amount, then confirm → PIN/biometric (the fragment) → [InternalTransferExecutor]. Nothing
  * optimistic: the transfer state is mirrored from the executor.
+ *
+ * Out of a shielded balance the [ShieldedSpendPlanner] decides the exact fee and the Max, as for a
+ * payment to a username: whenever the pair, the amount or the balance changes the plan is made
+ * again and the old one is dropped ([PlanKey]), and the plan on show at Continue is the one the
+ * transfer runs. One that no longer holds sends nothing: it is planned and confirmed again.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class InternalTransferViewModel @Inject constructor(
     private val service: InternalTransferService,
     private val executor: InternalTransferExecutor,
+    private val planner: ShieldedSpendPlanner,
     walletUIConfig: WalletUIConfig,
     exchangeRates: ExchangeRatesProvider,
     private val savedState: SavedStateHandle
@@ -290,9 +396,11 @@ class InternalTransferViewModel @Inject constructor(
     private var balanceRetained = false
     private var maxRetained = false
     private var feeJob: Job? = null
+    private var planJob: Job? = null
 
     init {
         restore()
+        restartPlanning()
 
         service.observeShieldedEnabled()
             .onEach { enabled ->
@@ -351,6 +459,13 @@ class InternalTransferViewModel @Inject constructor(
                 if (execution is InternalTransferExecution.Finished && returnsToAmount(execution)) {
                     onTopUpMinimumRefused()
                 }
+                // A planned transfer that was not sent: its plan may no longer hold, with the
+                // amount and balance (so the key) still the same. Planned anew for the next Continue.
+                if (execution is InternalTransferExecution.Finished &&
+                    execution.request.plan != null && execution.result is ExternalSendResult.NotSent
+                ) {
+                    restartPlanning()
+                }
                 // Back to editing: a mode switch made while the transfer ran applies now.
                 if (!wasEditable && _uiState.value.formEditable && _uiState.value.advancedMode != null) {
                     applyModeToForm()
@@ -390,6 +505,61 @@ class InternalTransferViewModel @Inject constructor(
             maxRetained = keep
             _uiState.update { if (it.confirm != null) it else it.copy(balance = null, maxSendable = null) }
         }
+    }
+
+    /**
+     * Drop the plans and plan what is on show anew, one plan per key: a new key cancels the plan
+     * being made for the old one.
+     */
+    private fun restartPlanning() {
+        planJob?.cancel()
+        _uiState.update { it.copy(amountPlan = null, maxPlan = null) }
+        planJob = viewModelScope.launch {
+            launch {
+                _uiState.map { it.maxPlanKey }.distinctUntilChanged().collectLatest { key ->
+                    _uiState.update { it.copy(maxPlan = key?.let { asked -> PlanReading(asked, null) }) }
+                    if (key != null) planUntilKnown(key) { plan -> onMaxPlanned(PlanReading(key, plan)) }
+                }
+            }
+            launch {
+                _uiState.map { it.amountPlanKey }.distinctUntilChanged().collectLatest { key ->
+                    _uiState.update { it.copy(amountPlan = key?.let { asked -> PlanReading(asked, null) }) }
+                    if (key != null) {
+                        planUntilKnown(key) { plan -> _uiState.update { it.copy(amountPlan = PlanReading(key, plan)) } }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Plan [key] and [publish] the answer. One that is not known ([ShieldedSpendPlan.Unavailable]
+     * or [ShieldedSpendPlan.Failed]) is published and asked again ([readRetryDelayMs]) until it is:
+     * the account can become ready with its balance reading the same, and then no new key asks for
+     * it. Its collector cancels it when the key changes.
+     */
+    private suspend fun planUntilKnown(key: PlanKey, publish: (ShieldedSpendPlan) -> Unit) {
+        var attempt = 0L
+        while (true) {
+            val plan = planner.plan(key.source, key.amount, key.kind)
+            publish(plan)
+            if (plan != ShieldedSpendPlan.Unavailable && plan != ShieldedSpendPlan.Failed) return
+            delay(readRetryDelayMs(attempt++))
+        }
+    }
+
+    /** A Max on show follows its new plan: the amount shown is what the plan delivers. */
+    private fun onMaxPlanned(reading: PlanReading) {
+        _uiState.update {
+            val planned = it.copy(maxPlan = reading)
+            val max = planned.maxAvailable
+            if (!planned.isMax || max == null) {
+                planned
+            } else {
+                planned.copy(maxAmount = max, amountText = displayTextFor(max, planned.dashMode, planned.rate))
+            }
+        }
+        saveAmount()
     }
 
     /** Process restore: the pair the user chose and the amount. */
@@ -536,6 +706,9 @@ class InternalTransferViewModel @Inject constructor(
         val state = _uiState.value
         val fromChanged = state.from != pair.from
         val changed = fromChanged || state.to != pair.to
+        // A Max of a shielded balance that went away was all of it, never an amount to move from
+        // the default pair's From.
+        val maxGone = fromChanged && !byUser && state.isMax && state.isPlanned
         _uiState.update {
             it.copy(
                 from = pair.from,
@@ -544,7 +717,8 @@ class InternalTransferViewModel @Inject constructor(
                 confirmRefused = if (changed) false else it.confirmRefused,
                 maxAmount = if (changed) null else it.maxAmount,
                 // A dropped Max keeps its exact amount (no longer Max): its text may be rounded fiat.
-                pinnedAmount = if (changed && it.isMax) it.amount else it.pinnedAmount,
+                pinnedAmount = if (maxGone) null else if (changed && it.isMax) it.amount else it.pinnedAmount,
+                amountText = if (maxGone) "0" else it.amountText,
                 balance = if (fromChanged) null else it.balance,
                 maxSendable = if (changed) null else it.maxSendable,
                 coreTopUpRoute = if (changed) null else it.coreTopUpRoute
@@ -629,11 +803,11 @@ class InternalTransferViewModel @Inject constructor(
     fun onKeyInput(key: String) {
         val state = _uiState.value
         if (!state.formEditable) return
-        // Editing a Max amount edits what is on show.
-        val base = if (state.isMax) displayTextFor(state.amount, state.dashMode, state.rate) else state.amountText
+        // Editing a Max edits the amount on show, also while its plan is made again.
         val decimals = if (state.dashMode) DASH_DECIMALS else FIAT_DECIMALS
-        val text = processAmountKeyInput(base, key, decimals)
-        if (text == state.amountText && !state.isMax) return
+        val text = processAmountKeyInput(state.amountText, key, decimals)
+        // A key that changes nothing leaves a Max or pinned amount exactly as it is.
+        if (text == state.amountText) return
         _uiState.update { it.copy(amountText = text, maxAmount = null, pinnedAmount = null, confirmRefused = false) }
         saveAmount()
     }
@@ -657,10 +831,10 @@ class InternalTransferViewModel @Inject constructor(
         saveAmount()
     }
 
-    /** AC6: Max = the From balance minus the fee, when the service knows it. */
+    /** AC6: Max = the From balance minus the fee, when it is known ([InternalTransferUIState.maxAvailable]). */
     fun onMaxClick() {
         val state = _uiState.value
-        val max = state.maxSendable ?: return
+        val max = state.maxAvailable ?: return
         if (!state.formEditable) return
         _uiState.update {
             it.copy(
@@ -691,6 +865,10 @@ class InternalTransferViewModel @Inject constructor(
     }
 
     private fun openConfirm(state: InternalTransferUIState) {
+        if (state.isPlanned) {
+            openPlannedConfirm(state)
+            return
+        }
         // The SDK wallet is captured here, without suspending: the transfer is refused unless the
         // same wallet is still bound when it runs. The own destination is resolved by the service.
         val request = InternalTransferRequest(
@@ -712,6 +890,32 @@ class InternalTransferViewModel @Inject constructor(
                     current
                 }
             }
+        }
+    }
+
+    /**
+     * The confirm sheet of a transfer out of a shielded balance: the plan on show is captured in the
+     * request, with the wallet it was made on, and its amount and fee are the ones shown. The three
+     * figures add up: the amount is floored and the fee rounded up to whole duffs.
+     */
+    private fun openPlannedConfirm(state: InternalTransferUIState) {
+        val plan = state.currentPlan as? ShieldedSpendPlan.Planned ?: return
+        val request = InternalTransferRequest(
+            state.from,
+            state.to,
+            dashOfCredits(plan.recipientCredits),
+            state.isMax,
+            plan.walletIdHex,
+            plan
+        )
+        feeJob?.cancel()
+        val fee = FeeEstimate(feeDashOf(plan.costCredits), exact = true)
+        _uiState.update {
+            it.copy(
+                confirm = InternalTransferConfirm(request, fee, feeLoading = false),
+                picker = null,
+                confirmRefused = false
+            )
         }
     }
 
@@ -766,8 +970,9 @@ class InternalTransferViewModel @Inject constructor(
     /**
      * Whether the captured [request] can still be sent: it is the selected, supported pair, the
      * form is idle, the same SDK wallet is bound, and the From balance is known and covers the
-     * captured amount (Max when known, as for Continue). Otherwise the confirm sheet is closed
-     * with [InternalTransferUIState.confirmRefused] set. A captured amount below the pair's minimum
+     * captured amount (Max when known, as for Continue; out of a shielded balance, the captured
+     * plan's whole debit). Otherwise the confirm sheet is closed with
+     * [InternalTransferUIState.confirmRefused] set. A captured amount below the pair's minimum
      * as known now (a Core top-up route that landed after the sheet opened, [coreTopUpMinimumAmount])
      * also closes the sheet, without confirmRefused, so the page shows BelowMinimum instead.
      */
@@ -776,14 +981,19 @@ class InternalTransferViewModel @Inject constructor(
         if (!state.formEditable) return false
         // A Max and a typed amount share one bound: every withdrawal to Core withdraws the Core fee on top.
         val limit = state.limit
+        val balance = state.balance
+        val covered = if (isShieldedBalance(request.from)) {
+            // The plan itself, not the live one: the SDK refuses it if it no longer holds.
+            balance != null && request.plan != null && request.plan.totalDebitedCredits <= maxCreditsOf(balance)
+        } else {
+            balance != null && limit != null && !request.amount.isGreaterThan(limit)
+        }
         val valid = state.from == request.from &&
             state.to == request.to &&
             state.support == InternalTransferSupport.SUPPORTED &&
             request.amount.isPositive &&
-            state.balance != null &&
-            limit != null &&
-            !request.amount.isGreaterThan(limit) &&
-            service.currentWalletIdOrNull() == request.expectedWalletIdHex
+            covered &&
+            service.currentWalletIdOrNull().equals(request.expectedWalletIdHex, ignoreCase = true)
         val minimum = minimumSendAmount(request.from, request.to)
             ?: coreTopUpMinimumAmount(request.from, request.to, state.coreTopUpRoute)
         if (valid && minimum != null && request.amount.isLessThan(minimum)) {
@@ -796,19 +1006,28 @@ class InternalTransferViewModel @Inject constructor(
             feeJob?.cancel()
             _uiState.update { if (it.confirm?.request == request) it.copy(confirm = null, confirmRefused = true) else it }
             if (_uiState.value.confirm == null) dropRetainedValues()
+            // Made on another wallet, or for more than the balance now holds: planned anew.
+            if (request.plan != null) restartPlanning()
         }
         return valid
     }
 
     /**
      * The user closed the outcome. Not sent → back to the same amount (Max chosen again
-     * deliberately); any other outcome clears the amount for a new transfer (the
+     * deliberately; out of a shielded balance a Max stays one and follows its new plan, which is
+     * confirmed again); any other outcome clears the amount for a new transfer (the
      * fragment then returns Home; the cleared amount is what a later visit finds).
      */
     fun onResultAcknowledged() {
         val status = _uiState.value.status as? ExternalSendStatus.Done ?: return
         if (status.result is ExternalSendResult.NotSent) {
-            _uiState.update { it.copy(maxAmount = null, pinnedAmount = if (it.isMax) it.amount else it.pinnedAmount) }
+            _uiState.update {
+                if (it.isPlanned) {
+                    it
+                } else {
+                    it.copy(maxAmount = null, pinnedAmount = if (it.isMax) it.amount else it.pinnedAmount)
+                }
+            }
         } else {
             _uiState.update { it.copy(amountText = "0", maxAmount = null, pinnedAmount = null) }
         }

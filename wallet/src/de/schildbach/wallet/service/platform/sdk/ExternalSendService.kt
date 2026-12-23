@@ -58,7 +58,9 @@ enum class NotSentReason {
 
     /**
      * A Max (whole-balance) send: the spendable balance is no longer what the user confirmed
-     * (funds arrived or left meanwhile), so nothing was sent; review and confirm again.
+     * (funds arrived or left meanwhile), so nothing was sent; review and confirm again. Also an
+     * internal transfer out of a shielded balance whose confirmed plan no longer holds
+     * ([REASON_SHIELDED_PLAN_CHANGED]).
      */
     BALANCE_CHANGED,
 
