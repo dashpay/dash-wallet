@@ -424,13 +424,19 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                 // which would leave this screen blank with no way on.
                 viewLifecycleOwner.lifecycle.withResumed {
                     // A confirmation restored with the activity (after a rotation) still holds the
-                    // cart: close it too, so nothing is ordered after this refresh failed.
-                    dismissRestoredConfirmation()
-                    Toast.makeText(
-                        requireContext(),
-                        getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
-                        Toast.LENGTH_LONG
-                    ).show()
+                    // cart: close it too, so nothing is ordered after this refresh failed. Not while
+                    // a payment is under way: it can still complete, and the confirmation reports it.
+                    if (viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+                        dismissRestoredConfirmation()
+                        Toast.makeText(
+                            requireContext(),
+                            getString(
+                                R.string.gift_card_amounts_unavailable,
+                                getString(R.string.cardsrelay_provider_name)
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                     findNavController().popBackStack()
                 }
                 return
