@@ -50,12 +50,50 @@ class CardsRelayOrderErrorTest {
     }
 
     @Test
-    fun otherCodesKeepTheGenericDialog() {
-        // ORDER_REFUSED is deliberately unspecific: no dedicated message, no automatic retry
+    fun orderRefusedAsksTheUserToContactSupport() {
         val refused = cardsRelay(403, """{"code":"ORDER_REFUSED","message":"x"}""")
-        assertNull(CardsRelayOrderError.of(refused, isSignedIn = true))
+        assertEquals(CardsRelayOrderError.ORDER_REFUSED, CardsRelayOrderError.of(refused, isSignedIn = true))
+    }
+
+    @Test
+    fun outOfStockAndMerchantDisabledHaveTheirOwnMessages() {
         val outOfStock = cardsRelay(422, """{"code":"OUT_OF_STOCK","message":"x"}""")
-        assertNull(CardsRelayOrderError.of(outOfStock, isSignedIn = true))
+        assertEquals(CardsRelayOrderError.OUT_OF_STOCK, CardsRelayOrderError.of(outOfStock, isSignedIn = true))
+        val disabled = cardsRelay(422, """{"code":"MERCHANT_DISABLED","message":"x"}""")
+        assertEquals(CardsRelayOrderError.MERCHANT_DISABLED, CardsRelayOrderError.of(disabled, isSignedIn = true))
+    }
+
+    @Test
+    fun aRefundAddressTheServerRejectsIsAWalletError() {
+        // 400 when it is missing, 422 when it is on the wrong network or has a bad checksum
+        val missing = cardsRelay(
+            400,
+            """{"code":"VALIDATION_ERROR","message":"x","fields":{"refundAddress":"required"}}"""
+        )
+        assertEquals(CardsRelayOrderError.WALLET_ERROR, CardsRelayOrderError.of(missing, isSignedIn = true))
+        val wrongNetwork = cardsRelay(
+            422,
+            """{"code":"VALIDATION_ERROR","message":"x","fields":{"refundAddress":["wrong network"]}}"""
+        )
+        assertEquals(CardsRelayOrderError.WALLET_ERROR, CardsRelayOrderError.of(wrongNetwork, isSignedIn = true))
+        // a validation error on another field keeps the generic dialog
+        val amount = cardsRelay(400, """{"code":"VALIDATION_ERROR","message":"x","fields":{"fiatAmount":"too low"}}""")
+        assertNull(CardsRelayOrderError.of(amount, isSignedIn = true))
+    }
+
+    @Test
+    fun idempotencyConflictIsAWalletError_andRequestInProgressIsItsOwn() {
+        val conflict = cardsRelay(409, """{"code":"IDEMPOTENCY_CONFLICT","message":"x"}""")
+        assertEquals(CardsRelayOrderError.WALLET_ERROR, CardsRelayOrderError.of(conflict, isSignedIn = true))
+        val inProgress = cardsRelay(409, """{"code":"REQUEST_IN_PROGRESS","message":"x","retryAfter":2}""")
+        assertEquals(CardsRelayOrderError.REQUEST_IN_PROGRESS, CardsRelayOrderError.of(inProgress, isSignedIn = true))
+    }
+
+    @Test
+    fun unknownCodesKeepTheGenericDialog() {
+        assertNull(
+            CardsRelayOrderError.of(cardsRelay(422, """{"code":"SOMETHING_NEW","message":"x"}"""), isSignedIn = true)
+        )
     }
 
     @Test

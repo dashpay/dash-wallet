@@ -37,6 +37,8 @@ data class GiftCardInfo(
     val rejectionReason: String? = null,
     /** The refund transaction, once the service has sent one. */
     val refundTxId: String? = null,
+    /** The DASH refunded (after the network fee), when the service gives it. */
+    val refundCryptoAmount: String? = null,
     /** Cards of a multi-card order that could not be issued and are refunded, if any. */
     val partialRefundCards: Int? = null,
     /** REFUND_PENDING or REFUNDED for [partialRefundCards]. */

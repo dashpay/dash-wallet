@@ -21,6 +21,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
@@ -208,6 +209,21 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         // knowing a purchase is outstanding instead of offering Confirm again.
         viewLifecycleOwner.lifecycleScope.launch {
             viewModel.submissionState.collect { state ->
+                // Confirm would be offered, but purchaseGiftCard() would refuse it: CardsRelay's live details
+                // for this merchant are not loaded. A payment kept this confirmation open while the purchase
+                // screen could not read them again, then failed, possibly before this view (rebuilt with the
+                // activity) was watching, and that screen has closed since. Close it, saying why, as the
+                // purchase screen does when the read fails.
+                if (state == GiftCardSubmissionState.IDLE && !viewModel.canOrderFromHeldDetails()) {
+                    log.warn("CardsRelay live details are not loaded for this confirmation: closing")
+                    Toast.makeText(
+                        requireContext(),
+                        getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    dismissAllowingStateLoss()
+                    return@collect
+                }
                 // Confirm is offered again: show the amounts as priced now. A dialog kept open
                 // through a payment that then failed would otherwise show the price from before
                 // the merchant's details were read again, while checkout prices the cart anew.
@@ -593,15 +609,43 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                 getString(R.string.gift_card_try_again_shortly),
                 getString(R.string.button_close)
             ).show(requireActivity())
-            CardsRelayOrderError.UNPAID_ORDERS_BLOCK, CardsRelayOrderError.DAILY_LIMIT -> {
-                val unpaid = error == CardsRelayOrderError.UNPAID_ORDERS_BLOCK
-                val message = getString(
-                    if (unpaid) R.string.gift_card_unpaid_orders_block else R.string.gift_card_daily_limit_error
-                )
-                val subject = if (unpaid) {
-                    "CardsRelay Issue: Orders Paused, Unpaid Orders"
-                } else {
-                    "CardsRelay Issue: Spending Limit Problem"
+            CardsRelayOrderError.REQUEST_IN_PROGRESS -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.gift_card_purchase_failed),
+                getString(R.string.gift_card_request_in_progress, GiftCardProviderType.CardsRelay.name),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+            // the user can close this and pick another amount or provider
+            CardsRelayOrderError.OUT_OF_STOCK, CardsRelayOrderError.MERCHANT_DISABLED -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.gift_card_purchase_failed),
+                getString(
+                    if (error == CardsRelayOrderError.OUT_OF_STOCK) {
+                        R.string.gift_card_amount_sold_out
+                    } else {
+                        R.string.gift_card_provider_merchant_disabled
+                    },
+                    GiftCardProviderType.CardsRelay.name
+                ),
+                getString(R.string.button_close)
+            ).show(requireActivity())
+            CardsRelayOrderError.UNPAID_ORDERS_BLOCK,
+            CardsRelayOrderError.DAILY_LIMIT,
+            CardsRelayOrderError.ORDER_REFUSED,
+            CardsRelayOrderError.WALLET_ERROR -> {
+                val message = when (error) {
+                    CardsRelayOrderError.UNPAID_ORDERS_BLOCK -> getString(R.string.gift_card_unpaid_orders_block)
+                    CardsRelayOrderError.DAILY_LIMIT -> getString(R.string.gift_card_daily_limit_error)
+                    CardsRelayOrderError.ORDER_REFUSED ->
+                        getString(R.string.gift_card_order_refused, GiftCardProviderType.CardsRelay.name)
+                    // a wallet bug (refund address, idempotency key): nothing the user can fix; logged above
+                    else -> getString(R.string.gift_card_error)
+                }
+                val subject = when (error) {
+                    CardsRelayOrderError.UNPAID_ORDERS_BLOCK -> "CardsRelay Issue: Orders Paused, Unpaid Orders"
+                    CardsRelayOrderError.DAILY_LIMIT -> "CardsRelay Issue: Spending Limit Problem"
+                    CardsRelayOrderError.ORDER_REFUSED -> "CardsRelay Issue: Order Refused"
+                    else -> "CardsRelay Issue: Purchase Error"
                 }
                 AdaptiveDialog.create(
                     R.drawable.ic_error,

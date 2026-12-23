@@ -19,15 +19,18 @@ package org.dash.wallet.features.exploredash
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.data.entity.GiftCard
@@ -44,6 +47,8 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.dashspend.model.UpdatedMerchantDetails
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.data.explore.MerchantDao
@@ -380,8 +385,11 @@ class DashSpendViewModelTest {
         viewModel.setGiftCardMerchant(merchant)
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
         assertTrue(refused())
+        // what the confirmation reads when a payment ends, to close rather than offer Confirm again
+        assertFalse(viewModel.canOrderFromHeldDetails())
 
         assertTrue(viewModel.refreshedMerchantDetails(merchant) != null)
+        assertTrue(viewModel.canOrderFromHeldDetails())
         viewModel.purchaseGiftCard()
         verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
 
@@ -389,6 +397,7 @@ class DashSpendViewModelTest {
         live = null
         assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
         assertTrue(refused())
+        assertFalse(viewModel.canOrderFromHeldDetails())
         live = UpdatedMerchantDetails(
             id = "cardsrelay-source",
             denominations = listOf(10.0),
@@ -397,6 +406,7 @@ class DashSpendViewModelTest {
         )
         viewModel.refreshedMerchantDetails(merchant)
         assertTrue(refused())
+        assertFalse(viewModel.canOrderFromHeldDetails())
         verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
     }
 
@@ -412,6 +422,9 @@ class DashSpendViewModelTest {
 
         assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
         assertEquals(merchant, viewModel.updateMerchantDetails(merchant))
+        // a confirmation for them is kept when a payment ends, as before
+        viewModel.setGiftCardMerchant(merchant)
+        assertTrue(viewModel.canOrderFromHeldDetails())
     }
 
     @Test
@@ -685,7 +698,43 @@ class DashSpendViewModelTest {
             // A saved link stops polling, so nothing else would deliver the challenge later.
             verify(api, never()).getGiftCardByOrderId(any())
             verify(api, never()).getGiftCardByTxId(any())
+            // its card observer reads the provider on Dispatchers.IO: let that finish before the rule resets Main
+            cancelAndAwait(listOf(reopened.viewModelScope.coroutineContext.job))
         }
+    }
+
+    @Test
+    fun aCardsRelayReport_leavesOutTheCardNumberPinAndLink_butKeepsTheOrderAndErrorCode() {
+        val card = GiftCardInfo(
+            id = "order-1",
+            status = GiftCardStatus.FULFILLED,
+            cardNumber = "TEST-6A3A-36D8-F87E",
+            cardPin = "8107",
+            redeemUrl = "https://example.com/redeem/secret",
+            fiatAmount = "10.00",
+            rejectionReason = null
+        )
+        val viewModel = viewModel(mock())
+        val cardsRelay = CTXSpendException(
+            "CardsRelay error 403 POST /gift-cards",
+            ServiceName.CardsRelay,
+            403,
+            """{"code":"ORDER_REFUSED","message":"x"}"""
+        ).apply { giftCardResponse = card }
+
+        val report = viewModel.createReportEmail(cardsRelay)
+
+        assertFalse(report.contains("TEST-6A3A-36D8-F87E"))
+        assertFalse(report.contains("8107"))
+        assertFalse(report.contains("redeem/secret"))
+        assertTrue(report.contains("id: order-1"))
+        assertTrue(report.contains("fiatAmount: 10.00"))
+        assertTrue(report.contains("error code: ORDER_REFUSED"))
+
+        // other providers' reports are unchanged
+        val piggyCards = CTXSpendException("PiggyCards error", ServiceName.PiggyCards, 500, null)
+            .apply { giftCardResponse = card }
+        assertTrue(viewModel.createReportEmail(piggyCards).contains("cardNumber: TEST-6A3A-36D8-F87E"))
     }
 
     @Test

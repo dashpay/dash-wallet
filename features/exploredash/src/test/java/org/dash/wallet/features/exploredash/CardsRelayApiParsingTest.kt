@@ -116,7 +116,7 @@ class CardsRelayApiParsingTest {
         api,
         config,
         mockk<TokenAuthenticator>(),
-        mockk<WalletDataProvider> { every { currentReceiveAddressStringLive() } returns refundAddress }
+        mockk<WalletDataProvider> { every { freshReceiveAddressStringLive() } returns refundAddress }
     )
 
     private val fixedMerchant = """

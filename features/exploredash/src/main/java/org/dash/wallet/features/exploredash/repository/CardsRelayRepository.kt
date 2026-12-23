@@ -17,10 +17,11 @@
 package org.dash.wallet.features.exploredash.repository
 
 import com.google.zxing.BarcodeFormat
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.WalletDataProvider
-import org.dash.wallet.common.currentReceiveAddressStringOffMain
 import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.common.freshReceiveAddressStringOffMain
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderItem
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
@@ -38,10 +39,12 @@ import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
 import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.slf4j.LoggerFactory
+import java.io.IOException
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * CardsRelay client API v1. Login, tokens and errors follow CTX; orders take one card and one
@@ -60,6 +63,16 @@ class CardsRelayRepository(
     companion object {
         private val log = LoggerFactory.getLogger(CardsRelayRepository::class.java)
         const val DASH_PAYMENT_KEY = "DASH.DASH"
+
+        /** Code of a POST /gift-cards that is still being handled for the same Idempotency-Key. */
+        const val REQUEST_IN_PROGRESS = "REQUEST_IN_PROGRESS"
+
+        /** Retries of one order: the same Idempotency-Key and refund address each time. */
+        const val MAX_ORDER_RETRIES = 2
+        private val NO_RESPONSE_RETRY_DELAY = 1.seconds
+
+        /** The longest `retryAfter` waited out here; a longer one is left to the user to retry later. */
+        const val MAX_RETRY_AFTER_SECONDS = 10
     }
 
     private val merchantMap = ConcurrentHashMap<String, CardsRelayMerchantResponse>()
@@ -150,7 +163,11 @@ class CardsRelayRepository(
             val inStock = merchant.stockByDenomination(listOf(item.value))[item.value] ?: 0
             require(item.quantity <= inStock) { "only $inStock of ${item.value} in stock at $merchantId" }
         }
-        val refundAddress = walletDataProvider.currentReceiveAddressStringOffMain()
+        // a fresh regular (P2PKH) address of this wallet: CardsRelay never refunds to a shielded one, and the
+        // order keeps it for good. Taken once, so a retry of this order sends the same one. After the SDK cutover
+        // this is the next unused address, not a reserved one: orders share it until it receives a payment
+        // (https://github.com/dashpay/dash-wallet/issues/1885, https://github.com/dashpay/platform/issues/5276).
+        val refundAddress = walletDataProvider.freshReceiveAddressStringOffMain()
         val request = if (isRange) {
             require(item.quantity == 1) { "a CardsRelay range card is ordered one at a time" }
             CardsRelayOrderRequest(
@@ -169,8 +186,8 @@ class CardsRelayRepository(
                 items = listOf(CardsRelayOrderItem(merchant.denominationString(item.value), item.quantity))
             )
         }
-        // one key per purchase attempt; the request is not retried here
-        val response = api.createOrder(UUID.randomUUID().toString(), request)
+        // one key per purchase attempt, kept with the refund address for the retries of this order
+        val response = createOrder(UUID.randomUUID().toString(), request)
         val orderId = response.requireId()
         log.info("CardsRelay order {} created: status {}, expires {}", orderId, response.status, response.expiresAt)
 
@@ -192,6 +209,39 @@ class CardsRelayRepository(
         // one local card per unit, like PiggyCards: they share the order id and are matched by position
         return (0 until item.quantity).map {
             response.toGiftCardInfo(orderId, cardFiatAmount = cardValue)
+        }
+    }
+
+    /**
+     * POST /gift-cards, retried up to [MAX_ORDER_RETRIES] times with the same [idempotencyKey] and
+     * [request], so a retry can only return the order already created, never a second one: when no
+     * response came back (the order may exist), and on REQUEST_IN_PROGRESS after its `retryAfter`, when that
+     * is at most [MAX_RETRY_AFTER_SECONDS]: a longer wait is never cut short, the refusal is thrown instead.
+     * Any other answer is CardsRelay's verdict and is thrown as it is.
+     */
+    private suspend fun createOrder(idempotencyKey: String, request: CardsRelayOrderRequest): CardsRelayOrderResponse {
+        var retries = 0
+        while (true) {
+            try {
+                return api.createOrder(idempotencyKey, request)
+            } catch (e: CTXSpendException) {
+                val error = e.cardsRelayError
+                val wait = (error?.retryAfterSeconds ?: 1).coerceAtLeast(1)
+                if (error?.code != REQUEST_IN_PROGRESS || retries >= MAX_ORDER_RETRIES ||
+                    wait > MAX_RETRY_AFTER_SECONDS
+                ) {
+                    throw e
+                }
+                log.info("CardsRelay order still in progress: retrying in {} s with the same key", wait)
+                delay(wait.seconds)
+            } catch (e: IOException) {
+                if (retries >= MAX_ORDER_RETRIES) {
+                    throw e
+                }
+                log.warn("no answer to the CardsRelay order: retrying with the same key", e)
+                delay(NO_RESPONSE_RETRY_DELAY)
+            }
+            retries++
         }
     }
 
@@ -296,6 +346,7 @@ class CardsRelayRepository(
             paymentUrls = paymentUrls,
             rejectionReason = reason,
             refundTxId = refund?.txId,
+            refundCryptoAmount = refund?.cryptoAmount,
             partialRefundCards = partialRefund?.cardsRefunded,
             partialRefundStatus = partialRefund?.status
         )

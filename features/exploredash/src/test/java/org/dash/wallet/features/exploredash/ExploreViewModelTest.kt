@@ -18,16 +18,19 @@
 package org.dash.wallet.features.exploredash
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
+import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -54,6 +57,7 @@ import org.dash.wallet.features.exploredash.ui.explore.ExploreViewModel
 import org.dash.wallet.features.exploredash.ui.explore.FilterMode
 import org.dash.wallet.features.exploredash.ui.explore.ScreenState
 import org.dash.wallet.features.exploredash.utils.ExploreConfig
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -305,6 +309,29 @@ class ExploreViewModelTest {
     @get:Rule var rule: TestRule = InstantTaskExecutorRule()
     @get:Rule var mainCoroutineRule = MainCoroutineRule()
 
+    private val viewModels = mutableListOf<ExploreViewModel>()
+
+    private fun track(viewModel: ExploreViewModel) {
+        viewModels.add(viewModel)
+    }
+
+    /**
+     * Runs before the rule resets Main. Both scopes keep collecting after a test: [ExploreViewModel.location]
+     * on viewModelScope, with producers on Dispatchers.IO, and the search flows on the worker scope, which
+     * subscribe to paging flows shared in viewModelScope. Work of either that resumes on Main after the reset
+     * fails a later test. The worker scope is not a child of viewModelScope and onCleared() does not cancel
+     * it on this branch (master's #1879 does), so its job is read by reflection; once #1879 is merged in,
+     * clearing a ViewModelStore that holds the view model does both.
+     */
+    @After
+    fun cancelViewModelWork() {
+        cancelAndAwait(viewModels.map { workerJobOf(it) })
+        cancelAndAwait(viewModels.map { it.viewModelScope.coroutineContext.job })
+    }
+
+    private fun workerJobOf(viewModel: ExploreViewModel): Job =
+        ExploreViewModel::class.java.getDeclaredField("workerJob").apply { isAccessible = true }.get(viewModel) as Job
+
     private val networkState = mock<NetworkStateInt> {
         on { isConnected } doReturn MutableStateFlow(true)
         on { observeCountryFromIP() } doReturn flowOf("US")
@@ -344,7 +371,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 analyticsService
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             viewModel.setFilterMode(FilterMode.All) // Set filter mode before other operations
             viewModel.setFilters("", territory, 5, SortOption.Name, DenomOption.Both)
@@ -405,7 +432,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 analyticsService
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             viewModel.setFilterMode(FilterMode.Nearby)
             viewModel.searchBounds = bounds
@@ -469,7 +496,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 analyticsService
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             viewModel.setFilterMode(FilterMode.All)
             viewModel.setFilters("", territory, 5, SortOption.Name, DenomOption.Both)
@@ -544,7 +571,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 analyticsService
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             viewModel.setFilterMode(FilterMode.Nearby)
             viewModel.searchBounds =
@@ -603,7 +630,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 mock<AnalyticsService>()
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             // searchBounds is deliberately never set — location services unavailable
 
@@ -668,7 +695,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 mock<AnalyticsService>()
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             viewModel.setFilterMode(FilterMode.Nearby)
             viewModel.monitorUserLocation()
@@ -728,7 +755,7 @@ class ExploreViewModelTest {
             networkState,
             mockPreferences,
             mock<AnalyticsService>()
-        ).also { it.init(ExploreTopic.Merchants) }
+        ).also(::track).also { it.init(ExploreTopic.Merchants) }
     }
 
     private fun addressLessLocation(locationId: Int): Merchant =
@@ -896,7 +923,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 mock<AnalyticsService>()
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             viewModel.setFilterMode(FilterMode.Nearby)
             viewModel.monitorUserLocation()
@@ -977,7 +1004,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 mock<AnalyticsService>()
-            )
+            ).also(::track)
             viewModel.init(ExploreTopic.Merchants)
             viewModel.setFilterMode(FilterMode.Nearby)
             // location is still denied, and the map never produced bounds
@@ -1033,7 +1060,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 analyticsService
-            )
+            ).also(::track)
             viewModel.setPhysicalResults(merchants)
             viewModel.onMapMarkerSelected(5)
 
@@ -1060,7 +1087,7 @@ class ExploreViewModelTest {
             network,
             mockPreferences,
             mock<AnalyticsService>()
-        )
+        ).also(::track)
     }
 
     private fun verifyExcludedInTheList(country: String, excludeProvider: String) {
@@ -1161,6 +1188,23 @@ class ExploreViewModelTest {
         assertEquals(true, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
 
         viewModel.openSearchResults()
+        assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
+    }
+
+    @Test
+    fun pendingBuy_isNoLongerSelected_whenARefreshLeavesNoActiveProvider() = runBlocking {
+        val viewModel = viewModelIn(
+            "US",
+            mockDataSource { onBlocking { getGiftCardProvidersFor(any()) } doReturn listOf(cardsRelayOffer) }
+        )
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+        assertEquals(true, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
+
+        // the only offer goes inactive: the selection stays on it, but it cannot be bought from
+        val opened = viewModel.selectedItem.value as Merchant
+        viewModel.updateSelectedItem(opened.deepCopy(giftCardProviders = listOf(cardsRelayOffer.copy(active = false))))
+
+        assertEquals(GiftCardProviderType.CardsRelay, viewModel.selectedProvider.value)
         assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
     }
 

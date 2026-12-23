@@ -261,6 +261,10 @@
     <string name="gift_card_provider_unavailable">%s is temporarily unavailable. No order was placed. Please try again in a few minutes.</string>
     <string name="gift_card_amounts_unavailable">Could not load the amounts for this card from %s. Please try again in a few minutes.</string>
     <string name="gift_card_try_again_shortly">Too many orders were placed in a short time. Please try again in a few minutes.</string>
+    <string name="gift_card_request_in_progress">%s is still processing an earlier attempt of this order. Nothing was paid. Please try again in a few minutes.</string>
+    <string name="gift_card_order_refused">%s did not accept this order. Nothing was paid. Please contact support so we can look into it.</string>
+    <string name="gift_card_amount_sold_out">This amount is sold out at %s. Nothing was paid. Please choose another amount or another provider.</string>
+    <string name="gift_card_provider_merchant_disabled">%s is not selling this gift card right now. Nothing was paid. Please choose another provider.</string>
     <string name="gift_card_limit_error">The purchase limits for this merchant have changed.  Please contact CTX Support for more information.</string>
     <string name="gift_card_limit_error_support">The purchase limits for this merchant have changed. Please contact support for more information.</string>
     <string name="gift_card_server_error">For some reason we were not able to buy a gift card. Please contact %s Support to report the problem.</string>
@@ -280,6 +284,9 @@
     <string name="gift_card_delay">It is taking more time than usual to retrieve this card. Please contact <a href="contact:support">support@dash.org</a> if it takes much longer.</string>
     <string name="gift_card_refund_pending">This card could not be issued. Your payment is being refunded to your wallet; there is nothing you need to do.</string>
     <string name="gift_card_refunded">This card could not be issued. Your payment was refunded to your wallet.</string>
+    <string name="gift_card_refunded_amount">This card could not be issued. %1$s DASH was refunded to your wallet.</string>
+    <string name="gift_card_refunded_amount_tx">This card could not be issued. %1$s DASH was refunded to your wallet in transaction %2$s.</string>
+    <string name="gift_card_order_underpaid">Your payment was less than the price of this order. CardsRelay will either accept it and issue the card, or refund it to your wallet. You do not need to send anything more.</string>
     <string name="gift_card_refunded_tx">This card could not be issued. Your payment was refunded to your wallet in transaction %s.</string>
     <string name="gift_card_order_expired_paid">This order expired before your payment was confirmed. CardsRelay will either complete it or return your payment to your wallet; you do not need to pay again.</string>
     <string name="gift_card_order_cancelled_paid">This order was cancelled. Your payment will be returned to your wallet; you do not need to pay again.</string>

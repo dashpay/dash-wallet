@@ -20,9 +20,9 @@ package org.dash.wallet.features.exploredash
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.resetMain
@@ -72,8 +72,7 @@ class GiftCardDetailsAccountRequiredTest {
     @After
     fun tearDown() {
         // a view model still polling would resume its IO lookup on Main after resetMain, in a later test
-        viewModels.forEach { it.viewModelScope.cancel() }
-        Thread.sleep(100)
+        cancelAndAwait(viewModels.map { it.viewModelScope.coroutineContext.job }, scheduler)
         Dispatchers.resetMain()
     }
 

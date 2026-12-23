@@ -18,6 +18,7 @@
 package org.dash.wallet.features.exploredash.ui.dashspend
 
 import android.content.Intent
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.*
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
@@ -413,6 +414,13 @@ class DashSpendViewModel @Inject constructor(
      */
     @Volatile
     private var cardsRelayLiveDetailsFor: String? = null
+
+    /**
+     * Whether [purchaseGiftCard] can order from the merchant now held: always for CTX and PiggyCards, and for
+     * CardsRelay only while that merchant's live details are loaded.
+     */
+    fun canOrderFromHeldDetails(): Boolean = selectedProvider != GiftCardProviderType.CardsRelay ||
+        _giftCardMerchant.value?.merchantId.let { it != null && it == cardsRelayLiveDetailsFor }
 
     fun setGiftCardMerchant(merchant: Merchant?) {
         log.info(
@@ -1193,7 +1201,8 @@ class DashSpendViewModel @Inject constructor(
         return savedStateHandle.get<String>(SELECTED_PROVIDER_KEY)
     }
 
-    private fun createReportEmail(ex: CTXSpendException?): String {
+    @VisibleForTesting
+    internal fun createReportEmail(ex: CTXSpendException?): String {
         val report = StringBuilder()
         report.append("${ex?.serviceName ?: "DashSpend"} Issue Report").append("\n")
         _giftCardMerchant.value?.let { merchant ->
@@ -1229,24 +1238,36 @@ class DashSpendViewModel @Inject constructor(
             exception.errorCode?.let {
                 report.append("code: ").append(it).append("\n")
             }
+            if (exception.serviceName == ServiceName.CardsRelay) {
+                exception.apiErrorCode?.let { report.append("error code: ").append(it).append("\n") }
+                exception.giftCardResponse?.rejectionReason?.let {
+                    report.append("reason: ").append(it).append("\n")
+                }
+            }
             exception.errorBody?.let {
                 report.append("body:\n").append(it).append("\n")
             }
             exception.giftCardResponse?.let { giftCard ->
+                // CardsRelay: never the card number, PIN or redeem link, which redeem the card
+                val redeemsCard = exception.serviceName == ServiceName.CardsRelay
                 report.append("Gift Card Information: ").append("\n")
                     .append("id: ").append(giftCard.id).append("\n")
                     .append("status: ").append(giftCard.status).append("\n")
-                    .append("barcodeUrl: ").append(giftCard.barcodeUrl ?: "N/A").append("\n")
-                    .append("cardNumber: ").append(giftCard.cardNumber ?: "N/A").append("\n")
-                    .append("cardPin: ").append(giftCard.cardPin ?: "N/A").append("\n")
-                    .append("cryptoAmount: ").append(giftCard.cryptoAmount ?: "N/A").append("\n")
+                if (!redeemsCard) {
+                    report.append("barcodeUrl: ").append(giftCard.barcodeUrl ?: "N/A").append("\n")
+                        .append("cardNumber: ").append(giftCard.cardNumber ?: "N/A").append("\n")
+                        .append("cardPin: ").append(giftCard.cardPin ?: "N/A").append("\n")
+                }
+                report.append("cryptoAmount: ").append(giftCard.cryptoAmount ?: "N/A").append("\n")
                     .append("cryptoCurrency: ").append(giftCard.cryptoCurrency ?: "N/A").append("\n")
                     .append("paymentCryptoNetwork: ").append(giftCard.paymentCryptoNetwork).append("\n")
                     .append("paymentId: ").append(giftCard.paymentId).append("\n")
                     .append("percentDiscount: ").append(giftCard.percentDiscount).append("\n")
                     .append("rate: ").append(giftCard.rate).append("\n")
-                    .append("redeemUrl: ").append(giftCard.redeemUrl).append("\n")
-                    .append("fiatAmount: ").append(giftCard.fiatAmount ?: "N/A").append("\n")
+                if (!redeemsCard) {
+                    report.append("redeemUrl: ").append(giftCard.redeemUrl).append("\n")
+                }
+                report.append("fiatAmount: ").append(giftCard.fiatAmount ?: "N/A").append("\n")
                     .append("fiatCurrency: ").append(giftCard.fiatCurrency ?: "N/A").append("\n")
                     .append("paymentUrls: ").append(giftCard.paymentUrls?.toString() ?: "N/A").append("\n")
             }

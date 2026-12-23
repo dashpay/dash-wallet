@@ -734,10 +734,16 @@ class ExploreViewModel @Inject constructor(
         _selectedProvider.value = provider
     }
 
-    /** Whether the details are open and still show [merchantId] with [provider] selected. */
+    /**
+     * Whether the details are open and still show [merchantId] with [provider] selected and buyable. A refresh
+     * that leaves no active row keeps the selection on the inactive one, so the row is checked as the Buy
+     * button checks it: a merchant without a row for [provider] stays buyable.
+     */
     fun isSelected(merchantId: String?, provider: GiftCardProviderType): Boolean {
+        val merchant = _selectedItem.value as? Merchant ?: return false
         return (screenState.value == ScreenState.Details || screenState.value == ScreenState.DetailsGrouped) &&
-            (_selectedItem.value as? Merchant)?.merchantId == merchantId && _selectedProvider.value == provider
+            merchant.merchantId == merchantId && _selectedProvider.value == provider &&
+            merchant.giftCardProviders.find { it.provider == provider.name }?.active ?: true
     }
 
     private fun applyProvider(provider: GiftCardProvider?) {

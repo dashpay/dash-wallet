@@ -33,6 +33,24 @@ enum class CardsRelayOrderError {
     /** Orders came too fast (too soon after the last one, or too many in a short window): wait, then retry. */
     TRY_AGAIN_SHORTLY,
 
+    /** REQUEST_IN_PROGRESS still, after the repository's own retries: nothing was paid; try again later. */
+    REQUEST_IN_PROGRESS,
+
+    /** ORDER_REFUSED: CardsRelay gives no reason. Support can ask CardsRelay to lift a block. */
+    ORDER_REFUSED,
+
+    /** OUT_OF_STOCK: the amount sold out. Another amount or provider can still be chosen. */
+    OUT_OF_STOCK,
+
+    /** MERCHANT_DISABLED: CardsRelay doesn't sell this card now. Another provider can still be chosen. */
+    MERCHANT_DISABLED,
+
+    /**
+     * A wallet bug the user can't fix: VALIDATION_ERROR naming `refundAddress` (missing, wrong network or bad
+     * checksum), or IDEMPOTENCY_CONFLICT (one key sent with another order). A general error, logged.
+     */
+    WALLET_ERROR,
+
     /** 401 AUTH_INVALID, and the token refresh dropped the session: sign in again. */
     SIGN_IN_AGAIN,
 
@@ -46,6 +64,12 @@ enum class CardsRelayOrderError {
         const val CODE_UNPAID_ORDERS_BLOCK = "UNPAID_ORDERS_BLOCK"
         const val CODE_DAILY_LIMIT_REACHED = "DAILY_LIMIT_REACHED"
         const val CODE_RATE_LIMITED = CardsRelayApiError.RATE_LIMITED
+        const val CODE_REQUEST_IN_PROGRESS = CardsRelayRepository.REQUEST_IN_PROGRESS
+        const val CODE_ORDER_REFUSED = "ORDER_REFUSED"
+        const val CODE_OUT_OF_STOCK = "OUT_OF_STOCK"
+        const val CODE_MERCHANT_DISABLED = "MERCHANT_DISABLED"
+        const val CODE_IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"
+        const val FIELD_REFUND_ADDRESS = "refundAddress"
 
         private val TRY_AGAIN_SHORTLY_CODES = setOf(CODE_RATE_LIMITED)
 
@@ -62,6 +86,13 @@ enum class CardsRelayOrderError {
                 error.code == CODE_UNPAID_ORDERS_BLOCK -> UNPAID_ORDERS_BLOCK
                 error.code == CODE_DAILY_LIMIT_REACHED -> DAILY_LIMIT
                 error.code in TRY_AGAIN_SHORTLY_CODES -> TRY_AGAIN_SHORTLY
+                error.code == CODE_REQUEST_IN_PROGRESS -> REQUEST_IN_PROGRESS
+                error.code == CODE_ORDER_REFUSED -> ORDER_REFUSED
+                error.code == CODE_OUT_OF_STOCK -> OUT_OF_STOCK
+                error.code == CODE_MERCHANT_DISABLED -> MERCHANT_DISABLED
+                error.code == CODE_IDEMPOTENCY_CONFLICT -> WALLET_ERROR
+                error.code == CardsRelayApiError.VALIDATION_ERROR &&
+                    FIELD_REFUND_ADDRESS in error.fields -> WALLET_ERROR
                 error.isTemporary -> TEMPORARILY_UNAVAILABLE
                 else -> null
             }

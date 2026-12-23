@@ -23,10 +23,10 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -100,8 +100,7 @@ class GiftCardDetailsViewModelTest {
     @After
     fun tearDown() {
         // A view model that is still polling would answer into the next test
-        viewModels.forEach { it.viewModelScope.cancel() }
-        Thread.sleep(100)
+        cancelAndAwait(viewModels.map { it.viewModelScope.coroutineContext.job }, dispatcher.scheduler)
         Dispatchers.resetMain()
     }
 
