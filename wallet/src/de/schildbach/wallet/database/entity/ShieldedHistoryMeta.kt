@@ -83,7 +83,8 @@ data class ShieldedNoteFirstSeen(
  *
  * @property maxNotePosition the last tree position the wallet's own account had scanned, or its
  *   highest note's position if that is higher. The tree is shared by every account, so this also
- *   covers an identity's account whose old notes are found only later. A baseline saved before
+ *   covers an identity's account whose old notes are found only later. -1 when that scan
+ *   completed on an empty tree: every note is newer. A baseline saved before
  *   this covered the scan holds the highest note's position alone (-1 for none) and is kept.
  */
 @Entity(tableName = "shielded_history_baseline")

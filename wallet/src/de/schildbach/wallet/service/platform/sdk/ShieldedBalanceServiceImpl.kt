@@ -75,7 +75,10 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedActivityEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
+import org.dashfoundation.dashsdk.wallet.ShieldedBalanceSource
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedLocalAccountBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedLocalBalanceState
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
@@ -106,6 +109,15 @@ internal fun creditsToDash(credits: Long): Dash {
     require(credits >= 0) { "credits must be non-negative" }
     return Dash(credits / CREDITS_PER_DUFF)
 }
+
+/**
+ * Whether [account] completed a scan in this session that ended at index 0: the tree held no note
+ * then, so every note is newer. A rescan never looks like this: it rewinds the stored index to 0
+ * but keeps the last completed scan's index here, and an index restored from storage (a rewound
+ * one included) is `RESTORED`, not scanned. Pure.
+ */
+internal fun isCompletedEmptyScan(account: ShieldedLocalAccountBalance?): Boolean =
+    account != null && account.source == ShieldedBalanceSource.SCANNED_THIS_SESSION && account.lastScannedIndex == 0L
 
 /**
  * The credits of [notes] that belong to the wallet's own shielded account
@@ -1016,9 +1028,16 @@ interface ShieldedSource {
     /**
      * How many commitment-tree positions [account] has scanned, i.e. the next one to scan
      * (`shieldedDao().getSyncState`), or null when the SDK has stored none. Stored by the SDK in
-     * the transaction of the pass's notes, before it reports the pass completed.
+     * the transaction of the pass's notes, before it reports the pass completed. 0 is either a
+     * completed scan of an empty tree or the rewound start of a rescan: [completedEmptyScan].
      */
     suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long?
+
+    /**
+     * Whether the SDK last announced that [account] completed a scan in this session and the
+     * tree was empty ([isCompletedEmptyScan]); false while nothing was announced.
+     */
+    suspend fun completedEmptyScan(walletId: ByteArray, account: Int): Boolean
 
     /**
      * The wallet's OVK-recovered sent notes (`shieldedDao().observeOutgoingNotesByWallet`)
@@ -1355,6 +1374,11 @@ internal class DashSdkShieldedSource(
 
     override suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long? =
         database().shieldedDao().getSyncState(walletId, account)?.lastSyncedIndex
+
+    override suspend fun completedEmptyScan(walletId: ByteArray, account: Int): Boolean {
+        val state = manager().shieldedBalances.value[wireHexOf(walletId)]?.state
+        return isCompletedEmptyScan((state as? ShieldedLocalBalanceState.Ready)?.snapshot?.accounts?.get(account))
+    }
 
     override fun observeOutgoingNotes(walletId: ByteArray): Flow<List<ShieldedOutgoingNoteEntity>> =
         flow { emitAll(database().shieldedDao().observeOutgoingNotesByWallet(walletId)) }
@@ -3903,8 +3927,11 @@ class ShieldedBalanceServiceImpl internal constructor(
         val walletId = walletIdFromHex(walletIdHex) ?: return null
         return try {
             withContext(Dispatchers.IO) {
-                // The next index to scan, so the last one scanned is one below; 0 is none.
-                source.lastSyncedNoteIndex(walletId, DEFAULT_SHIELDED_ACCOUNT)?.takeIf { it > 0 }?.minus(1)
+                // The next index to scan, so the last one scanned is one below. 0 counts only
+                // when a completed scan found the tree empty: a rescan rewinds to 0 too.
+                source.lastSyncedNoteIndex(walletId, DEFAULT_SHIELDED_ACCOUNT)
+                    ?.takeIf { it > 0 || source.completedEmptyScan(walletId, DEFAULT_SHIELDED_ACCOUNT) }
+                    ?.minus(1)
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t

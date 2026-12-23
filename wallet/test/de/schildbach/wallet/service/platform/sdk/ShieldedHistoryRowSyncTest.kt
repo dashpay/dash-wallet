@@ -23,6 +23,7 @@ import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -852,6 +853,46 @@ class ShieldedHistoryRowSyncTest {
         }
         assertEquals(50_000L, identityRowTime(arrived.id))
         assertEquals(100L, db.shieldedHistoryMetaDao().getBaseline(walletA)?.maxNotePosition)
+    }
+
+    /** The real service's answer for a stored index of 0, which [completedEmpty] tells apart. */
+    private fun scannedPositionAtIndexZero(completedEmpty: Boolean): Long? = runBlocking {
+        val source = mockk<ShieldedSource>()
+        coEvery { source.lastSyncedNoteIndex(any(), 0) } returns 0L
+        coEvery { source.completedEmptyScan(any(), 0) } returns completedEmpty
+        ShieldedBalanceServiceImpl(
+            source = source,
+            dashPayConfig = mockk<DashPayConfig>(relaxed = true),
+            shieldedDbPath = { "db" },
+            displayHrp = { "tdash" },
+            fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        ).lastScannedNotePosition(walletA)
+    }
+
+    @Test
+    fun aFirstSyncOfAnEmptyTree_setsABaseline_soTheVeryFirstReceiptIsDated() = runBlocking {
+        val sync = namedSync()
+        scannedPosition = { scannedPositionAtIndexZero(completedEmpty = true) }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, emptyList()), syncReady = true)
+
+        val first = "01".repeat(32)
+        positions = { mapOf(first to 0L) }
+        scannedPosition = { 0L }
+        nowMs = 50_000L
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receipt(first, 1))), syncReady = true)
+        assertEquals(50_000L, shieldedRow(first)?.time)
+    }
+
+    @Test
+    fun anIndexRewoundByARescan_setsNoBaseline_andDatesNoHistory() = runBlocking {
+        val sync = namedSync()
+        val historic = "01".repeat(32)
+        positions = { mapOf(historic to 5L) }
+        scannedPosition = { scannedPositionAtIndexZero(completedEmpty = false) }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receipt(historic, 1))), syncReady = true)
+        assertEquals(null, db.shieldedHistoryMetaDao().getBaseline(walletA))
+        val row = checkNotNull(shieldedRow(historic))
+        assertTrue(isUnknownDateHistoryRow(row.rowId, row.time))
     }
 
     @Test

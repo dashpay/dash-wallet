@@ -58,6 +58,8 @@ import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedActivityEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
+import org.dashfoundation.dashsdk.wallet.ShieldedBalanceSource
+import org.dashfoundation.dashsdk.wallet.ShieldedLocalAccountBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
@@ -443,6 +445,11 @@ class ShieldedBalanceServiceTest {
         var lastSyncedIndex: (Int) -> Long? = { null }
 
         override suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long? = lastSyncedIndex(account)
+
+        /** Whether an account's last completed scan found the tree empty ([completedEmptyScan]); may throw. */
+        var emptyScan: (Int) -> Boolean = { false }
+
+        override suspend fun completedEmptyScan(walletId: ByteArray, account: Int): Boolean = emptyScan(account)
 
         override fun observeAllNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
             combine(notesFlow, spentNotesFlow) { unspent, spent -> unspent + spent }
@@ -3341,11 +3348,23 @@ class ShieldedBalanceServiceTest {
         source.lastSyncedIndex = { account -> if (account == 0) 101L else 7L }
         assertEquals(100L, service.lastScannedNotePosition(walletIdHex))
         assertNull(service.lastScannedNotePosition("zz"))
-        // Nothing scanned yet, or a rescan running: no position, never -1.
+        // Rewound by a rescan: no position, never -1.
         source.lastSyncedIndex = { 0L }
         assertNull(service.lastScannedNotePosition(walletIdHex))
+        // A completed scan of an empty tree: nothing precedes the first note.
+        source.emptyScan = { account -> account == 0 }
+        assertEquals(-1L, service.lastScannedNotePosition(walletIdHex))
+        // Nothing stored: unknown, whatever was announced.
         source.lastSyncedIndex = { null }
         assertNull(service.lastScannedNotePosition(walletIdHex))
+
+        source.lastSyncedIndex = { 0L }
+        source.emptyScan = { throw IllegalStateException("manager gone") }
+        try {
+            service.lastScannedNotePosition(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
 
         source.lastSyncedIndex = { throw IllegalStateException("db closed") }
         try {
@@ -3353,6 +3372,20 @@ class ShieldedBalanceServiceTest {
             fail("expected ShieldedStoreReadException")
         } catch (expected: ShieldedStoreReadException) {
         }
+    }
+
+    @Test
+    fun aCompletedEmptyScan_isOnlyOneThatEndedAtZeroInThisSession() {
+        fun account(lastScannedIndex: Long?, source: ShieldedBalanceSource) =
+            ShieldedLocalAccountBalance(0L, established = true, lastScannedIndex = lastScannedIndex, source = source)
+
+        assertTrue(isCompletedEmptyScan(account(0L, ShieldedBalanceSource.SCANNED_THIS_SESSION)))
+        // A rescan keeps the index the last completed scan reached.
+        assertFalse(isCompletedEmptyScan(account(9L, ShieldedBalanceSource.SCANNED_THIS_SESSION)))
+        // A rewound index restored after a restart, or no scan at all.
+        assertFalse(isCompletedEmptyScan(account(0L, ShieldedBalanceSource.RESTORED)))
+        assertFalse(isCompletedEmptyScan(account(null, ShieldedBalanceSource.NO_HISTORY)))
+        assertFalse(isCompletedEmptyScan(null))
     }
 
     @Test

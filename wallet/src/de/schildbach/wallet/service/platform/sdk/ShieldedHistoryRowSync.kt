@@ -320,7 +320,7 @@ class ShieldedHistoryRowSync internal constructor(
         val meta = historyMeta
         // The wallet's first-seen baseline (MO-1248), set once: by the first pass after the
         // first sync finished. A failed read or write throws: nothing is written this pass.
-        // No recorded scan position (null) is not "nothing before now": a later pass sets it.
+        // No known scan position (null) is not "nothing before now" (-1): a later pass sets it.
         var baselinePosition = meta?.getBaseline(snapshot.walletIdHex)?.maxNotePosition
         val establishBaseline = meta != null && baselinePosition == null && syncReady
         val positionsByCmx = if (establishBaseline || snapshot.entries.any { it.timestampMs <= 0 }) {
