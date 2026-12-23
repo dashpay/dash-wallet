@@ -154,7 +154,41 @@ class SendCoinsSessionLockTest {
 
     private val sendOutcome = MutableStateFlow<SendCoinsViewModel.SendOutcome?>(null)
     private val paymentOutcomeUnknown = MutableStateFlow(false)
-    private val biometrics = mockk<BiometricHelper>(relaxed = true)
+
+    /** The one helper the lock screen and the send screen share. Off unless a test enables it. */
+    private var biometricsEnabled = false
+    private var pendingPrompt: ((String?, Exception?) -> Unit)? = null
+    private val biometricEvents = mutableListOf<String>()
+    private val biometrics = mockk<BiometricHelper>(relaxed = true) {
+        every { isEnabled } answers { biometricsEnabled }
+        every { getPassword(any(), any(), any()) } answers {
+            biometricEvents += if (secondArg()) "lock screen prompt" else "send prompt"
+            pendingPrompt = thirdArg()
+        }
+        every { cancelPending() } answers {
+            pendingPrompt?.let {
+                pendingPrompt = null
+                biometricEvents += "cancelled"
+                it(null, null)
+            }
+        }
+    }
+
+    /** Send's own prompts are biometric from now on. */
+    private fun promptWithBiometrics() {
+        coEvery { authManager.authenticate(any(), any<Boolean>()) } coAnswers {
+            suspendCancellableCoroutine { continuation ->
+                biometrics.getPassword(activity, false) { pin, _ -> continuation.resume(pin) }
+            }
+        }
+    }
+
+    private fun acceptFinger() {
+        val prompt = checkNotNull(pendingPrompt) { "no live prompt" }
+        pendingPrompt = null
+        prompt(PIN, null)
+        idle()
+    }
 
     private val dryRunSuccessful = MutableLiveData(true)
     private val dryRun = SendCoinsViewModel.DryRunResult(
@@ -199,8 +233,12 @@ class SendCoinsSessionLockTest {
     private lateinit var activity: HostActivity
     private lateinit var screen: SendCoinsFragment
 
-    /** A contact send ([quickScan] false) or a quick scan: both keep unlocked and hide the balance. */
-    private fun open(quickScan: Boolean) {
+    /**
+     * A contact send ([quickScan] false) or a quick scan: both keep unlocked and hide the balance.
+     * Without [keepUnlocked], a payment link; [attachLate] as when its request is still parsed
+     * while the activity starts.
+     */
+    private fun open(quickScan: Boolean, keepUnlocked: Boolean = true, attachLate: Boolean = false) {
         val context = RuntimeEnvironment.getApplication()
         shadowOf(context.packageManager).addOrUpdateActivity(
             ActivityInfo().apply {
@@ -213,7 +251,7 @@ class SendCoinsSessionLockTest {
         controller = Robolectric.buildActivity(
             HostActivity::class.java,
             Intent(context, HostActivity::class.java)
-                .putExtra(LockScreenActivity.INTENT_EXTRA_KEEP_UNLOCKED, true)
+                .putExtra(LockScreenActivity.INTENT_EXTRA_KEEP_UNLOCKED, keepUnlocked)
                 .putExtra(LockScreenActivity.INTENT_EXTRA_NO_BLOCKCHAIN_SERVICE, true)
         )
         activity = controller.get()
@@ -237,7 +275,7 @@ class SendCoinsSessionLockTest {
         // PinRetryController's class initializer reads the application's preferences.
         ReflectionHelpers.setStaticField(WalletApplication::class.java, "instance", activity.walletApplication)
         activity.pinRetryController = mockk(relaxed = true)
-        activity.biometricHelper = mockk(relaxed = true)
+        activity.biometricHelper = biometrics
         activity.packageInfoProvider = mockk(relaxed = true)
         activity.authenticationManager = authManager
         activity.analyticsService = mockk(relaxed = true)
@@ -269,9 +307,14 @@ class SendCoinsSessionLockTest {
         screen = SendCoinsFragment().apply {
             arguments = SendCoinsFragmentArgs(PaymentIntent.fromAddress(ADDRESS, null), quickScan).toBundle()
         }
-        // As the navigation graph is set: before the activity starts.
+        if (attachLate) {
+            controller.start().resume().visible()
+            idle()
+        }
         activity.supportFragmentManager.beginTransaction().add(CONTAINER_ID, screen).commitNow()
-        controller.start().resume().visible()
+        if (!attachLate) {
+            controller.start().resume().visible()
+        }
         enterAmount.setAmount(NeutralCoin.CENT)
         idle()
     }
@@ -341,7 +384,8 @@ class SendCoinsSessionLockTest {
     }
 
     private fun comeBack() {
-        controller.start().resume()
+        // Not start(): resume() would then start the activity a second time.
+        controller.restart().resume()
         idle()
     }
 
@@ -681,5 +725,68 @@ class SendCoinsSessionLockTest {
             .findFragmentByTag(PaymentOutcomeUnknownWarning.TAG) as AdaptiveDialog
         assertTrue(warning.requireDialog().isShowing)
         assertFalse(activity.isFinishing)
+    }
+
+    @Test
+    fun aPaymentLinkOnALockedWallet_leavesTheLockScreensFingerprintPromptAlone() {
+        biometricsEnabled = true
+        sessionTimedOut = true
+        open(quickScan = false, keepUnlocked = false, attachLate = true)
+        assertTrue(activity.lockScreenDisplayed)
+        assertEquals(listOf("lock screen prompt"), biometricEvents)
+
+        acceptFinger()
+
+        assertFalse(activity.lockScreenDisplayed)
+    }
+
+    @Test
+    fun aSessionThatLocksOnReturn_cancelsTheSendPrompt_beforeTheLockScreensIsShown() {
+        biometricsEnabled = true
+        open(quickScan = false, keepUnlocked = false)
+        promptWithBiometrics()
+        tapSend()
+
+        leave()
+        sessionTimedOut = true
+        comeBack()
+
+        assertTrue(activity.lockScreenDisplayed)
+        assertEquals(listOf("send prompt", "cancelled", "lock screen prompt"), biometricEvents)
+        acceptFinger()
+        assertFalse(activity.lockScreenDisplayed)
+        assertNull(confirmation)
+        tapSend()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun theLockScreensPrompt_survivesLeavingAndComingBack() {
+        biometricsEnabled = true
+        open(quickScan = true)
+        promptWithBiometrics()
+        tapSend()
+        timerLocks()
+        val whenLocked = listOf("send prompt", "cancelled", "lock screen prompt")
+        assertEquals(whenLocked, biometricEvents)
+
+        leave()
+        comeBack()
+
+        assertEquals(whenLocked, biometricEvents)
+        assertNull(confirmation)
+    }
+
+    @Test
+    fun onAQuickScan_aFingerAcceptedWhileAway_isCancelledOnReturn() {
+        open(quickScan = true)
+        promptWithBiometrics()
+        tapBalanceEye()
+
+        leave()
+        comeBack()
+
+        assertEquals(listOf("send prompt", "cancelled"), biometricEvents)
+        assertFalse(balanceRevealed)
     }
 }

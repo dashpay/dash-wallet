@@ -324,8 +324,12 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     override fun onStart() {
         super.onStart()
         // A fingerprint accepted while the screen was away is delivered after this: too late. Not
-        // cancelled in onStop, where the pending prompt may already be the next activity's.
-        viewModel.biometricHelper.cancelPending()
+        // cancelled in onStop, where the pending prompt may already be the next activity's. While
+        // the lock screen is up the prompt is its own (a payment link opened on a locked wallet
+        // attaches this screen under it), and this screen's was cancelled when it locked.
+        if ((activity as? LockScreenActivity)?.lockScreenDisplayed == false) {
+            viewModel.biometricHelper.cancelPending()
+        }
         if (readLockedNow()) {
             onSessionLocked()
         }
