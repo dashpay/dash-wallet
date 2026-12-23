@@ -1115,6 +1115,68 @@ class InternalTransferViewModelTest {
         assertEquals(twoDash, viewModel.state.amount)
     }
 
+    /** One DASH has a fiat value at the first rate, 2 DASH do not; the others are no usable rate. */
+    private val ratesWithNoFiatValue = listOf("90000000000", "0", "-30").map { ExchangeRate("USD", it) }
+
+    @Test
+    fun `an amount with no fiat value is not switched to fiat`() {
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        ratesWithNoFiatValue.forEach { unusable ->
+            rate.value = unusable
+            val viewModel = buildViewModel()
+            viewModel.type("2")
+            assertNull(viewModel.state.secondaryAmountText)
+
+            viewModel.onCurrencySelected(dashMode = false)
+            assertTrue("$unusable", viewModel.state.dashMode)
+            assertEquals("2", viewModel.state.amountText)
+            assertTrue(viewModel.state.canContinue)
+        }
+    }
+
+    @Test
+    fun `a rate with no fiat value for the pinned or Max amount blocks Continue in fiat`() {
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        service.max[CORE to SHIELDED] = twoDash
+        for (max in listOf(false, true)) {
+            ratesWithNoFiatValue.forEach { unusable ->
+                rate.value = ExchangeRate("USD", "100")
+                val viewModel = buildViewModel()
+                if (max) viewModel.onMaxClick() else viewModel.type("2")
+                viewModel.onCurrencySelected(dashMode = false)
+                assertEquals("200.00", viewModel.state.amountText)
+                assertTrue(viewModel.state.canContinue)
+
+                rate.value = unusable
+                assertFalse("$unusable max=$max", viewModel.state.canContinue)
+                rate.value = null // it still shows no amount
+                assertFalse(viewModel.state.canContinue)
+
+                viewModel.onCurrencySelected(dashMode = true)
+                assertEquals("2", viewModel.state.amountText)
+                assertEquals(twoDash, viewModel.state.amount)
+                assertTrue(viewModel.state.canContinue)
+            }
+        }
+    }
+
+    @Test
+    fun `without a rate a pinned amount continues while its number stands, a Max tapped then does not`() {
+        rate.value = ExchangeRate("USD", "100")
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        service.max[CORE to SHIELDED] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.type("2")
+        viewModel.onCurrencySelected(dashMode = false)
+        rate.value = null
+        assertEquals("200.00", viewModel.state.amountText)
+        assertTrue(viewModel.state.canContinue)
+
+        viewModel.onMaxClick()
+        assertEquals("0", viewModel.state.amountText)
+        assertFalse(viewModel.state.canContinue)
+    }
+
     // ── amount entry: insufficient funds and the pair minimums ───────────────
 
     /** The form for [from] → [to] with [amount] entered, a 2 DASH From balance and a 1 DASH Max. */

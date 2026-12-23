@@ -488,7 +488,8 @@ data class ShieldedTransferUIState(
 
     val canContinue: Boolean
         get() = canSubmit && sourceBalanceSendable && amount.isPositive && !insufficientFunds &&
-            (dashMode || rate != null)
+            // Not for a balance no fiat value fits: the number on show is not it.
+            (dashMode || amount.toFiatAt(rate) != null)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

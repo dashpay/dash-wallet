@@ -333,7 +333,8 @@ private fun AmountPage(uiState: ExternalSendUIState, actions: ExternalSendAction
             currencyPickerShowsAll = true,
             amountMinHeight = 0.dp,
             keypadEnabled = uiState.formEditable,
-            onCurrencySelected = if (fiatCode != null && uiState.rate != null) {
+            // Entering fiat needs a rate; going back to DASH never does.
+            onCurrencySelected = if (fiatCode != null && (uiState.rate != null || !uiState.dashMode)) {
                 { index -> actions.onCurrencySelected(index == 0) }
             } else {
                 null

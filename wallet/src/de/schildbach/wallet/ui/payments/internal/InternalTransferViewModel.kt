@@ -41,6 +41,7 @@ import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
+import de.schildbach.wallet.ui.shielded.isShownAsFiat
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -192,10 +193,10 @@ data class InternalTransferUIState(
             if (code == null) Dash.ZERO else parseDecimalOrNull(amountText)?.toFiat(code)?.toDashAt(rate) ?: Dash.ZERO
         }
 
-    /** The amount in the other currency, '.'-separated for the amount page; null without a rate. */
+    /** The amount in the other currency, '.'-separated for the amount page; null without a fiat value. */
     val secondaryAmountText: String?
         get() = if (dashMode) {
-            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals() ?: if (rate == null) null else "0"
+            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals()
         } else {
             amount.toKeypadString()
         }
@@ -234,7 +235,7 @@ data class InternalTransferUIState(
             limit != null &&
             !insufficientBalance &&
             amountProblem == null &&
-            (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
+            (dashMode || amount.isShownAsFiat(amountText, fiatCode, rate)) &&
             formEditable
 }
 
@@ -620,6 +621,8 @@ class InternalTransferViewModel @Inject constructor(
         if (state.dashMode == dashMode) return
         if (!dashMode && state.rate == null) return
         val amount = state.amount
+        // An amount with no fiat value (a huge one, or an unusable rate) is not shown in fiat.
+        if (!dashMode && !amount.isZero && amount.toFiatAt(state.rate) == null) return
         val text = if (amount.isZero) "0" else displayTextFor(amount, dashMode, state.rate)
         _uiState.update {
             it.copy(

@@ -192,6 +192,19 @@ fun Fiat.toDashAt(rate: Fiat?): Dash? = rate?.takeIf { it.isPositive }?.let {
     }
 }
 
+/**
+ * Whether fiat [text], shown in [fiatCode], can stand for this exact (Max or pinned) amount at
+ * [rate]: false when the amount has no fiat value there, or [rate] is of another currency (the
+ * currency just changed). Without a rate [text] is still its rendering at the last one, unless it
+ * is zero (nothing could be rendered) or its currency is not read yet (it would show as DASH).
+ */
+internal fun Dash.isShownAsFiat(text: String, fiatCode: String?, rate: Fiat?): Boolean =
+    if (rate != null) {
+        toFiatAt(rate)?.currencyCode == fiatCode
+    } else {
+        fiatCode != null && (parseDecimalOrNull(text)?.signum() ?: 0) > 0
+    }
+
 /** "$50.00"-style formatted fiat string. */
 fun Fiat.toDisplay(): String = toFormattedString()
 

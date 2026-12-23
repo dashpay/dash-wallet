@@ -50,6 +50,7 @@ import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
+import de.schildbach.wallet.ui.shielded.isShownAsFiat
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
 import de.schildbach.wallet.ui.shielded.toDashAt
@@ -434,10 +435,10 @@ data class ExternalSendUIState(
             if (code == null) Dash.ZERO else parseDecimalOrNull(amountText)?.toFiat(code)?.toDashAt(rate) ?: Dash.ZERO
         }
 
-    /** The amount in the other currency, '.'-separated for the amount page; null without a rate. */
+    /** The amount in the other currency, '.'-separated for the amount page; null without a fiat value. */
     val secondaryAmountText: String?
         get() = if (dashMode) {
-            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals() ?: if (rate == null) null else "0"
+            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals()
         } else {
             amount.toKeypadString()
         }
@@ -498,7 +499,7 @@ data class ExternalSendUIState(
             // While [balanceHidden] the funds are checked after the confirm's authentication.
             (balanceHidden || (limit != null && !exceedsBalance)) &&
             shownAmountProblem == null &&
-            (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
+            (dashMode || amount.isShownAsFiat(amountText, fiatCode, rate)) &&
             !identityBlocks &&
             !payeeBlocks &&
             formEditable
@@ -662,7 +663,7 @@ class ExternalSendViewModel internal constructor(
             .filterNotNull()
             .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
             .flatMapLatest(exchangeRates::observeExchangeRate)
-            .onEach { rate -> _uiState.update { it.copy(rate = rate?.fiat) } }
+            .onEach { rate -> _uiState.update { it.atRate(rate?.fiat) } }
             .launchIn(viewModelScope)
 
         ownKindToWatch
@@ -811,7 +812,7 @@ class ExternalSendViewModel internal constructor(
                     maxAmount = if (dropAmount) null else maxAmount,
                     maxPending = !it.quickSend && (maxPending || maxFollows),
                     pinnedAmount = if (dropAmount) null else pinnedAmount
-                )
+                ).let { restored -> restored.atRate(restored.rate) }
             }
             saveAmount()
             // The source's Max may already have been read before the pending Max was restored:
@@ -1056,6 +1057,18 @@ class ExternalSendViewModel internal constructor(
 
     // ── Amount step ──────────────────────────────────────────────────────────
 
+    /**
+     * This state at [rate], as the Internal Transfer's `onRateChanged`: a Max or pinned amount's
+     * fiat text is only its rendering, so it is rendered again; a typed fiat amount keeps its text.
+     */
+    private fun ExternalSendUIState.atRate(rate: Fiat?): ExternalSendUIState {
+        val rendered = !dashMode && rate != null && (maxAmount != null || pinnedAmount != null)
+        return copy(
+            rate = rate,
+            amountText = if (rendered) displayTextFor(amount, dashMode = false, rate = rate) else amountText
+        )
+    }
+
     fun onKeyInput(key: String) {
         val state = _uiState.value
         if (!state.formEditable) return
@@ -1075,6 +1088,8 @@ class ExternalSendViewModel internal constructor(
         if (state.dashMode == dashMode) return
         if (!dashMode && state.rate == null) return
         val amount = state.amount
+        // An amount with no fiat value (a huge one, or an unusable rate) is not shown in fiat.
+        if (!dashMode && !amount.isZero && amount.toFiatAt(state.rate) == null) return
         val text = if (amount.isZero) "0" else displayTextFor(amount, dashMode, state.rate)
         // Switching the currency shown never changes what is sent: the exact amount stays
         // pinned (Max already is) until the user edits it.
@@ -1502,7 +1517,12 @@ class ExternalSendViewModel internal constructor(
             onDismissConfirm()
             return null
         }
-        return confirm.request.takeIf { state.canContinueAmount && confirm.canConfirm }
+        // The page can no longer continue (its fiat number stopped being the amount, say).
+        if (!state.canContinueAmount) {
+            onDismissConfirm()
+            return null
+        }
+        return confirm.request.takeIf { confirm.canConfirm }
     }
 
     /**

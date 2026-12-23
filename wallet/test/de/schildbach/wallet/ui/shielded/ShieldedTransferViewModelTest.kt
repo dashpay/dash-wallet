@@ -1039,6 +1039,30 @@ class ShieldedTransferViewModelTest {
         assertTrue(vm.uiState.value.maxSelected)
     }
 
+    @Test
+    fun amountWithNoFiatValue_isNotSwitchedToFiat_andBlocksContinueThere() = runTest(dispatcher) {
+        // One DASH has a fiat value at the first rate, 3 DASH do not; the others are no usable rate.
+        listOf("90000000000", "0", "-30").forEach { unusable ->
+            val rateFlow = MutableStateFlow<ExchangeRate?>(ExchangeRate("USD", unusable))
+            every { exchangeRates.observeExchangeRate(any()) } returns rateFlow
+            val vm = viewModel()
+            vm.onMaxClick()
+            vm.onCurrencySelected(dashMode = false)
+            assertTrue("$unusable", vm.uiState.value.dashMode)
+            assertTrue(vm.uiState.value.canContinue)
+
+            rateFlow.value = ExchangeRate("USD", "100.00")
+            vm.onCurrencySelected(dashMode = false)
+            assertTrue(vm.uiState.value.canContinue)
+            rateFlow.value = ExchangeRate("USD", unusable)
+            assertFalse("$unusable", vm.uiState.value.canContinue)
+
+            vm.onCurrencySelected(dashMode = true)
+            assertEquals(Dash.parse("3.00"), vm.uiState.value.amount)
+            assertTrue(vm.uiState.value.canContinue)
+        }
+    }
+
     // ── Round 12 (thepastaclaw, finding 3): captured-before-authentication contract exercised
     // through the real ViewModel/executor wiring, not just the pure seam — a Max capture must
     // reach the service as the EXACT captured amount even though the live balance (and the
