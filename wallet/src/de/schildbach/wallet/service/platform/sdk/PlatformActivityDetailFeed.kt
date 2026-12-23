@@ -159,7 +159,9 @@ private suspend fun detailStateFor(
         ownShieldedAddress,
         recordedTipRecipientOf(entry, tipRecipients),
         // A move between the wallet's own shielded accounts, as History shows it.
-        ownShieldedAccountTransfers(snapshot.entries)[shieldedHistoryRowId(entry.accountIndex, entry.id)]
+        ownShieldedAccountTransfers(snapshot.entries, ownShieldedAddress)[
+            shieldedHistoryRowId(entry.accountIndex, entry.id)
+        ]
     ) ?: return PlatformActivityDetailState.Unavailable
     return PlatformActivityDetailState.Shown(detail)
 }

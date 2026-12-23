@@ -192,6 +192,29 @@ class PlatformActivityDetailFeedTest {
     }
 
     @Test
+    fun aPendingMoveOutOfIdentityShielded_opensItsSheet_beforeItsReceiptIsRecorded() = runTest {
+        val identityAccount = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
+        val own = ByteArray(43) { 4 }
+        val send = entry(ShieldedActivityStatus.PENDING, kindTag = ShieldedActivityKindTag.SENT).copy(
+            accountIndex = identityAccount,
+            counterparty = own,
+            noteCmxs = ByteArray(32) { 5 },
+            spentNullifiers = ByteArray(32) { 8 }
+        )
+        val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot(walletA, listOf(send)))
+        val svc = service(feed).also { coEvery { it.ownShieldedDefaultAddress(walletA) } returns own }
+
+        val states = mutableListOf<PlatformActivityDetailState>()
+        val rowId = shieldedHistoryRowId(identityAccount, "01".repeat(32))
+        launch { platformActivityDetailFeed(svc, rowId).collect { states += it } }
+        runCurrent()
+        val detail = (states.last() as PlatformActivityDetailState.Shown).detail
+        assertEquals(R.string.transaction_row_internal_transfer, detail.titleRes)
+        assertEquals(R.string.transaction_row_status_pending, detail.statusRes)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
     fun walletChangeOrNotReadyAfterLoad_endsTheSheet() = runTest {
         for (next in listOf<ShieldedActivitySnapshot?>(
             ShieldedActivitySnapshot(walletB, listOf(entry(ShieldedActivityStatus.CONFIRMED))),

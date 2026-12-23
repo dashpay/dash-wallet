@@ -447,8 +447,9 @@ internal fun paysOrchardAddress(entry: ShieldedActivityEntry): Boolean =
  * Whether [entry] ([paysOrchardAddress]) went to [ownShieldedAddress], the wallet's raw
  * 43-byte default Orchard address: a self-transfer the SDK recorded as a send to someone
  * else (the app could once pay its own default address; the note came back). Such an
- * entry has no row. Null [ownShieldedAddress] matches nothing — callers read it, failing
- * closed, whenever a snapshot holds an entry [paysOrchardAddress]. Pure.
+ * entry has no row, unless the identity's shielded account paid it (a move into Shielded:
+ * [ownShieldedAccountTransfers], [baseKindSpec]). Null [ownShieldedAddress] matches nothing —
+ * callers read it, failing closed, whenever a snapshot holds an entry [paysOrchardAddress]. Pure.
  */
 internal fun isOwnShieldedAddressSpend(entry: ShieldedActivityEntry, ownShieldedAddress: ByteArray?): Boolean =
     ownShieldedAddress != null &&
@@ -538,8 +539,8 @@ private val SENT_TO_IDENTITY = SENT_TO_OTHER.copy(destination = DestinationRole.
  * top-up cannot be told apart — otherwise a send) or, to an Orchard address or
  * to no recorded target, an unresolved "Shielded Spend"; a self-transfer has no
  * row (it may be change of an own spend: no principal), and neither has a Sent (3)
- * or 7 to the wallet's own default Orchard address [ownShieldedAddress]
- * ([isOwnShieldedAddressSpend]).
+ * or 7 from account 0 to its own default Orchard address [ownShieldedAddress]
+ * ([isOwnShieldedAddressSpend]; from the identity's account, see [baseKindSpec]).
  */
 private fun kindSpec(
     entry: ShieldedActivityEntry,
@@ -628,15 +629,28 @@ sealed interface OwnShieldedTransferRole {
  * Sent too, but spends no notes: it is never linked and keeps its funding-neutral row.
  *
  * A Received of one account whose notes are ALL among the outputs of exactly one such send of
- * ANOTHER account is that send's other half. A Received linked to several sends, or a send
- * linked by several Receiveds, is left as it is (never guessed), as is everything when the
- * receiving half is not recorded yet (the send then shows as today until the next pass), or
+ * ANOTHER account, and whose amount is that send's whole principal, is that send's other half.
+ * A smaller Received is not: a restore merges the sends of one block into one, so the rest may
+ * have paid someone else, and an own move must never hide it. A Received linked to several
+ * sends, or a send linked by several Receiveds, is left as it is (never guessed), as is
+ * everything when the receiving half is not recorded yet (except as below), or
  * the send's spent notes could not be linked (a restored send the SDK found no nullifiers for),
  * or the send recorded no principal (its own row could not show the move: both halves would
- * vanish). The predicate is this one function's, so History rows, the row sync's duplicate
+ * vanish).
+ *
+ * A move out of the identity's account needs no receiving half to be known as one: it pays
+ * [ownShieldedAddress], account 0's own default address (null matches nothing). So it shows
+ * with its status while pending and after it failed, when there is no Received. Only for a send
+ * the SDK recorded as it was made ([isRecordedLive]), whose principal is that one payment's: a
+ * restored one may be several merged.
+ *
+ * The predicate is this one function's, so History rows, the row sync's duplicate
  * exclusion and the detail sheet agree. Pure.
  */
-internal fun ownShieldedAccountTransfers(entries: List<ShieldedActivityEntry>): Map<String, OwnShieldedTransferRole> {
+internal fun ownShieldedAccountTransfers(
+    entries: List<ShieldedActivityEntry>,
+    ownShieldedAddress: ByteArray? = null
+): Map<String, OwnShieldedTransferRole> {
     // Each visible output commitment → the note-spending sends that list it.
     val sendsByCmx = HashMap<String, MutableList<ShieldedActivityEntry>>()
     for (send in entries) {
@@ -660,11 +674,28 @@ internal fun ownShieldedAccountTransfers(entries: List<ShieldedActivityEntry>): 
     val roles = HashMap<String, OwnShieldedTransferRole>()
     for ((send, receiptsOfSend) in links.groupBy({ it.first }, { it.second })) {
         val receipt = receiptsOfSend.singleOrNull() ?: continue
+        if (receipt.amountCredits != send.amountCredits) continue
         roles[shieldedHistoryRowId(send.accountIndex, send.id)] = OwnShieldedTransferRole.Paid(receipt.accountIndex)
         roles[shieldedHistoryRowId(receipt.accountIndex, receipt.id)] = OwnShieldedTransferRole.Received
     }
+    for (send in entries) {
+        if (isIdentityShieldedAccount(send.accountIndex) && isRecordedLive(send) &&
+            isNoteSpendingOrchardSend(send) && isOwnShieldedAddressSpend(send, ownShieldedAddress)
+        ) {
+            roles.putIfAbsent(
+                shieldedHistoryRowId(send.accountIndex, send.id),
+                OwnShieldedTransferRole.Paid(ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT)
+            )
+        }
+    }
     return roles
 }
+
+/**
+ * Whether the SDK recorded [entry] when the operation ran, not from a scan of the chain: only
+ * then does it have a record time. Pure.
+ */
+private fun isRecordedLive(entry: ShieldedActivityEntry): Boolean = entry.timestampMs > 0
 
 /**
  * Whether [entry] pays an Orchard address ([paysOrchardAddress]) by spending its account's own
@@ -711,12 +742,20 @@ private val IDENTITY_SHIELDED_RECEIVED_OVERRIDE: (ShieldedKindSpec) -> ShieldedK
     )
 }
 
+/**
+ * How an entry that is no known move between the own shielded accounts renders. A send to
+ * account 0's own default address has no row, except one that spent the identity's notes: a
+ * restored one [ownShieldedAccountTransfers] did not link may include a payment to someone else
+ * in the same block, so it shows as any other send rather than vanish.
+ */
 private fun baseKindSpec(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     ownShieldedAddress: ByteArray?
 ): ShieldedKindSpec? =
-    if (isOwnShieldedAddressSpend(entry, ownShieldedAddress)) {
+    if (isOwnShieldedAddressSpend(entry, ownShieldedAddress) &&
+        !(isIdentityShieldedAccount(entry.accountIndex) && isNoteSpendingOrchardSend(entry))
+    ) {
         null
     } else if (entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND) {
         when (shieldedSpendTargetOf(entry)) {
@@ -854,8 +893,8 @@ private fun fixedKindSpec(kindTag: Int): ShieldedKindSpec? = when (kindTag) {
 /** Why [planShieldedHistoryRowOrSkip] produced no row (value-free, loggable). */
 enum class ShieldedRowSkip {
     /**
-     * De-dup (Core tx row), no honest amount, a self-transfer (including a send to the
-     * wallet's own default Orchard address, [isOwnShieldedAddressSpend]) or unknown
+     * De-dup (Core tx row), no honest amount, a self-transfer (including account 0's send to
+     * its own default Orchard address, [isOwnShieldedAddressSpend]) or unknown
      * kind — by design.
      */
     KIND_NOT_SHOWN,
@@ -1035,7 +1074,8 @@ fun counterpartyDisplayAddress(entry: ShieldedActivityEntry, params: NetworkPara
  * [unknownDateSortTime] sentinel, ordered by [minNotePosition]
  * ([minNotePositionOf]; null when no own note is linked). A send to
  * [ownShieldedAddress] (the wallet's raw default Orchard address, read whenever the
- * entry [paysOrchardAddress]) is a self-transfer: no row ([isOwnShieldedAddressSpend]).
+ * entry [paysOrchardAddress]) from account 0 is a self-transfer: no row
+ * ([isOwnShieldedAddressSpend]).
  */
 internal fun planShieldedHistoryRowOrSkip(
     entry: ShieldedActivityEntry,
@@ -1152,7 +1192,7 @@ internal fun planShieldedHistoryRows(
 ): ShieldedHistoryPlan {
     val rows = LinkedHashMap<String, TxDisplayCacheEntry>()
     val skipped = HashMap<ShieldedRowSkip, Int>()
-    val ownTransfers = ownShieldedAccountTransfers(entries)
+    val ownTransfers = ownShieldedAccountTransfers(entries, ownShieldedAddress)
     for (entry in entries) {
         if (shieldedHistoryRowId(entry.accountIndex, entry.id) in ownShieldDuplicates) {
             skipped.merge(ShieldedRowSkip.OWN_SHIELD_DUPLICATE, 1, Int::plus)

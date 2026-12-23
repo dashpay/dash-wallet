@@ -6916,6 +6916,28 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun shieldFromWalletToIdentityShielded_lockOut_completesAutomatically_onlyWithTrackedLockEvidence() = runBlocking {
+        for (tracked in listOf(true, false)) {
+            val source = identityReadySource(ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 1L))
+            val service = identityService(source, progress = { caughtUpProgress() })
+            var funded = false
+            source.shieldLocks = {
+                listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000)).filter { funded && tracked }
+            }
+            source.onFund = { funded = true; throw RuntimeException("transition timed out") }
+
+            val result = service.shieldFromWalletToIdentityShielded(Dash.COIN, walletIdHex)
+
+            if (tracked) {
+                // The own account, as account 0: the sweep completes the tracked lock into it.
+                assertEquals(SdkWriteResult.Broadcast(ShieldFromWalletOutcome.SHIELD_PENDING_RETRY), result)
+            } else {
+                assertTrue("$result", result is SdkWriteResult.Ambiguous)
+            }
+        }
+    }
+
+    @Test
     fun shieldFromWalletToAddress_paysTheExternalRecipient_notTheOwnAddress() = runBlocking {
         val source = readySource()
         val service = service(source, progress = { caughtUpProgress() })

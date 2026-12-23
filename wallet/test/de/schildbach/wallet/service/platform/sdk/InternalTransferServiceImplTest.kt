@@ -137,6 +137,7 @@ class InternalTransferServiceImplTest {
             return boundWallets.removeFirstOrNull() ?: defaultBound
         }
         override suspend fun ownIdentityIdOrThrow(): String? = identity.getOrThrow()
+        override fun observeOwnIdentityId(): Flow<String?> = flow { emit(identity.getOrThrow()) }
         override fun unadvertisedCoreAddress(): String = coreAddress()
         val platformAddressReads = mutableListOf<String>()
 

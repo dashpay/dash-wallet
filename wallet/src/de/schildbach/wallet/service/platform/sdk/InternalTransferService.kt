@@ -33,7 +33,11 @@ interface InternalTransferService {
     /** [ExternalSendService.observeBalance]: live spendable balance of [balance]; null = unknown. */
     fun observeBalance(balance: SendBalance): Flow<Dash?>
 
-    /** [ExternalSendService.observeHasIdentity]; null = could not tell (the UI hides Identity). */
+    /**
+     * Whether the user has a registered identity: the stored id alone, wherever its creation or
+     * recovery stands, as for the Identity Shielded balance. Whether the wallet manages it is
+     * checked by [transfer]. Null = could not tell (the UI hides Identity and Identity Shielded).
+     */
     fun observeHasIdentity(): Flow<Boolean?>
 
     /**

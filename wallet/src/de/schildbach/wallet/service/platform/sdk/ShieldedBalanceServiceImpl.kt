@@ -4293,6 +4293,11 @@ class ShieldedBalanceServiceImpl internal constructor(
          */
         externalRecipientRaw43: ByteArray? = null,
         /**
+         * [externalRecipientRaw43] is the wallet's own Identity Shielded address, proved by the
+         * SDK: classified as a shield into the default address is.
+         */
+        recipientIsOwn: Boolean = false,
+        /**
          * Receives the display txid of the lock this call built, after a COMPLETED attempt,
          * when it can be identified (best-effort; [shieldFromWalletToAddress]). Never throws.
          */
@@ -4519,7 +4524,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                             if (t is CancellationException) throw t
                             classifyWalletShieldFailure(
                                 operation, walletId, lockedBefore, t,
-                                externalRecipient = externalRecipientRaw43 != null
+                                externalRecipient = externalRecipientRaw43 != null && !recipientIsOwn
                             )
                         }
                     }
@@ -5091,7 +5096,8 @@ class ShieldedBalanceServiceImpl internal constructor(
             amount,
             fundingPath = null,
             expectedWalletIdHex = expectedWalletIdHex,
-            externalRecipientRaw43 = recipient
+            externalRecipientRaw43 = recipient,
+            recipientIsOwn = true
         )
     }
 

@@ -1358,8 +1358,8 @@ class ShieldedHistoryRowsTest {
 
     @Test
     fun identityShieldedToShielded_isOneInternalTransfer_notAPlainReceipt() {
-        // The identity account pays account 0's default address: alone that send has no row
-        // (a send to the wallet's own address), and account 0's Received read as income.
+        // The identity account pays account 0's default address; account 0's Received of the
+        // note alone would read as income.
         val entries = listOf(ownSend(identityAccount, walletAddress), ownReceipt(0))
         val row = planOwn(entries).rows.single()
         assertEquals("shielded:$identityAccount:${"aa".repeat(32)}", row.rowId)
@@ -1377,13 +1377,66 @@ class ShieldedHistoryRowsTest {
         // Not linked (the receiving account has not recorded the note yet): no guess.
         val toIdentity = planOwn(listOf(ownSend(0, identityAddress))).rows.single()
         assertEquals(resolve(R.string.transaction_row_status_sent), toIdentity.title)
-        assertTrue(planOwn(listOf(ownSend(identityAccount, walletAddress))).rows.isEmpty())
         // A Received of another note, or of the same account, links nothing.
         assertEquals(2, planOwn(listOf(ownSend(0, identityAddress), ownReceipt(identityAccount, note = ByteArray(32) { 9 }))).rows.size)
         assertEquals(
             emptyMap<String, OwnShieldedTransferRole>(),
             ownShieldedAccountTransfers(listOf(ownSend(0, identityAddress), ownReceipt(0)))
         )
+    }
+
+    @Test
+    fun identityShieldedToShielded_withoutItsReceipt_showsItsStatus() {
+        // It pays account 0's own address, so it is known as a move without its Received, which a
+        // failed one never gets.
+        for ((status, text) in mapOf(
+            ShieldedActivityStatus.PENDING to resolve(R.string.transaction_row_status_pending),
+            ShieldedActivityStatus.FAILED to resolve(R.string.transaction_row_status_failed),
+            ShieldedActivityStatus.UNKNOWN to resolve(R.string.transaction_row_status_unknown),
+            ShieldedActivityStatus.CONFIRMED to ""
+        )) {
+            val send = ownSend(identityAccount, walletAddress).copy(status = status)
+            val row = planOwn(listOf(send)).rows.single()
+            assertEquals("$status", resolve(R.string.transaction_row_internal_transfer), row.title)
+            assertEquals("$status", text, row.statusText)
+            assertEquals("$status", status == ShieldedActivityStatus.FAILED, row.hasErrors)
+            val detail = platformActivityDetailOf(
+                send, CounterpartyOwnership.UNKNOWN, ownShieldedAddress = walletAddress,
+                ownTransfer = ownShieldedAccountTransfers(listOf(send), walletAddress)
+                    [shieldedHistoryRowId(identityAccount, "aa".repeat(32))]
+            )!!
+            assertEquals(R.string.username_pay_source_identity_shielded, detail.fromBalanceRes)
+            assertEquals(R.string.external_send_balance_name_shielded, detail.toBalanceRes)
+        }
+        // Account 0 paying its own address is still change of its own: no row. Nor is there one
+        // for an identity account's record that spent no notes.
+        assertTrue(planOwn(listOf(ownSend(0, walletAddress))).rows.isEmpty())
+        assertTrue(planOwn(listOf(ownSend(identityAccount, walletAddress, spentNotes = false))).rows.isEmpty())
+    }
+
+    @Test
+    fun aRestoredSendLargerThanItsReceipt_isNoOwnTransfer_andHidesNothing() {
+        // A restore merges the sends of one block: 1 to the other own account and 2 to someone
+        // else are one Sent of 3, and the own account's Received of 1.
+        for ((from, address, to) in listOf(
+            Triple(0, identityAddress, identityAccount),
+            Triple(identityAccount, walletAddress, 0)
+        )) {
+            val merged = ownSend(from, address).copy(
+                amountCredits = 15_000_000L,
+                noteCmxs = paidNote + ByteArray(32) { 0x66 } + changeNote,
+                timestampMs = 0L
+            )
+            val entries = listOf(merged, ownReceipt(to))
+            assertTrue("from $from", ownShieldedAccountTransfers(entries, walletAddress).isEmpty())
+            val rows = planOwn(entries).rows.associateBy { it.rowId }
+            assertEquals("from $from", 2, rows.size)
+            val sent = rows.getValue("shielded:$from:${"aa".repeat(32)}")
+            assertEquals(resolve(R.string.transaction_row_status_sent), sent.title)
+            assertEquals(-15_000L, sent.valueSatoshis)
+            val received = rows.getValue("shielded:$to:${"bb".repeat(32)}")
+            assertEquals(resolve(R.string.transaction_row_status_received), received.title)
+        }
     }
 
     @Test

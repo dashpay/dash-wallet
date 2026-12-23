@@ -515,7 +515,7 @@ internal fun ownRegisteredIdentity(id: String?, state: String?): String? {
 
 /**
  * [ownRegisteredIdentity] of the stored identity record, error-preserving: throws when it is
- * unreadable. Shared by the External Send and the internal transfer sources.
+ * unreadable. The External Send's; the internal transfer uses [observeOwnRegisteredIdentityId].
  */
 internal suspend fun BlockchainIdentityConfig.ownIdentityIdOrThrow(): String? = ownRegisteredIdentity(
     getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),

@@ -26,10 +26,14 @@ import de.schildbach.wallet.ui.shielded.shieldedMaxFeeAdjustment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -59,8 +63,15 @@ internal interface InternalTransferSource {
     /** The SDK wallet bound now (null when none, or not exactly one, is loaded). */
     suspend fun boundWalletIdOrNull(): String?
 
-    /** The user's registered identity (base58), null when there is none; throws when unreadable. */
+    /**
+     * The user's registered identity (base58), null when there is none; throws when unreadable.
+     * The stored id alone decides, whatever the position of the username workflow
+     * ([observeOwnRegisteredIdentityId]): the identity whose Identity Shielded balance is shown.
+     */
     suspend fun ownIdentityIdOrThrow(): String?
+
+    /** [ownIdentityIdOrThrow] as it changes; a read error is thrown into the flow. */
+    fun observeOwnIdentityId(): Flow<String?>
 
     /**
      * The wallet's own UNADVERTISED Core address (`WalletData.unadvertisedDestinationLive`, the
@@ -106,7 +117,12 @@ internal interface InternalTransferSource {
 
     // ── Identity Shielded (MO-1269): [ShieldedBalanceService]'s Identity Shielded moves ──
 
-    /** [ShieldedBalanceService.observeIdentityShieldedBalance]. */
+    /**
+     * The Identity Shielded balance a transfer or Max may use:
+     * [ShieldedBalanceService.observeIdentityShieldedBalance] read while the runtime is READY and
+     * no shielded spend is reconciling, otherwise [IdentityShieldedBalance.Unknown]
+     * ([shieldedBalanceSettled], the Shielded balance's rule).
+     */
     fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance>
 
     /** [ShieldedBalanceService.transferBetweenOwnShieldedAccounts]. */
@@ -168,7 +184,9 @@ internal class DashSdkInternalTransferSource(
 
     override suspend fun boundWalletIdOrNull(): String? = sdkService.boundWalletIdOrNull()
 
-    override suspend fun ownIdentityIdOrThrow(): String? = identityConfig.ownIdentityIdOrThrow()
+    override suspend fun ownIdentityIdOrThrow(): String? = observeOwnIdentityId().first()
+
+    override fun observeOwnIdentityId(): Flow<String?> = identityConfig.observeOwnRegisteredIdentityId()
 
     override fun unadvertisedCoreAddress(): String = walletData.unadvertisedDestinationLive().toBase58()
 
@@ -202,8 +220,21 @@ internal class DashSdkInternalTransferSource(
         block: suspend (unshield: suspend (amount: Dash) -> SdkWriteResult<Unit>) -> T
     ): T = shieldedBalanceService.withSelfUnshieldDestination(walletIdHex, block)
 
+    // Observed anew each time the balance settles: the account is read again after a spend, so
+    // the amount read before it is never offered.
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
-        shieldedBalanceService.observeIdentityShieldedBalance()
+        combine(
+            shieldedBalanceService.shieldedSyncStatus,
+            shieldedBalanceService.shieldedSpendReconciling,
+            ::shieldedBalanceSettled
+        ).distinctUntilChanged().flatMapLatest { settled ->
+            if (settled) {
+                shieldedBalanceService.observeIdentityShieldedBalance()
+            } else {
+                flowOf(IdentityShieldedBalance.Unknown)
+            }
+        }
 
     override suspend fun transferBetweenOwnShieldedAccounts(from: ShieldedPaySource, amount: Dash, walletIdHex: String) =
         shieldedBalanceService.transferBetweenOwnShieldedAccounts(from, amount, walletIdHex)
@@ -339,7 +370,11 @@ class InternalTransferServiceImpl internal constructor(
             .retryReadErrors(null, retryDelayMs, logReadRetry("identity shielded balance", retryDelayMs))
             .distinctUntilChanged()
 
-    override fun observeHasIdentity(): Flow<Boolean?> = externalSendService.observeHasIdentity()
+    override fun observeHasIdentity(): Flow<Boolean?> =
+        source.observeOwnIdentityId()
+            .map<String?, Boolean?> { it != null }
+            .retryReadErrors(null, retryDelayMs, logReadRetry("identity record", retryDelayMs))
+            .distinctUntilChanged()
 
     override fun observeShieldedEnabled(): Flow<Boolean?> =
         source.observeShieldedFlag()

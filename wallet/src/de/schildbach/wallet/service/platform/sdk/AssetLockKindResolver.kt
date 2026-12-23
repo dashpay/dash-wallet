@@ -793,19 +793,20 @@ sealed interface IdentityShieldedAddressRead {
 }
 
 /**
- * The production [AssetLockKindResolver] `identityShieldedAddress`: no registered identity is
- * [IdentityShieldedAddressRead.NoIdentity]; otherwise the identity's shielded account as the
- * RUNNING SDK reports it (`shieldedIdentityBalance`: proved in this session, its ledger
- * established or not) and that account's default address (`shieldedDefaultAddress`), or
+ * The production [AssetLockKindResolver] `identityShieldedAddress`: no registered identity
+ * ([observeOwnRegisteredIdentityId]) is [IdentityShieldedAddressRead.NoIdentity]; otherwise the
+ * identity's shielded account as the RUNNING SDK reports it (`shieldedIdentityBalance`: proved
+ * in this session, its ledger established or not) and that account's default address (`shieldedDefaultAddress`), or
  * [IdentityShieldedAddressRead.Unknown] when any of it is not known now. Throws what the SDK and
  * the identity record throw (unknown at the caller).
  */
-private suspend fun sdkIdentityShieldedAddress(
+internal suspend fun sdkIdentityShieldedAddress(
     sdkService: DashSdkService,
     identityConfig: BlockchainIdentityConfig,
     walletId: ByteArray
 ): IdentityShieldedAddressRead {
-    val identity = identityConfig.ownIdentityIdOrThrow() ?: return IdentityShieldedAddressRead.NoIdentity
+    val identity = identityConfig.observeOwnRegisteredIdentityId().first()
+        ?: return IdentityShieldedAddressRead.NoIdentity
     val identityId = decodeIdentityId(identity) ?: return IdentityShieldedAddressRead.Unknown
     val manager = sdkService.walletManagerOrNull() ?: return IdentityShieldedAddressRead.Unknown
     val account = when (val read = manager.shieldedIdentityBalance(walletId, identityId)) {
