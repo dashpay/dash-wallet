@@ -117,7 +117,9 @@ internal val UsernameSearchResult.isStandInWithoutName: Boolean
  *    unused address of the channel they opened to us
  *    ([ContactPaymentAddressProvider.nextAddress]);
  *  - anyone else is a [PayeeLookup.NotContact], with their profile from the local data or, failing
- *    that, the network (a failed or empty search only loses the profile sheet).
+ *    that, the network. A user the network search finds to have sent us a request is a contact
+ *    all the same (their profile may not be stored yet), so a search that fails cannot say they
+ *    are not one: [PayeeLookup.Unavailable]. An empty search only loses the profile sheet.
  *
  * A username whose profile is not cached is resolved on the network to an identity id, and that id
  * is then classified by the same rule as [lookupUserId] ([localContactOf]: the requests held, not
@@ -125,8 +127,9 @@ internal val UsernameSearchResult.isStandInWithoutName: Boolean
  * pays through the contact channel.
  *
  * Usernames are compared as DPNS compares them ([Names.normalizeString]). Fail-closed: when the
- * local data cannot be read, or a contact's address cannot be resolved, the answer is
- * [PayeeLookup.Unavailable] and nothing is paid, never the link's address instead.
+ * local data (our identity included) or the network search cannot be read, or a contact's
+ * address cannot be resolved, the answer is [PayeeLookup.Unavailable] and nothing is paid, never
+ * the link's address instead.
  */
 class ContactPayeeLookup internal constructor(
     private val hasIdentity: suspend () -> Boolean,
@@ -146,7 +149,9 @@ class ContactPayeeLookup internal constructor(
         contactRequestDao: DashPayContactRequestDao,
         addressProvider: ContactPaymentAddressProvider
     ) : this(
-        hasIdentity = identityRepository::hasIdentity,
+        // Not hasIdentity, which reads a stored id it cannot read as absent: that would pay the
+        // link's address.
+        hasIdentity = identityRepository::hasIdentityPreservingErrors,
         ownUsername = { if (identityRepository.hasUsername()) identityRepository.getUsername() else null },
         localUser = platformRepo::localContactByNormalizedUsername,
         localContactById = { userId, username ->
@@ -243,8 +248,8 @@ class ContactPayeeLookup internal constructor(
      * A username the profile cache does not hold: found on the network, then classified by the
      * identity id it names, by the requests held ([localContactById], the [lookupUserId] rule).
      * A contact keeps the network profile for its name and picture, with the requests read
-     * locally (the channel is chosen from those). A failed read of the requests is
-     * [PayeeLookup.Unavailable], never the link's address.
+     * locally (the channel is chosen from those). A failed search or a failed read of the
+     * requests is [PayeeLookup.Unavailable], never the link's address.
      */
     private suspend fun fromNetwork(username: String): PayeeLookup {
         val found = try {
@@ -252,9 +257,13 @@ class ContactPayeeLookup internal constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // No identity id to classify: only the profile sheet is lost.
-            log.info("profile search for a payment link's user failed ({})", safeErrorSummary(e))
-            null
+            // Not a contact as far as the local profiles say, but the search is what finds a contact
+            // whose profile is not stored yet: the link's address is not paid until it is read.
+            log.warn(
+                "profile search for a payment link's user failed; nothing is paid until it is read ({})",
+                safeErrorSummary(e)
+            )
+            return PayeeLookup.Unavailable
         } ?: return PayeeLookup.NotContact(null)
         val held = try {
             localContactById(found.dashPayProfile.userId, found.username)

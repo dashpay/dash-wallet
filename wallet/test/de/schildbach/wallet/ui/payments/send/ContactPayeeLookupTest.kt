@@ -25,9 +25,9 @@ import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactAddressSource
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
-import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
@@ -64,13 +64,14 @@ class ContactPayeeLookupTest {
 
     private fun lookup(
         hasIdentity: Boolean = true,
+        identityRead: suspend () -> Boolean = { hasIdentity },
         ownUsername: String? = "me",
         local: suspend (String) -> UsernameSearchResult? = { null },
         localById: suspend (String) -> UsernameSearchResult? = { null },
         network: suspend (String) -> UsernameSearchResult? = { null },
         nextAddress: suspend (ContactPaymentTarget) -> Address? = { address }
     ) = ContactPayeeLookup(
-        hasIdentity = { hasIdentity },
+        hasIdentity = identityRead,
         ownUsername = { ownUsername },
         localUser = { askedLocal += it; local(it) },
         localContactById = { userId, _ -> localById(userId) },
@@ -108,11 +109,55 @@ class ContactPayeeLookupTest {
         assertEquals(PayeeLookup.NotContact(aliceStranger), lookup(local = { aliceStranger }).lookup("alice"))
         assertEquals(PayeeLookup.NotContact(aliceStranger), lookup(network = { aliceStranger }).lookup("alice"))
         assertEquals(PayeeLookup.NotContact(null), lookup().lookup("alice"))
-        // A failed profile search only loses the profile: the local data says "not a contact".
-        assertEquals(PayeeLookup.NotContact(null), lookup(network = { throw IOException("offline") }).lookup("alice"))
+        // A failed profile search cannot say "not a contact" (it finds the contacts whose profile
+        // is not stored yet): nothing is paid until it is read.
+        assertEquals(PayeeLookup.Unavailable, lookup(network = { throw IOException("offline") }).lookup("alice"))
+        // A stranger stored locally is never searched for.
+        assertEquals(
+            PayeeLookup.NotContact(aliceStranger),
+            lookup(local = { aliceStranger }, network = { throw IOException("offline") }).lookup("alice")
+        )
         // Without an identity of ours nothing is looked up.
         assertEquals(PayeeLookup.NotContact(null), lookup(hasIdentity = false, local = { aliceContact }).lookup("alice"))
         assertTrue(askedTargets.isEmpty())
+    }
+
+    @Test
+    fun `a contact the network search finds is paid at their contact address`() = runBlocking {
+        // Their profile is not stored, but the request they sent us is.
+        val result = lookup(localById = { aliceContact }, network = { aliceContact }).lookup("alice")
+        assertTrue(result is PayeeLookup.Contact)
+        assertEquals(address, (result as PayeeLookup.Contact).address.address)
+        assertEquals(listOf(ContactPaymentTarget(ourId, "aliceId", 1)), askedTargets)
+        // Unresolvable, it pays nothing rather than the link's address.
+        assertEquals(
+            PayeeLookup.Unavailable,
+            lookup(localById = { aliceContact }, network = { aliceContact }, nextAddress = { null }).lookup("alice")
+        )
+    }
+
+    @Test
+    fun `an unreadable identity pays nothing`() = runBlocking {
+        val unreadable = lookup(identityRead = { throw IOException("datastore") }, local = { aliceStranger })
+        assertEquals(PayeeLookup.Unavailable, unreadable.lookup("alice"))
+        assertEquals(PayeeLookup.Unavailable, unreadable.lookupUserId("aliceId"))
+
+        // The injected read: a store that cannot be read is not "no identity", which would pay
+        // the link's address.
+        val identityRepository = mockk<IdentityRepository> {
+            coEvery { hasIdentity() } returns false
+            coEvery { hasIdentityPreservingErrors() } throws IOException("datastore")
+        }
+        val injected = ContactPayeeLookup(
+            mockk<PlatformRepo>(),
+            identityRepository,
+            mockk<DashPayContactRequestDao>(),
+            mockk<ContactPaymentAddressProvider>()
+        )
+        assertEquals(PayeeLookup.Unavailable, injected.lookup("alice"))
+        // Read and absent: no identity, so the link's address is paid.
+        coEvery { identityRepository.hasIdentityPreservingErrors() } returns false
+        assertEquals(PayeeLookup.NotContact(null), injected.lookup("alice"))
     }
 
     @Test
@@ -175,7 +220,7 @@ class ContactPayeeLookupTest {
             coEvery { localContactByNormalizedUsername(any()) } returns null
         }
         val identityRepository = mockk<IdentityRepository> {
-            coEvery { hasIdentity() } returns true
+            coEvery { hasIdentityPreservingErrors() } returns true
             coEvery { hasUsername() } returns true
             coEvery { getUsername() } returns "me"
             coEvery { searchUsernames(any(), true, any()) } returns network
@@ -231,7 +276,7 @@ class ContactPayeeLookupTest {
     fun `a profile-less contact whose requests cannot be read, or whose address cannot be resolved, offers a retry`() =
         runBlocking {
             val platformRepo = mockk<PlatformRepo> { coEvery { getLocalUserDataByUserId(any()) } returns null }
-            val identityRepository = mockk<IdentityRepository> { coEvery { hasIdentity() } returns true }
+            val identityRepository = mockk<IdentityRepository> { coEvery { hasIdentityPreservingErrors() } returns true }
             val dao = mockk<DashPayContactRequestDao> {
                 coEvery { loadToOthers(any()) } throws IOException("database")
             }
