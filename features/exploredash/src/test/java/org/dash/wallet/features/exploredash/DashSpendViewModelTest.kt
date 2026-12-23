@@ -19,12 +19,14 @@ package org.dash.wallet.features.exploredash
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
@@ -696,6 +698,8 @@ class DashSpendViewModelTest {
             // A saved link stops polling, so nothing else would deliver the challenge later.
             verify(api, never()).getGiftCardByOrderId(any())
             verify(api, never()).getGiftCardByTxId(any())
+            // its card observer reads the provider on Dispatchers.IO: let that finish before the rule resets Main
+            cancelAndAwait(listOf(reopened.viewModelScope.coroutineContext.job))
         }
     }
 
