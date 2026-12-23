@@ -205,9 +205,10 @@ class TransactionViewHolder(val binding: NotificationTransactionRowBinding) :
             val exchangeRate = tx.exchangeRate
             if (exchangeRate != null) {
                 val exchangeCurrencyCode = GenericUtils.currencySymbol(exchangeRate.fiat.currencyCode)
-                fiatView.setFiatAmount(txCache.value, exchangeRate, de.schildbach.wallet.Constants.LOCAL_FORMAT,
+                // False when the value overflows a Long of fiat units: no fiat line, never a crash.
+                val shown = fiatView.setFiatAmount(txCache.value, exchangeRate, de.schildbach.wallet.Constants.LOCAL_FORMAT,
                         exchangeCurrencyCode)
-                fiatView.visibility = View.VISIBLE
+                fiatView.visibility = if (shown) View.VISIBLE else View.GONE
                 rateNotAvailableView.visibility = View.GONE
             } else {
                 fiatView.visibility = View.GONE
@@ -290,8 +291,9 @@ class TransactionViewHolder(val binding: NotificationTransactionRowBinding) :
         }
         if (!value.isZero && exchangeRate != null) {
             val exchangeCurrencyCode = GenericUtils.currencySymbol(exchangeRate.fiat.currencyCode)
-            fiatView.setFiatAmount(value, exchangeRate, de.schildbach.wallet.Constants.LOCAL_FORMAT, exchangeCurrencyCode)
-            fiatView.visibility = View.VISIBLE
+            // False when the value overflows a Long of fiat units: no fiat line, never a crash.
+            val shown = fiatView.setFiatAmount(value, exchangeRate, de.schildbach.wallet.Constants.LOCAL_FORMAT, exchangeCurrencyCode)
+            fiatView.visibility = if (shown) View.VISIBLE else View.GONE
             rateNotAvailableView.visibility = View.GONE
         } else if (!value.isZero) {
             fiatView.visibility = View.GONE

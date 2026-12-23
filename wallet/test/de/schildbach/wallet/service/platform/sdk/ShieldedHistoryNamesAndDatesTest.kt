@@ -326,6 +326,54 @@ class ShieldedHistoryNamesAndDatesTest {
     }
 
     @Test
+    fun aReceiptGroupingAHistoricalNoteWithANewOne_staysUndated_butTheNewNoteIsRecorded() {
+        // A: position 10, at the baseline, never seen (the first sync's history). B: position 30, new.
+        val mixed = entry(
+            "0a".repeat(32),
+            ShieldedActivityKindTag.RECEIVED,
+            ShieldedActivityDirection.IN,
+            noteCmxs = cmx(1) + cmx(3)
+        )
+        val plan = planReceiptFirstSeen(listOf(mixed), positions, 10L, emptyMap(), 9_000L)
+        assertTrue(plan.datesByRowId.isEmpty())
+        assertEquals(listOf(ShieldedNoteFirstSeen(cmxHex(3), 9_000L)), plan.toRecord)
+
+        // B already seen earlier: still undated while A has no evidence.
+        val stored = planReceiptFirstSeen(listOf(mixed), positions, 10L, mapOf(cmxHex(3) to 400L), 9_000L)
+        assertTrue(stored.datesByRowId.isEmpty())
+        assertTrue(stored.toRecord.isEmpty())
+
+        val row = row(
+            planShieldedHistoryRowOrSkip(
+                mixed,
+                CounterpartyOwnership.UNKNOWN,
+                resolve,
+                firstSeenMs = plan.datesByRowId[shieldedHistoryRowId(mixed.accountIndex, mixed.id)]
+            )
+        )
+        assertTrue(isUnknownDateHistoryRow(row.rowId, row.time))
+    }
+
+    @Test
+    fun aReceiptWhoseNotesAreAllDated_takesTheEarliest() {
+        val both = entry(
+            "0a".repeat(32),
+            ShieldedActivityKindTag.RECEIVED,
+            ShieldedActivityDirection.IN,
+            noteCmxs = cmx(1) + cmx(3)
+        )
+        val plan = planReceiptFirstSeen(
+            listOf(both),
+            positions,
+            10L,
+            mapOf(cmxHex(1) to 300L, cmxHex(3) to 400L),
+            9_000L
+        )
+        assertEquals(mapOf("shielded:0:${"0a".repeat(32)}" to 300L), plan.datesByRowId)
+        assertTrue(plan.toRecord.isEmpty())
+    }
+
+    @Test
     fun datedEntriesAndOtherKinds_areLeftToTheirOwnTime() {
         val dated = received("01".repeat(32), 3, timestampMs = 123L)
         val spend = entry(

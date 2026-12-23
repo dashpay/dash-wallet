@@ -18,6 +18,8 @@ package org.dash.wallet.common.money;
 
 import static com.google.common.base.Preconditions.checkArgument;
 
+import androidx.annotation.Nullable;
+
 import java.io.Serializable;
 import java.math.BigInteger;
 import java.util.Objects;
@@ -59,6 +61,20 @@ public class ExchangeRate implements Serializable {
                 || converted.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0)
             throw new ArithmeticException("Overflow");
         return Fiat.valueOf(fiat.currencyCode, converted.longValue());
+    }
+
+    /**
+     * {@link #coinToFiat(Coin)}, or null when the converted fiat amount is too high or too low
+     * (a huge amount at a huge rate) instead of throwing: for display, where an amount that cannot
+     * be shown in fiat must never crash the screen.
+     */
+    @Nullable
+    public Fiat coinToFiatOrNull(Coin convertCoin) {
+        try {
+            return coinToFiat(convertCoin);
+        } catch (ArithmeticException x) {
+            return null;
+        }
     }
 
     /**

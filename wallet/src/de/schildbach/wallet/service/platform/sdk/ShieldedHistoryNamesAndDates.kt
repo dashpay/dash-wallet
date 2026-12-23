@@ -135,11 +135,13 @@ internal data class ReceiptFirstSeenPlan(
  * time ([ownNotesOf]) that lies above the wallet's [baselinePosition] (it arrived after the first
  * sync finished) and was not seen before ([storedFirstSeen]: cmx hex → first-seen ms) is first
  * seen now ([nowMs]), recorded in [ReceiptFirstSeenPlan.toRecord]: each note on its own, whatever
- * receipt the SDK groups it into. A receipt is dated by the EARLIEST first sight among its notes,
- * so a payment the SDK regroups (platform#6886) never moves later than when it was first seen.
+ * receipt the SDK groups it into. A receipt is dated only when EVERY one of its own notes has a
+ * first sight, by the EARLIEST of them, so a payment the SDK regroups (platform#6886) never moves
+ * later than when it was first seen, and a receipt that groups a historical note (at or below the
+ * baseline, unseen) with a newer one never moves the historical amount into dated history.
  * Everything else stays undated: a dated entry, any other kind, a receipt with no own note, any
  * receipt while there is no baseline yet (the first sync has not finished: what it finds is the
- * wallet's history), and one whose notes all lie at or below the baseline unseen.
+ * wallet's history), and one with any note at or below the baseline unseen.
  */
 internal fun planReceiptFirstSeen(
     entries: List<ShieldedActivityEntry>,
@@ -152,7 +154,9 @@ internal fun planReceiptFirstSeen(
     val toRecord = LinkedHashMap<String, ShieldedNoteFirstSeen>()
     for (entry in entries) {
         if (entry.kindTag != ShieldedActivityKindTag.RECEIVED || entry.timestampMs > 0) continue
-        val sights = ownNotesOf(entry, positionsByCmx).mapNotNull { (cmx, position) ->
+        // Every note is visited (each new sight is recorded on its own), and a null sight is
+        // kept: a note with no dating evidence (found by the first sync) leaves the receipt undated.
+        val sights = ownNotesOf(entry, positionsByCmx).map { (cmx, position) ->
             storedFirstSeen[cmx]?.takeIf { it > 0 }
                 ?: toRecord[cmx]?.firstSeenMs
                 ?: if (baselinePosition != null && position > baselinePosition) {
@@ -162,7 +166,8 @@ internal fun planReceiptFirstSeen(
                     null
                 }
         }
-        val date = sights.minOrNull() ?: continue
+        if (sights.isEmpty() || sights.any { it == null }) continue
+        val date = sights.filterNotNull().minOrNull() ?: continue
         dates[shieldedHistoryRowId(entry.accountIndex, entry.id)] = date
     }
     return ReceiptFirstSeenPlan(dates, toRecord.values.toList())

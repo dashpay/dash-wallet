@@ -117,8 +117,8 @@ class TransactionGroupDetailsFragment() : OffsetDialogFragment(R.layout.transact
         val exchangeRate = viewModel.exchangeRate.value
 
         if (dashValue != null && exchangeRate != null) {
-            binding.fiatValue.isVisible = true
-            binding.fiatValue.setFiatAmount(
+            // False when the value overflows a Long of fiat units: no fiat line, never a crash.
+            binding.fiatValue.isVisible = binding.fiatValue.setFiatAmount(
                 dashValue,
                 exchangeRate,
                 Constants.LOCAL_FORMAT,

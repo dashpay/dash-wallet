@@ -268,12 +268,14 @@ class TransactionResultViewBinder(
 
         val exchangeRate = tx.exchangeRate
         if (exchangeRate != null) {
-            binding.fiatValue.setFiatAmount(
+            // False when the value overflows a Long of fiat units: no fiat line, never a crash.
+            val shown = binding.fiatValue.setFiatAmount(
                 value,
                 exchangeRate,
                 Constants.LOCAL_FORMAT,
                 exchangeRate.fiat?.toNeutralFiat()?.currencySymbol
             )
+            if (!shown) binding.fiatValue.isVisible = false
         } else {
             binding.fiatValue.isVisible = false
         }
@@ -519,9 +521,8 @@ class TransactionResultViewBinder(
 
     /**
      * Show [duffs] in fiat at [rate], or hide the fiat line when that value is more than a `Long`
-     * of fiat units holds ([fiatValueOrNull]):
-     * [org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] converts unchecked and would
-     * throw on the main thread.
+     * of fiat units holds ([fiatValueOrNull], the same check
+     * [org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] makes).
      */
     private fun bindFiatValue(duffs: Long, rate: org.bitcoinj.utils.ExchangeRate) {
         if (fiatValueOrNull(duffs, rate) == null) {
