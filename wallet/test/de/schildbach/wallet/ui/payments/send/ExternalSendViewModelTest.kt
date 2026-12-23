@@ -2176,6 +2176,34 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun aRestoredChosenContact_showsItsExactAmountAtTheRateNow_knownBeforeOrAfterTheContact() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val contact = PayeeLookup.Contact(contactUserData, contactAddress)
+        val exact = Dash(12_345_678)
+        val usd50 = ExchangeRate("USD", "50")
+        for (rateFirst in listOf(true, false)) {
+            val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+            val first = buildViewModel(saved, contactPayees = contactResolver { contact }, rate = usd100)
+            first.type("0.12345678")
+            first.onCurrencySelected(dashMode = false)
+            assertEquals("12.35", first.uiState.value.amountText)
+
+            // Process recreation; the rate halved meanwhile.
+            val lookup = CompletableDeferred<PayeeLookup>()
+            val rates = MutableStateFlow(if (rateFirst) usd50 else null)
+            val restored = buildViewModel(saved, contactPayees = contactResolver { lookup.await() }, rates = rates)
+            lookup.complete(contact)
+            rates.value = usd50
+            with(restored.uiState.value) {
+                assertEquals(ExternalSendStep.AMOUNT, step)
+                assertFalse(dashMode)
+                assertEquals("rateFirst=$rateFirst", "6.17", amountText)
+                assertEquals(exact, amount)
+            }
+        }
+    }
+
+    @Test
     fun linksWithoutACoreUsername_lookNothingUp() {
         val asked = mutableListOf<String>()
         val viewModel = buildViewModel(contactPayees = { asked += it; PayeeLookup.Unavailable })

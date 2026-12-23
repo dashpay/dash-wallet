@@ -183,8 +183,9 @@ data class ShieldedTransferUIState(
      * [amountText] does. [onSwapDirection] also WRITES it, with the old direction's resolved Max
      * amount, in the same update that clears [maxSelected], so a Max selection surviving a
      * currency toggle is not lost to a reparse of the rounded fiat text once the swap clears the
-     * flag. A rate update in fiat mode re-renders [amountText] from it, as it does for Max. Otherwise only cleared by an event that also invalidates [amountText]: a keypress
-     * that actually changes it, a reset or a result dismissal.
+     * flag. A rate update in fiat mode re-renders [amountText] from it, as it does for Max.
+     * Otherwise only cleared by an event that also invalidates [amountText]: a keypress that
+     * actually changes it, a reset or a result dismissal.
      */
     val pinnedAmount: Dash? = null,
     /** True when the primary entry unit is DASH, false when fiat. */

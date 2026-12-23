@@ -1028,7 +1028,7 @@ class ExternalSendViewModel internal constructor(
                         maxAmount = maxAmount,
                         maxPending = maxPending,
                         pinnedAmount = pinnedAmount
-                    )
+                    ).let { restored -> restored.atRate(restored.rate) }
                 }
                 saveAmount()
                 // The Max may already have been read before the pending Max was restored.
