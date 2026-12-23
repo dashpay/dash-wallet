@@ -101,15 +101,13 @@ class SdkUsernameQueriesTest {
     // ── SdkDpnsMapping: search ────────────────────────────────────────────
 
     @Test
-    fun searchJson_mapsEntries_andSkipsMalformedOnes() {
+    fun searchJson_mapsEntries() {
         val json = """
             [
               {"label":"bob","normalizedLabel":"b0b","fullName":"bob.dash",
                "ownerId":"$identityId","recordsIdentityId":"$otherIdentityId"},
               {"label":"bobby","normalizedLabel":"b0bby","fullName":"bobby.dash",
-               "ownerId":"$identityId"},
-              {"normalizedLabel":"missing-label","ownerId":"$identityId"},
-              "not-an-object"
+               "ownerId":"$identityId"}
             ]
         """.trimIndent()
 
@@ -130,6 +128,45 @@ class SdkUsernameQueriesTest {
         // …and falls back to ownerId when absent.
         assertEquals(Identifier.from(identityId), bobby.dashUniqueIdentityId)
         assertEquals("bobby", bobby.label)
+    }
+
+    @Test
+    fun searchJson_oneEntryThatCannotBeRead_makesThePayloadUnknown() {
+        val good = """{"label":"bob","normalizedLabel":"b0b","ownerId":"$identityId"}"""
+        val unreadable = listOf(
+            "\"not-an-object\"",
+            """{"normalizedLabel":"missing-label","ownerId":"$identityId"}""",
+            """{"label":"","normalizedLabel":"b0b","ownerId":"$identityId"}""",
+            """{"label":"bob","normalizedLabel":"b0b"}""",
+            """{"label":"bob","normalizedLabel":"b0b","ownerId":"not-an-identity-id"}""",
+            """{"label":"bob","normalizedLabel":"b0b","ownerId":"$identityId","recordsIdentityId":"x"}""",
+            """{"label":"bob","normalizedLabel":"b0b","ownerId":"$identityId","recordsIdentityId":7}"""
+        )
+
+        // Leaving the entry out would return a shorter list, and that entry may be the name the
+        // caller asked about: a registered name would then read as "no match".
+        for (entry in unreadable) {
+            assertNull(entry, SdkDpnsMapping.documentsFromSearchJson("[$entry]", contract))
+            assertNull(entry, SdkDpnsMapping.documentsFromSearchJson("[$good,$entry]", contract))
+        }
+        // A records identity that is absent or null falls back to the owner; it is not malformed.
+        val nullRecord = """{"label":"bob","normalizedLabel":"b0b","ownerId":"$identityId","recordsIdentityId":null}"""
+        assertEquals(1, SdkDpnsMapping.documentsFromSearchJson("[$nullRecord]", contract)!!.size)
+    }
+
+    @Test
+    fun aReadWithAnUnreadableEntry_isUnknownAtEveryCaller_neverAShorterList() = runBlocking {
+        val good = """{"label":"bob","normalizedLabel":"b0b","ownerId":"$identityId"}"""
+        val answer = """[$good,{"normalizedLabel":"missing-label","ownerId":"$identityId"}]"""
+
+        assertNull(queries(FakeSource(searchResult = { answer })).searchDomainDocumentsOrNull("bob", false, 100))
+        assertNull(queries(FakeSource(usernamesResult = { answer })).getDomainDocumentsByOwnerOrNull(identityId))
+        assertNull(
+            queries(FakeSource(usernamesResult = { answer }))
+                .getDomainDocumentsForIdentitiesOrNull(listOf(Identifier.from(identityId)))
+        )
+        // A resolve answer whose identity is not an identity id is unknown too.
+        assertNull(queries(FakeSource(resolveResult = { """{"identityId":"x"}""" })).getUsernameOrNull("bob"))
     }
 
     @Test
@@ -380,7 +417,7 @@ class SdkUsernameQueriesTest {
     @Test
     fun search_exact_failureSayingNotFound_returnsNull_asUnknown() = runBlocking {
         // An empty list would read as "nobody holds the name": a contact's link would then pay
-        // its address. A failure falls back to dashj instead, whose own failure stops the payment.
+        // its address. The failure remains unknown and the caller must stop the payment.
         notFoundFailures.forEach { failure ->
             val source = FakeSource(resolveResult = { throw failure })
             assertNull(
@@ -424,16 +461,41 @@ class SdkUsernameQueriesTest {
     }
 
     @Test
-    fun byOwner_noNamesOrNoPayload_returnsEmptyList_likeDashj() = runBlocking {
+    fun byOwner_noNames_returnsEmptyList_likeDashj() = runBlocking {
         val noNames = FakeSource(usernamesResult = { "[]" })
         val documents = queries(noNames).getDomainDocumentsByOwnerOrNull(identityId)
         assertNotNull(documents)
         assertTrue(documents!!.isEmpty())
+    }
 
-        val noPayload = FakeSource(usernamesResult = { null })
-        val empty = queries(noPayload).getDomainDocumentsByOwnerOrNull(identityId)
-        assertNotNull(empty)
-        assertTrue(empty!!.isEmpty())
+    @Test
+    fun aCallThatCompletesWithNoPayload_isUnknown_neverAnAbsence() = runBlocking {
+        // The SDK reports an unregistered name with a "not found" error and an identity without
+        // names with []. Neither is ever "no payload", so that is not a proved absence.
+        val noPayload = FakeSource(resolveResult = { null }, usernamesResult = { null })
+
+        assertNull(queries(noPayload).getUsernameOrNull("alice"))
+        assertNull(queries(noPayload).searchDomainDocumentsOrNull("alice", onlyExactUsername = true, limit = -1))
+        assertNull(queries(noPayload).getDomainDocumentsByOwnerOrNull(identityId))
+        assertNull(queries(noPayload).getDomainDocumentsForIdentitiesOrNull(listOf(Identifier.from(identityId))))
+    }
+
+    @Test
+    fun anIdentitysNames_areOnlyTheNamesThatRecordIt() = runBlocking {
+        // "moved" is owned by the asked identity but records another one: it is that other
+        // identity's name. "kept" records the asked identity, whoever owns the document.
+        val answer = """
+            [{"label":"mine","normalizedLabel":"m1ne","ownerId":"$identityId"},
+             {"label":"kept","normalizedLabel":"kept","ownerId":"$otherIdentityId","recordsIdentityId":"$identityId"},
+             {"label":"moved","normalizedLabel":"m0ved","ownerId":"$identityId","recordsIdentityId":"$otherIdentityId"}]
+        """.trimIndent()
+        val source = FakeSource(usernamesResult = { answer })
+
+        val byOwner = queries(source).getDomainDocumentsByOwnerOrNull(identityId)!!
+        assertEquals(listOf("mine", "kept"), byOwner.map { DomainDocument(it).label })
+
+        val batch = queries(source).getDomainDocumentsForIdentitiesOrNull(listOf(Identifier.from(identityId)))!!
+        assertEquals(listOf("mine", "kept"), batch.map { DomainDocument(it).label })
     }
 
     @Test
