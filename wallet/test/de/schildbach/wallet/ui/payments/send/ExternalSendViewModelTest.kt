@@ -2100,6 +2100,82 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun aRestoredChosenContact_keepsAnExactMax() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val resolver = contactResolver { PayeeLookup.Contact(contactUserData, contactAddress) }
+        val first = buildViewModel(saved, contactPayees = resolver)
+        first.onMaxClick()
+        assertTrue(first.uiState.value.isMax)
+
+        // Process recreation: Max comes back exact, on the same (Core) source.
+        val restored = buildViewModel(saved, contactPayees = resolver)
+        with(restored.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendBalance.CORE, source)
+            assertTrue(isMax)
+            assertEquals(oneDash, amount)
+        }
+    }
+
+    @Test
+    fun aRestoredChosenContact_whoseLookupFailsFirst_keepsAnExactMax_throughTheRetry() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val contact = PayeeLookup.Contact(contactUserData, contactAddress)
+        val first = buildViewModel(saved, contactPayees = contactResolver { contact })
+        first.onMaxClick()
+        assertTrue(first.uiState.value.isMax)
+
+        // Process recreation whose first lookup cannot be read; the user retries.
+        var answer: PayeeLookup = PayeeLookup.Unavailable
+        val restored = buildViewModel(saved, contactPayees = contactResolver { answer })
+        assertEquals(PayeeLookup.Unavailable, restored.uiState.value.payee)
+        answer = contact
+        restored.onRetryPayee()
+        with(restored.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertTrue(isMax)
+            assertEquals(oneDash, amount)
+        }
+    }
+
+    @Test
+    fun aRestoredChosenContact_keepsAnExactAmountShownInFiat_alsoThroughARetry() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val contact = PayeeLookup.Contact(contactUserData, contactAddress)
+        val exact = Dash(12_345_678)
+        val first = buildViewModel(saved, contactPayees = contactResolver { contact }, rate = usd100)
+        first.type("0.12345678")
+        first.onCurrencySelected(dashMode = false)
+        assertEquals(exact, first.uiState.value.amount)
+
+        // Process recreation: never the amount the rounded fiat text would give.
+        val restored = buildViewModel(saved, contactPayees = contactResolver { contact }, rate = usd100)
+        with(restored.uiState.value) {
+            assertFalse(dashMode)
+            assertEquals("12.35", amountText)
+            assertEquals(exact, amount)
+        }
+
+        // Again, with a first lookup that cannot be read; the user retries.
+        var answer: PayeeLookup = PayeeLookup.Unavailable
+        val retried = buildViewModel(saved, contactPayees = contactResolver { answer }, rate = usd100)
+        assertEquals(PayeeLookup.Unavailable, retried.uiState.value.payee)
+        answer = contact
+        retried.onRetryPayee()
+        with(retried.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertFalse(dashMode)
+            assertEquals("12.35", amountText)
+            assertEquals(exact, amount)
+        }
+    }
+
+    @Test
     fun linksWithoutACoreUsername_lookNothingUp() {
         val asked = mutableListOf<String>()
         val viewModel = buildViewModel(contactPayees = { asked += it; PayeeLookup.Unavailable })

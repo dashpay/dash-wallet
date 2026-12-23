@@ -990,7 +990,8 @@ class ExternalSendViewModel internal constructor(
      * The contact [userId] (the profile sheet's Pay): resolved to their contact address, then
      * the amount step opens on it, Core only ([ExternalSendUIState.sources]). Until then the
      * screen says it is checking, and a failed lookup offers a retry ([onRetryPayee]).
-     * [restoreAmount]: a process restore, which brings back the amount the user had typed.
+     * [restoreAmount]: a process restore, which brings back the amount the user had typed,
+     * also when its first lookup failed and the user retries.
      */
     private fun seedContact(userId: String, restoreAmount: Boolean) {
         payeeJob?.cancel()
@@ -1010,13 +1011,30 @@ class ExternalSendViewModel internal constructor(
                 _uiState.update { it.copy(payee = contact, destination = destination) }
                 return@launch
             }
+            // Read before openOnAmountStep, which saves its own (reset) amount.
             val amountText = savedState.get<String>(KEY_AMOUNT)
             val dashMode = savedState.get<Boolean>(KEY_DASH_MODE)
+            val maxAmount = savedState.get<Long>(KEY_MAX_DUFFS)?.let(::Dash)
+            val maxPending = maxAmount == null && savedState.get<Boolean>(KEY_MAX_PENDING) == true
+            val pinnedAmount = savedState.get<Long>(KEY_PINNED_DUFFS)?.let(::Dash)
             _uiState.update { it.copy(payee = contact) }
             openOnAmountStep(destination, amount = null)
             if (restoreAmount && amountText != null) {
-                _uiState.update { it.copy(amountText = amountText, dashMode = dashMode ?: it.dashMode) }
+                // A contact is paid from Core only, the source a saved Max was read for, so an
+                // exact Max (or exact Dash amount shown in fiat) comes back exact, as the
+                // address restore does ([restoreOrSeed]).
+                _uiState.update {
+                    it.copy(
+                        amountText = amountText,
+                        dashMode = dashMode ?: it.dashMode,
+                        maxAmount = maxAmount,
+                        maxPending = maxPending,
+                        pinnedAmount = pinnedAmount
+                    )
+                }
                 saveAmount()
+                // The Max may already have been read before the pending Max was restored.
+                if (_uiState.value.maxPending) restartBalance()
             }
         }
     }
@@ -1026,7 +1044,10 @@ class ExternalSendViewModel internal constructor(
         val state = _uiState.value
         if (state.payee !is PayeeLookup.Unavailable) return
         state.contactUserId?.let {
-            seedContact(it, restoreAmount = false)
+            // Still before the amount step: the amount saved for it is a restore's whose first
+            // lookup failed (nothing else saves one before it opens), so it is brought back once
+            // the contact resolves. On the amount step a re-resolve keeps the form as it is.
+            seedContact(it, restoreAmount = state.step != ExternalSendStep.AMOUNT)
             return
         }
         val destination = state.destination ?: return

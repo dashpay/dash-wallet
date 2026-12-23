@@ -24,13 +24,17 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.data.UsernameSortOrderBy
+import de.schildbach.wallet.database.dao.DashPayContactRequestDao
+import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
+import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.ui.payments.send.localContactOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -41,6 +45,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
@@ -77,7 +82,8 @@ sealed interface NetworkResults {
 
 /**
  * @property query what the user typed.
- * @property contacts the contacts matching [query] (all of them while it is empty).
+ * @property contacts the contacts matching [query] (all of them while it is empty), and anyone
+ * the search found whose request the wallet holds ([heldContactRow]).
  * @property network the other usernames matching [query].
  */
 data class SendToUsernameUIState(
@@ -91,7 +97,9 @@ class SendToUsernameRepository @Inject constructor(
     private val identityRepository: IdentityRepository,
     private val identityConfig: BlockchainIdentityConfig,
     private val sdkUsernameQueries: SdkUsernameQueries,
-    private val sdkProfileQueries: SdkProfileQueries
+    private val sdkProfileQueries: SdkProfileQueries,
+    private val contactRequestDao: DashPayContactRequestDao,
+    private val profileDao: DashPayProfileDao
 ) {
     /**
      * This wallet's identity id, or null without one. An unreadable identity record THROWS
@@ -103,8 +111,9 @@ class SendToUsernameRepository @Inject constructor(
     }
 
     /**
-     * The contacts matching [query] (anyone whose request the wallet holds): none without an
-     * identity. Throws when the local read fails.
+     * The contacts matching [query] (anyone whose request the wallet holds and whose profile is
+     * cached; [contactRequests] has the others): none without an identity. Throws when the local
+     * read fails.
      */
     suspend fun contacts(query: String): List<UsernameSearchResult> {
         val resource = identityRepository.searchContacts(query, UsernameSortOrderBy.USERNAME)
@@ -112,17 +121,23 @@ class SendToUsernameRepository @Inject constructor(
         return resource.data.orEmpty()
     }
 
+    /** Every contact request held, sent and received, profile cached or not. Throws when the read fails. */
+    suspend fun contactRequests(): List<DashPayContactRequest> = contactRequestDao.loadAll()
+
     /**
-     * Emits whenever the wallet's contacts or their profiles change (Room-backed
-     * [IdentityRepository.observeContacts]), so contacts that finish syncing after the screen
-     * opened show up. Emits nothing without an identity. A failed observation (a Room error, or
-     * an unreadable identity record, after which [IdentityRepository.observeContacts] completes)
-     * COMPLETES this signal: the screen then shows its contacts as unreadable, and Try again
-     * observes anew.
+     * Emits whenever this wallet's identity, the contact requests held or the cached profiles
+     * change, so an identity or contacts restored after the screen opened show up. Not
+     * [IdentityRepository.observeContacts]: it lists only contacts whose profile is cached, so a
+     * request stored before its profile changes nothing there. A failed observation (a Room
+     * error, or an unreadable identity record) COMPLETES this signal: the screen then shows its
+     * contacts as unreadable, and Try again observes anew.
      */
     fun contactChanges(): Flow<Unit> =
-        identityRepository.observeContacts("", UsernameSortOrderBy.USERNAME)
-            .map { }
+        combine(
+            identityConfig.observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID).distinctUntilChanged(),
+            contactRequestDao.observeCount(),
+            profileDao.observeCount()
+        ) { _, _, _ -> }
             .catch { e -> log.warn("send to username: contact changes unobservable: {}", e.javaClass.simpleName) }
 
     /** Usernames starting with [query] on Platform ([SdkUsernameQueries.searchUsernames]); throws on failure. */
@@ -177,9 +192,33 @@ internal fun networkRows(
     }
 }
 
+/**
+ * [row], a username found on the network, as the contact it names; null when they are not one. The
+ * [requests] held decide, by the rule the pay choice and the Core payment go by ([localContactOf]),
+ * so a contact whose profile is not cached is one too. They keep the name searched for and the
+ * profile found.
+ */
+private suspend fun heldContactRow(row: UsernameRow, requests: List<DashPayContactRequest>): UsernameRow? =
+    localContactOf(
+        row.userId,
+        row.username,
+        cached = { null }, // the requests alone decide; the row has its profile
+        requestsFrom = { userId -> requests.filter { it.userId == userId } },
+        requestsTo = { userId -> requests.filter { it.toUserId == userId } }
+    )?.let { UsernameRow(it.copy(dashPayProfile = row.result.dashPayProfile)) }
+
 /** The contacts part of a search, as last read: [Read], or [Failed] when they could not be read. */
 private sealed interface ContactsRead {
-    data class Read(val rows: List<UsernameRow>) : ContactsRead {
+    /**
+     * @property ownIdentityId this wallet's identity when the contacts were read.
+     * @property rows the contacts matching the query, those with a cached profile.
+     * @property requests every contact request held, to tell a contact among the usernames found.
+     */
+    data class Read(
+        val ownIdentityId: String?,
+        val rows: List<UsernameRow>,
+        val requests: List<DashPayContactRequest>
+    ) : ContactsRead {
         val ids: Set<String> = rows.mapTo(HashSet()) { it.userId }
     }
 
@@ -194,9 +233,10 @@ private sealed interface ContactsRead {
  *
  * Two pipelines feed the state. The contacts are re-read on every query and whenever the
  * wallet's contacts change ([SendToUsernameRepository.contactChanges]); the network search runs
- * on the query (and a retry) only. The shown network rows are the last network result minus the
- * current contacts, so a user who becomes a contact moves to the contacts section without a new
- * network search, and a contact sync never restarts the search or flashes Loading.
+ * on the query (and a retry) only. The shown network rows are the last network result minus this
+ * wallet's current identity and the current contacts, so a user who becomes a contact moves to the
+ * contacts section without a new network search, and a contact sync never restarts the search or
+ * flashes Loading.
  */
 @HiltViewModel
 class SendToUsernameViewModel @Inject constructor(
@@ -253,17 +293,25 @@ class SendToUsernameViewModel @Inject constructor(
 
         combine(contactsRead, networkFound) { contacts, network -> contacts to network }
             .onEach { (contacts, network) ->
+                val read = contacts as? ContactsRead.Read
+                // The usernames found, without this wallet's own (its identity may have been
+                // restored since the search) and without the contacts already listed.
+                val found = (network as? NetworkResults.Loaded)?.rows.orEmpty()
+                    .filter { read != null && it.userId != read.ownIdentityId && it.userId !in read.ids }
+                val held = found.mapNotNull { heldContactRow(it, read?.requests.orEmpty()) }
+                val heldIds = held.mapTo(HashSet()) { it.userId }
                 _uiState.update { state ->
                     state.copy(
                         // A failed read keeps the contacts last shown.
-                        contacts = (contacts as? ContactsRead.Read)?.rows ?: state.contacts,
+                        contacts = read?.let { (it.rows + held).sortedBy { row -> row.username.lowercase() } }
+                            ?: state.contacts,
                         network = when {
                             // Contacts that cannot be read cannot be told apart from others: an error.
                             contacts == ContactsRead.Failed -> NetworkResults.Error
                             // Not partitioned yet: never list a contact among the others.
-                            network is NetworkResults.Loaded && contacts == null -> NetworkResults.Loading
-                            network is NetworkResults.Loaded && contacts is ContactsRead.Read ->
-                                NetworkResults.Loaded(network.rows.filter { it.userId !in contacts.ids })
+                            network is NetworkResults.Loaded && read == null -> NetworkResults.Loading
+                            network is NetworkResults.Loaded ->
+                                NetworkResults.Loaded(found.filter { it.userId !in heldIds })
                             else -> network
                         }
                     )
@@ -282,13 +330,18 @@ class SendToUsernameViewModel @Inject constructor(
         if (_uiState.value.network == NetworkResults.Error) retries.value++
     }
 
-    /** The contacts matching [query] (all of them while it is empty), without this wallet's own identity. */
+    /**
+     * The contacts matching [query] (all of them while it is empty), without this wallet's own
+     * identity, and the contact requests held (without an identity there are no contacts).
+     */
     private suspend fun readContacts(query: String): ContactsRead = try {
         val ownId = repository.ownIdentityId()
         ContactsRead.Read(
+            ownId,
             repository.contacts(query.trim())
                 .filter { it.dashPayProfile.userId != ownId }
-                .map(::UsernameRow)
+                .map(::UsernameRow),
+            if (ownId == null) emptyList() else repository.contactRequests()
         )
     } catch (e: CancellationException) {
         throw e
