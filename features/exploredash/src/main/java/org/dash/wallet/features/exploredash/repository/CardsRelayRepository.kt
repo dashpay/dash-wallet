@@ -164,7 +164,9 @@ class CardsRelayRepository(
             require(item.quantity <= inStock) { "only $inStock of ${item.value} in stock at $merchantId" }
         }
         // a fresh regular (P2PKH) address of this wallet: CardsRelay never refunds to a shielded one, and the
-        // order keeps it for good. Taken once, so a retry of this order sends the same one.
+        // order keeps it for good. Taken once, so a retry of this order sends the same one. After the SDK cutover
+        // this is the next unused address, not a reserved one: orders share it until it receives a payment
+        // (https://github.com/dashpay/dash-wallet/issues/1885, https://github.com/dashpay/platform/issues/5276).
         val refundAddress = walletDataProvider.freshReceiveAddressStringOffMain()
         val request = if (isRange) {
             require(item.quantity == 1) { "a CardsRelay range card is ordered one at a time" }
