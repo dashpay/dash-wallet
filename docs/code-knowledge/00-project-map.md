@@ -324,11 +324,14 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   existing identity via DIP-9 discovery, and stores identity private keys (`ensureIdentityKeysSignable`).
   Single-flight (`Mutex`), idempotent latch, **never throws** (except cancellation), never prompts — callers pass a
   `WalletUnlock`.
-- **Reads:** `SdkUsernameQueries`, `SdkProfileQueries`, `SdkVotingQueries`, `SdkIdentityVerifyQueries` follow one
-  contract: return `null` when the SDK must not be used (flag off, bootstrap failure, native failure, malformed
-  payload, **6 s timeout**) and the caller then runs the legacy dashj-platform code
-  (`SdkUsernameQueries.kt:228-260`; call site `ui/dashpay/PlatformRepo.kt:189-201`). The 6 s budget and why it
-  exists (mainnet DAPI nodes with expired TLS certs): `service/platform/sdk/SdkPlatformQueryBudget.kt`.
+- **Reads:** `SdkProfileQueries`, `SdkVotingQueries`, `SdkIdentityVerifyQueries` follow one contract: return
+  `null` when the SDK must not be used (flag off, bootstrap failure, native failure, malformed payload, **6 s
+  timeout**) and the caller then runs the legacy dashj-platform code (`PlatformRepo.getVoteContendersOrThrow`).
+  The 6 s budget and why it exists (mainnet DAPI nodes with expired TLS certs):
+  `service/platform/sdk/SdkPlatformQueryBudget.kt`.
+  `SdkUsernameQueries` (DPNS resolve, search, an identity's names) has **no legacy route and no flag**: its `null`
+  means *unknown*, each call site turns it into its own error (`PlatformRepo.getUsername` returns
+  `Resource.error`, the others throw), and it uses the 45 s no-fallback bound (`SDK_DPNS_READ_TIMEOUT_MS`).
 - **Writes:** `SdkDashPayWrites` (contact requests, profiles) behind `USE_KOTLIN_SDK_DASHPAY_WRITES`, called from
   `PlatformDocumentBroadcastService` (`service/platform/PlatformBroadcastService.kt:149`, `:297`, `:432`).
 - **Contacts sync:** `PlatformSynchronizationService` (`service/platform/PlatformSyncService.kt`, 3,204 lines) runs
@@ -539,7 +542,8 @@ bound in `di/AnalyticsModule.kt:15`; event names in `AnalyticsConstants.kt`; `An
   - `ResponseResource` (sealed, `common/.../data/ResponseResource.kt:23`, 21 files, integrations' network calls);
   - `Resource<T>(status, data, message, exception)` — **two copies**: `wallet/src/.../livedata/Resource.kt:21` and
     `common/.../data/Resource.kt:19`;
-  - nullable "fall back to legacy" returns (`Sdk*Queries.*OrNull`).
+  - nullable `Sdk*Queries.*OrNull` returns: "fall back to legacy", or "unknown" in `SdkUsernameQueries`, which
+    has no legacy route.
 - Typed exceptions for UI mapping (§2.4); "unknown" values are modelled explicitly (`Boolean?` from
   `cutoverCommittedFlow()`, `ShieldedSyncStatus`).
 - Broad catches are everywhere (494 `catch (e: Exception)`, 407 `catch (_: Throwable)` in Kotlin). The project
@@ -822,8 +826,8 @@ No instrumented tests, no lint gate (lint `abortOnError false`), no detekt, no c
 7. **Locked device = no signing, no DashPay crypto, no bind** (`DEVICE_BOUND` keystore, §2.1). Every new SDK write
    path needs a "signer locked → retry after unlock" outcome, not a hard failure (`SendSignerLockedException`,
    `KeystoreDeviceLockedException`, `AccountBuildDrainTracker`'s device-locked classification).
-8. **Two Platform stacks answer the same questions.** SDK reads fall back to legacy on `null` (including a 6 s
-   timeout); writes are SDK-first behind flags with legacy paths still present. A fix to one stack's behaviour
+8. **Two Platform stacks answer the same questions.** Most SDK reads fall back to legacy on `null` (including a
+   6 s timeout); the DPNS name reads are SDK-only. Writes are SDK-first behind flags with legacy paths still present. A fix to one stack's behaviour
    (normalization, contested names, profile parsing) usually needs the sibling in the other
    (`SdkDpnsMapping`, `PlatformRepo`, `IdentityRepository`, `PlatformSyncService`).
 9. **SDK internals via Java.** `CoreSendAllNative.java` (and `MasternodeVotingNative.java`) call SDK `internal`

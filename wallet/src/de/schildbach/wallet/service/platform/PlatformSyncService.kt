@@ -1713,10 +1713,9 @@ class PlatformSynchronizationService @Inject constructor(
      *
      * if lastContactRequestTime is 0, then all profiles are retrieved
      *
-     * Any size of userIdList is handled: both lookups batch the ids by 100,
-     * the profile query returns at most one document per id, and the name
-     * query pages past Drive's 100-document cap
-     * ([domainDocumentsForIdentities]).
+     * Any size of userIdList is handled: the profile lookup batches the ids
+     * by 100 and returns at most one document per id, and the name lookup
+     * asks for each identity's names separately.
      */
     private suspend fun updateContactProfiles(
         userIdList: List<String>,
@@ -1740,35 +1739,13 @@ class PlatformSynchronizationService @Inject constructor(
                     )
                 val profileById = profileDocuments.associateBy({ it.ownerId }, { it })
 
-                // Phase 3e: domain documents for the contact ids via the
-                // Kotlin SDK behind the same read flag; null = flag off or
-                // SDK path failed — fall through to the dashj query, which
-                // pages past the 100-document cap `names.getList` stops at.
-                val nameDocuments = (
+                // The contacts' names through the Kotlin SDK, one query per identity. Null
+                // is unknown for the whole batch, not "no names": it ends this pass (the
+                // catch below) so stored names are not replaced from a partial answer.
+                val nameDocuments = checkNotNull(
                     sdkUsernameQueries.getDomainDocumentsForIdentitiesOrNull(identifierList)
-                        ?: platform.platform.domainDocumentsForIdentities(identifierList)
-                    ).map { DomainDocument(it) }
-                val documentsByName = nameDocuments.associateBy({ it.normalizedLabel }, { it })
-                val idByNameMap = nameDocuments.associateBy({ it.normalizedLabel }, { it.ownerId })
-
-                val nameById = hashMapOf<Identifier, DomainDocument>()
-
-                idByNameMap.forEach { (name, identifier) ->
-                    val otherNames = idByNameMap.filter { it.value == identifier && name != it.key }
-
-                    val shouldAddName = when {
-                        otherNames.isEmpty() -> true
-                        DpnsNames.isUsernameContestable(name) -> true
-                        else -> {
-                            !otherNames.keys.any { name.contains(it) }
-                        }
-                    }
-                    if (shouldAddName) {
-                        documentsByName[name]?.let {
-                            nameById[it.ownerId] = it
-                        }
-                    }
-                }
+                ) { "DPNS lookup unavailable" }.map { DomainDocument(it) }
+                val nameById = contactNameByIdentity(nameDocuments)
 
                 preferOwnRecordPrimary(nameById, nameDocuments)
 
@@ -1828,7 +1805,7 @@ class PlatformSynchronizationService @Inject constructor(
         try {
             val ownUserId = identityRepository.loadBlockchainIdentityBaseData().userId ?: return
             val ownId = Identifier.from(ownUserId)
-            val owned = nameDocuments.filter { it.ownerId == ownId }
+            val owned = nameDocuments.filter { it.namedIdentityId() == ownId }
             if (owned.isEmpty()) return
             val chosen = identityRepository.ownProfileUsername(owned.map { it.label }) ?: return
             val normalized = DpnsNames.normalizeLabel(chosen)
@@ -3362,4 +3339,44 @@ internal fun contactIdentitySkipReason(lookup: java.util.Optional<*>?): String? 
     lookup == null -> "the contact identity lookup timed out"
     !lookup.isPresent -> "the contact identity was not found on Platform"
     else -> null
+}
+
+/**
+ * The identity a DPNS name stands for: the one in its `records`, which is what the name lookups
+ * match on. For an ordinary registration it is also the document's owner, but the two differ once
+ * the document has changed owner. A name is always attributed to this identity, never to the owner.
+ */
+internal fun DomainDocument.namedIdentityId(): Identifier = dashUniqueIdentityId ?: ownerId
+
+/**
+ * The one name to show for each identity among [nameDocuments], keyed by [namedIdentityId].
+ *
+ * An identity with a single name gets it. With several, every contestable name is a candidate, and
+ * a non-contestable one is unless it contains another of the identity's names (the instant name
+ * registered next to a contested one, such as `alice2` beside `alice`). Among the candidates the
+ * last one in [nameDocuments] wins.
+ */
+internal fun contactNameByIdentity(nameDocuments: List<DomainDocument>): HashMap<Identifier, DomainDocument> {
+    val documentsByName = nameDocuments.associateBy({ it.normalizedLabel }, { it })
+    val idByNameMap = nameDocuments.associateBy({ it.normalizedLabel }, { it.namedIdentityId() })
+
+    val nameById = hashMapOf<Identifier, DomainDocument>()
+
+    idByNameMap.forEach { (name, identifier) ->
+        val otherNames = idByNameMap.filter { it.value == identifier && name != it.key }
+
+        val shouldAddName = when {
+            otherNames.isEmpty() -> true
+            DpnsNames.isUsernameContestable(name) -> true
+            else -> {
+                !otherNames.keys.any { name.contains(it) }
+            }
+        }
+        if (shouldAddName) {
+            documentsByName[name]?.let {
+                nameById[it.namedIdentityId()] = it
+            }
+        }
+    }
+    return nameById
 }

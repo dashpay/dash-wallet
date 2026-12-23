@@ -90,8 +90,7 @@ class DpnsNamesTest {
     }
 
     @Test
-    fun `the DPNS constants match the contract`() {
+    fun `the parent domain is dash`() {
         assertEquals("dash", DpnsNames.DEFAULT_PARENT_DOMAIN)
-        assertEquals("dpns.domain", DpnsNames.DOMAIN_DOCUMENT)
     }
 }

@@ -62,8 +62,9 @@ import java.util.Optional
  *   this at int36.
  *
  * The bound therefore stays as a routing choice for the adapters that still
- * have a legacy fallback. The identity reads in [SdkIdentityQueries] have no
- * fallback and use [SDK_IDENTITY_READ_TIMEOUT_MS] instead.
+ * have a legacy fallback. The identity reads in [SdkIdentityQueries] and the
+ * DPNS name reads in [SdkUsernameQueries] have no fallback and use
+ * [SDK_IDENTITY_READ_TIMEOUT_MS] and [SDK_DPNS_READ_TIMEOUT_MS] instead.
  *
  * ## Why 6 s
  *
@@ -113,6 +114,18 @@ internal const val SDK_PLATFORM_QUERY_TIMEOUT_MS = 6_000L
  * unknown, never absence.
  */
 internal const val SDK_IDENTITY_READ_TIMEOUT_MS = 45_000L
+
+/**
+ * Wall-clock ceiling for ONE Kotlin-SDK DPNS name round trip in
+ * [SdkUsernameQueries] (resolve, search, and each identity's usernames).
+ *
+ * The name reads have no legacy fallback, so, like the identity reads, they
+ * take the bound that covers the SDK's own failover instead of
+ * [SDK_PLATFORM_QUERY_TIMEOUT_MS]: see [SDK_IDENTITY_READ_TIMEOUT_MS] for the
+ * reasoning and where the figure comes from. A timeout is unknown, never an
+ * unregistered name or an identity without names.
+ */
+internal const val SDK_DPNS_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
 
 /**
  * Wall-clock ceiling for ONE LEGACY (`org.dashj.platform` / `DapiClient`)
@@ -200,7 +213,7 @@ internal suspend fun <T : Any> boundedSdkPlatformQuery(
     val attempt = abandonedQueryScope.async { Optional.ofNullable(block()) }
     val result = withTimeoutOrNull(timeoutMs) { attempt.await() }
     if (result == null) {
-        log.warn("SDK platform query timed out after {}ms; falling back ({})", timeoutMs, label)
+        log.warn("SDK platform query timed out after {}ms ({})", timeoutMs, label)
         attempt.invokeOnCompletion { cause ->
             log.info(
                 "SDK platform query ({}) that timed out finally settled after {}ms (cause={})",

@@ -31,9 +31,6 @@ object DpnsNames {
     /** The parent domain every wallet username is registered under. */
     const val DEFAULT_PARENT_DOMAIN = "dash"
 
-    /** The DPNS domain document type, qualified by its app name. */
-    const val DOMAIN_DOCUMENT = "dpns.domain"
-
     /** The DPNS contract's contested-name pattern, applied there to a normalized label. */
     private val CONTESTABLE = Regex("^[a-zA-Z01-]{3,19}$")
 
