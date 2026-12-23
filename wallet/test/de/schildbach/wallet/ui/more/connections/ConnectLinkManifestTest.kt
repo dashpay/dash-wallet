@@ -83,8 +83,12 @@ class ConnectLinkManifestTest {
                 .setPackage(context.packageName), PackageManager.MATCH_DEFAULT_ONLY
         ).filter { it.activityInfo.exported }.map { it.activityInfo.name }
 
-        listOf("dashpay://connect?v=2&n=d&r=AAAA", "dashpay://connect/?v=2&n=d&r=AAAA",
-            "dashpay://sign?v=2&n=d&exp=1&st=AAAA", "dashpay://sign/?v=2&n=d&exp=1&st=AAAA").forEach { link ->
+        listOf(
+            "dashpay://connect?v=2&n=d&r=AAAA",
+            "dashpay://connect/?v=2&n=d&r=AAAA",
+            "dashpay://sign?v=2&n=d&exp=1&st=AAAA",
+            "dashpay://sign/?v=2&n=d&exp=1&st=AAAA"
+        ).forEach { link ->
             assertTrue(link, matches(link).contains("de.schildbach.wallet.ui.main.MainActivity"))
             assertFalse(link, matches(link).contains("de.schildbach.wallet.ui.InviteHandlerActivity"))
         }

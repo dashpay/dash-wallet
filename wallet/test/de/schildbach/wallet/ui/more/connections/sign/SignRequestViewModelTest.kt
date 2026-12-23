@@ -238,7 +238,8 @@ class SignRequestViewModelTest {
             AppTransitionException.NoEligibleKey() to SignEnd.NoEligibleKey,
             AppTransitionException.SigningFailed() to SignEnd.SigningFailed,
             AppTransitionException.NoEligibleKey(OWNER) to SignEnd.NoEligibleKey,
-            AppTransitionException.NoEligibleKey(OTHER_IDENTITY) to SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, activeName = "alice"),
+            AppTransitionException.NoEligibleKey(OTHER_IDENTITY) to
+                SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, activeName = "alice"),
             AppTransitionException.Unavailable() to SignEnd.Unavailable,
             IllegalStateException() to SignEnd.Unavailable
         ).forEach { (error, end) ->

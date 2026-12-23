@@ -228,8 +228,17 @@ class DashPayConnectUriTest {
     }
 
     @Test fun `a link that is known, malformed or no dashpay link does not ask for a newer wallet`() {
-        listOf(dipUri, "dashpay://connect", "dashpay://invite?du=alice", "dashpay://", "dashpay://pay@evil.test",
-            "dashpay://pay:80/x", "dash:pay", "https://example.org", "").forEach {
+        listOf(
+            dipUri,
+            "dashpay://connect",
+            "dashpay://invite?du=alice",
+            "dashpay://",
+            "dashpay://pay@evil.test",
+            "dashpay://pay:80/x",
+            "dash:pay",
+            "https://example.org",
+            ""
+        ).forEach {
             assertFalse(it, DashConnectUri.needsNewerWallet(it))
         }
     }

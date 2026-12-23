@@ -109,7 +109,8 @@ object DashConnectUri {
 
     /** Userinfo or a port makes a malformed link, not a verb a newer wallet would know. */
     private fun hasUserInfoOrPort(uri: String): Boolean =
-        uri.substring(DASHPAY_PREFIX.length).takeWhile { it != '/' && it != '?' && it != '#' }.any { it == '@' || it == ':' }
+        uri.substring(DASHPAY_PREFIX.length).takeWhile { it != '/' && it != '?' && it != '#' }
+            .any { it == '@' || it == ':' }
 
     /**
      * Parses a `dashpay://connect` request (App Connect DIP, "connect URI"). The body after `r=` is

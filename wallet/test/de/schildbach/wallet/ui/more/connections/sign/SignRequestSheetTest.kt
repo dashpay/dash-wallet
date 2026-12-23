@@ -250,7 +250,9 @@ class SignRequestSheetTest {
             "The app requested a signature from alice, but this wallet uses bob. " +
                 "Sign in to the app as bob and try again." in message(named, null)
         )
-        assertTrue(message(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY), host).any { OWNER in it && OTHER_IDENTITY in it })
+        assertTrue(
+            message(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY), host).any { OWNER in it && OTHER_IDENTITY in it }
+        )
         assertTrue(message(SignEnd.WrongIdentity(OWNER, null), host).any { OWNER in it })
         fun buttons(returnHost: String?) =
             draw(SignRequestUIState(end = named, returnHost = returnHost)).buttons.map { it.label.text }

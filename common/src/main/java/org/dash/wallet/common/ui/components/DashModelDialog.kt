@@ -101,7 +101,7 @@ fun ModalDialog(
                             .fillMaxWidth()
                             .background(colors.backgroundSecondary)
                             .padding(start = 20.dp, end = 20.dp, top = 32.dp, bottom = 20.dp),
-                        horizontalAlignment = horizontalAlignment,
+                        horizontalAlignment = horizontalAlignment
                     ) {
                         // Info icon if provided
                         icon?.let {

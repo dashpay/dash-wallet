@@ -113,8 +113,12 @@ class ConnectionDialogsTest {
         val mismatch = ConnectionsViewModel.ScanOutcome.IdentityMismatch("RequestedId", "WalletId", null)
         assertTrue(mismatch.isDialog)
         assertTrue(ConnectionsViewModel.ScanOutcome.NeedsNewerWallet.isDialog)
-        listOf(ConnectionsViewModel.ScanOutcome.Idle, ConnectionsViewModel.ScanOutcome.ConnectionRequested,
-            ConnectionsViewModel.ScanOutcome.LegacyCodeRefused, ConnectionsViewModel.ScanOutcome.Error("")).forEach {
+        listOf(
+            ConnectionsViewModel.ScanOutcome.Idle,
+            ConnectionsViewModel.ScanOutcome.ConnectionRequested,
+            ConnectionsViewModel.ScanOutcome.LegacyCodeRefused,
+            ConnectionsViewModel.ScanOutcome.Error("")
+        ).forEach {
             assertFalse(it.isDialog)
         }
     }

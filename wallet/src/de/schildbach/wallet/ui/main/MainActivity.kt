@@ -672,8 +672,10 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             if (!navController.openSignRequest(pending.uri, pending.openedFromUrl)) {
                 navController.navigate(
                     R.id.connectionsFragment,
-                    bundleOf(ConnectionsFragment.ARG_SCANNED_URI to pending.uri,
-                        ConnectionsFragment.ARG_OPENED_FROM_URL to pending.openedFromUrl)
+                    bundleOf(
+                        ConnectionsFragment.ARG_SCANNED_URI to pending.uri,
+                        ConnectionsFragment.ARG_OPENED_FROM_URL to pending.openedFromUrl
+                    )
                 )
             }
             if (pendingConnect === pending) pendingConnect = null

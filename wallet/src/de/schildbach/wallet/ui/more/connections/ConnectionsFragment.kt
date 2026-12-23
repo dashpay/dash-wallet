@@ -167,8 +167,12 @@ class ConnectionsFragment : Fragment() {
         }
         if (host != null) {
             viewLifecycleOwner.lifecycleScope.launch {
-                scanDialogToShow(viewModel.scanOutcome, host.lifecycle, viewLifecycleOwner.lifecycle,
-                    host.walletLocked) { viewModel.isWalletUnlocked }
+                scanDialogToShow(
+                    viewModel.scanOutcome,
+                    host.lifecycle,
+                    viewLifecycleOwner.lifecycle,
+                    host.walletLocked
+                ) { viewModel.isWalletUnlocked }
                     .collect { scanDialog.value = it }
             }
         } else if (viewModel.scanOutcome.value.isDialog) {

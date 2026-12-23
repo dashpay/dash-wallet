@@ -143,7 +143,7 @@ fun DashButton(
                 style = OverlineSemibold,
                 color = contentColor,
                 overflow = TextOverflow.Ellipsis,
-                textAlign = if (growsWithText) TextAlign.Center else null,
+                textAlign = if (growsWithText) TextAlign.Center else null
                 // modifier = Modifier.padding(vertical = 2.dp)
             )
         }
