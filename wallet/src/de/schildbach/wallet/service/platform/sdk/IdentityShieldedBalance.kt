@@ -26,12 +26,13 @@ import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
  * (account 0): an ordinary shielded send cannot spend its notes.
  */
 sealed interface IdentityShieldedBalance {
-    /** The user has no registered identity: there is no such balance. */
+    /** No identity is stored, and no unspent notes of one are held: there is no such balance. */
     data object None : IdentityShieldedBalance
 
     /**
-     * There is an identity, but its balance is not known: the shielded runtime is not ready,
-     * the account is not proved or its ledger not established yet, or a read failed. Not zero.
+     * The balance is not known: the shielded runtime is not ready, the identity's notes are held
+     * but its id is not stored (a rescan cleared it), the account is not proved or its ledger not
+     * established yet, or a read failed. Not zero.
      */
     data object Unknown : IdentityShieldedBalance
 

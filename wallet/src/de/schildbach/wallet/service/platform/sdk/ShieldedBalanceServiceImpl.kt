@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
@@ -2877,9 +2878,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                 val walletId = walletHex?.let(::walletIdFromHex)
                 val identityId = identityBase58?.let(::decodeIdentityId)
                 when {
-                    identityBase58 == null -> flowOf(IdentityShieldedBalance.None)
-                    // A malformed stored id, or no ready runtime: unknown, never zero.
-                    identityId == null || walletId == null -> flowOf(IdentityShieldedBalance.Unknown)
+                    // No ready runtime, or a malformed stored id: unknown, never zero.
+                    walletId == null -> flowOf(IdentityShieldedBalance.Unknown)
+                    identityBase58 == null -> identityShieldedBalanceWithoutId(walletId)
+                    identityId == null -> flowOf(IdentityShieldedBalance.Unknown)
                     else -> identityShieldedBalanceReads(walletId, identityId)
                 }
             }
@@ -2891,6 +2893,24 @@ class ShieldedBalanceServiceImpl internal constructor(
                 true
             }
             .distinctUntilChanged()
+
+    /**
+     * What a missing identity id means, live from [walletId]'s unspent notes. A blockchain rescan
+     * clears the identity record but keeps the SDK wallet and its notes, so credits outside the
+     * wallet's own account ([walletAccountCredits]) are an identity's whose id is not recovered
+     * yet: Unknown. Without any, None. Unknown until the notes are read; an unreadable store
+     * fails the flow.
+     */
+    private fun identityShieldedBalanceWithoutId(walletId: ByteArray): Flow<IdentityShieldedBalance> =
+        source.observeUnspentNotes(walletId)
+            .map { notes ->
+                if (notes.sumOf { it.value } == walletAccountCredits(notes)) {
+                    IdentityShieldedBalance.None
+                } else {
+                    IdentityShieldedBalance.Unknown
+                }
+            }
+            .onStart { emit(IdentityShieldedBalance.Unknown) }
 
     /**
      * Unknown first, then one read of [identityId]'s account balance now and after every

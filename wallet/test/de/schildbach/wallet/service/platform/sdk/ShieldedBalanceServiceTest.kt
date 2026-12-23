@@ -1807,8 +1807,132 @@ class ShieldedBalanceServiceTest {
         val service = service(source)
         assertTrue(service.ensureShieldedReady())
 
-        assertEquals(IdentityShieldedBalance.None, service.observeIdentityShieldedBalance().first())
+        val values = collectUntil(service.observeIdentityShieldedBalance()) {
+            it.lastOrNull() == IdentityShieldedBalance.None
+        }
+        assertEquals(listOf(IdentityShieldedBalance.Unknown, IdentityShieldedBalance.None), values)
         assertEquals(0, source.prepareCalls.get())
+    }
+
+    /** Home's shielded amount over [service], as MainViewModel wires it, for a READY runtime. */
+    private fun homeShielded(service: ShieldedBalanceServiceImpl): Flow<Dash?> =
+        de.schildbach.wallet.ui.main.homeShieldedBalanceFlow(
+            enabledFlag = flowOf(true),
+            live = { service.observeShieldedBalance() },
+            status = { flowOf(ShieldedSyncStatus.READY) },
+            reconciling = { flowOf(false) },
+            identity = { service.observeIdentityShieldedBalance() },
+            onError = { _, _ -> },
+            retryDelayMs = { 5L }
+        )
+
+    /**
+     * thepastaclaw: a blockchain rescan clears the stored identity id but keeps the SDK wallet
+     * and its notes. Home must not show the ordinary balance alone as the whole until the id is
+     * recovered.
+     */
+    @Test
+    fun identityBalance_idClearedByARescan_isUnknownWhileItsNotesAreHeld_andKnownOnceRecovered() = runBlocking {
+        val source = readySource()
+        source.prepareCalls.set(1)
+        source.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 70_000_000_000L) }
+        source.notesFlow.value = listOf(
+            note(value = 150_000_000_000L),
+            note(value = 70_000_000_000L, nullifierSeed = 9, accountIndex = IDENTITY_ACCOUNT)
+        )
+        val id = MutableStateFlow<String?>(ownIdentityBase58)
+        val service = service(source, ownIdentityId = { id })
+        assertTrue(service.ensureShieldedReady())
+        val whole = Dash(220_000_000L)
+
+        val identity = java.util.Collections.synchronizedList(mutableListOf<IdentityShieldedBalance>())
+        val home = java.util.Collections.synchronizedList(mutableListOf<Dash?>())
+        coroutineScope {
+            val jobs = listOf(
+                launch(Dispatchers.Default) { service.observeIdentityShieldedBalance().collect { identity += it } },
+                launch(Dispatchers.Default) { homeShielded(service).collect { home += it } }
+            )
+            suspend fun await(condition: () -> Boolean) = withTimeout(5_000) { while (!condition()) delay(5) }
+
+            val known = IdentityShieldedBalance.Known(Dash(70_000_000L))
+            await { identity.lastOrNull() == known && home.lastOrNull() == whole }
+            id.value = null
+            await { identity.last() == IdentityShieldedBalance.Unknown && home.last() == null }
+            // A later reading of the same notes changes nothing.
+            source.notesFlow.value = source.notesFlow.value + note(value = 1_000_000L, nullifierSeed = 11)
+            delay(100)
+            assertEquals(IdentityShieldedBalance.Unknown, identity.last())
+            assertNull(home.last())
+            id.value = ownIdentityBase58
+            await { identity.last() == known && home.last() == whole.add(Dash(1_000L)) }
+            jobs.forEach { it.cancel() }
+        }
+        assertFalse("no reading says there is no identity", IdentityShieldedBalance.None in identity)
+        assertEquals("never the ordinary balance alone", listOf(whole, whole.add(Dash(1_000L))), home.filterNotNull())
+    }
+
+    @Test
+    fun identityBalance_noStoredId_isNoneOnceTheIdentityNotesAreGone() = runBlocking {
+        val source = readySource()
+        val own = note(value = 150_000_000_000L)
+        source.notesFlow.value = listOf(
+            own,
+            note(value = 70_000_000_000L, nullifierSeed = 9, accountIndex = IDENTITY_ACCOUNT)
+        )
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        var polls = 0
+        val values = collectUntil(homeShielded(service)) {
+            if (it.isNotEmpty() && polls++ == 20) {
+                assertTrue("pending while the notes are held", it.all { shown -> shown == null })
+                source.notesFlow.value = listOf(own) // spent: out of the unspent set
+            }
+            it.lastOrNull() != null
+        }
+        assertEquals(listOf(null, Dash(150_000_000L)), values)
+    }
+
+    /** No sync pass and no network read is needed: the notes on the device decide. */
+    @Test
+    fun identityBalance_noIdentityAndOnlyWalletNotes_isNone_andHomeIsComplete() = runBlocking {
+        val source = readySource()
+        source.notesFlow.value = listOf(note(value = 150_000_000_000L))
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        val identity = collectUntil(service.observeIdentityShieldedBalance()) {
+            it.lastOrNull() == IdentityShieldedBalance.None
+        }
+        assertEquals(IdentityShieldedBalance.None, identity.last())
+        val home = collectUntil(homeShielded(service)) { it.lastOrNull() != null }
+        assertEquals(Dash(150_000_000L), home.last())
+    }
+
+    @Test
+    fun identityBalance_noStoredId_isUnknown_beforeTheRuntimeIsReady_andUntilTheNotesAreRead() = runBlocking {
+        val gate = MutableSharedFlow<List<ShieldedNoteEntity>>(replay = 1)
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val source = object : FakeSource(hasSupport = true, boundWalletId = { walletIdHex }) {
+            override fun observeUnspentNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> = flow {
+                if (reads.incrementAndGet() == 1) throw java.io.IOException("room closed")
+                emitAll(gate)
+            }
+        }
+        val service = service(source, ownIdentityId = { flowOf(null) })
+        assertEquals(IdentityShieldedBalance.Unknown, service.observeIdentityShieldedBalance().first())
+        assertTrue(service.ensureShieldedReady())
+
+        var polls = 0
+        val values = collectUntil(service.observeIdentityShieldedBalance()) {
+            // The first read failed; the retry's is still waiting for the notes.
+            if (reads.get() >= 2 && polls++ == 20) {
+                assertEquals(listOf(IdentityShieldedBalance.Unknown), it)
+                gate.tryEmit(emptyList())
+            }
+            it.lastOrNull() == IdentityShieldedBalance.None
+        }
+        assertEquals(listOf(IdentityShieldedBalance.Unknown, IdentityShieldedBalance.None), values)
     }
 
     @Test
