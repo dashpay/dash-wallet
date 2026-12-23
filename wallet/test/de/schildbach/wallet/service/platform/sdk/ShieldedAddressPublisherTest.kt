@@ -17,6 +17,10 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.classic.spi.ThrowableProxyUtil
+import ch.qos.logback.core.AppenderBase
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.payments.FundingSelectionLock
@@ -48,6 +52,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.slf4j.LoggerFactory
 
 /**
  * MO-1243: the automatic publish of the identity's shielded address on its DashPay profile.
@@ -430,7 +435,7 @@ class ShieldedAddressPublisherTest {
         val outcome = publisher(source).publish(target())
 
         assertEquals(ShieldedAddressPublishOutcome.InsufficientCredits(50_000L, 1_000L), outcome)
-        assertEquals(PublishWorkDecision.FAILURE, publishWorkDecision(outcome, 0))
+        assertEquals(PublishWorkDecision.SUCCESS, publishWorkDecision(outcome, 0))
         assertNull(source.recorded)
     }
 
@@ -564,7 +569,7 @@ class ShieldedAddressPublisherTest {
         assertTrue(outcome is ShieldedAddressPublishOutcome.Retry)
         assertEquals(PublishWorkDecision.RETRY, publishWorkDecision(outcome, 0))
         assertEquals(
-            PublishWorkDecision.FAILURE,
+            PublishWorkDecision.SUCCESS,
             publishWorkDecision(outcome, de.schildbach.wallet.service.platform.work.PublishShieldedAddressWorker.MAX_ATTEMPTS - 1)
         )
     }
@@ -878,5 +883,60 @@ class ShieldedAddressPublisherTest {
         assertEquals("PublishShieldedAddress:$NETWORK:$WALLET:$IDENTITY", enqueued.single().uniqueWorkName)
         scheduler.stop()
         scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+    }
+
+    // ── Logs ─────────────────────────────────────────────────────────────
+
+    @Test
+    fun aFailedPublishOrEnqueue_logsTheErrorClasses_butNoIdentifier() = runBlocking<Unit> {
+        // What an SDK message can carry; the classifier copies this one into the result's reason.
+        val addressHex = ADDRESS.joinToString("") { "%02x".format(it) }
+        val identifiers = "identity $IDENTITY, document $OTHER_IDENTITY, alice, $addressHex"
+        val failure = DashSdkError.PlatformWallet.Generic(
+            5000,
+            "Invalid identity data: $identifiers",
+            IllegalStateException("caused by $identifiers")
+        )
+        val lines = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val appender = object : AppenderBase<ILoggingEvent>() {
+            override fun append(event: ILoggingEvent) {
+                lines += event.formattedMessage + " " +
+                    event.throwableProxy?.let { ThrowableProxyUtil.asString(it) }.orEmpty()
+            }
+        }
+        val loggers = listOf(ShieldedAddressPublisher::class.java, ShieldedAddressPublishScheduler::class.java)
+            .map { LoggerFactory.getLogger(it) as Logger }
+        appender.start()
+        loggers.forEach { it.addAppender(appender) }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            publisher(FakeSource().apply { readFailure = failure }).publish(target())
+            publisher(FakeSource().apply { onWrite = { classifyBroadcastFailure(failure) } }).publish(target())
+
+            val enqueued = CompletableDeferred<Unit>()
+            var attempts = 0
+            val scheduler = ShieldedAddressPublishScheduler(
+                eligibility = { MutableStateFlow(true to IDENTITY) },
+                boundWalletId = { WALLET },
+                network = NETWORK,
+                enqueue = { if (attempts++ == 0) throw failure else enqueued.complete(Unit) },
+                scope = scope,
+                retryDelayMs = 1
+            )
+            scheduler.start()
+            withTimeout(5_000) { enqueued.await() }
+            scheduler.stop()
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            loggers.forEach { it.detachAppender(appender) }
+        }
+
+        val log = lines.joinToString("\n")
+        listOf(IDENTITY, OTHER_IDENTITY, "alice", addressHex).forEach { assertFalse("$it in:\n$log", log.contains(it)) }
+        listOf(
+            "publish failed; will retry (Generic(code 5000) <- IllegalStateException)",
+            "not submitted: pre-broadcast identity data rejected",
+            "could not enqueue the shielded address publish; retrying (Generic(code 5000) <- IllegalStateException)"
+        ).forEach { assertTrue("missing $it in:\n$log", log.contains(it)) }
     }
 }

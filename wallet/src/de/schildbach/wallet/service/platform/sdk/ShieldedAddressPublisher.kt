@@ -141,6 +141,17 @@ internal fun insufficientCreditsOf(t: Throwable?): ShieldedAddressPublishOutcome
 
 private fun ULong.toLongOrNull(): Long? = if (this <= Long.MAX_VALUE.toULong()) toLong() else null
 
+/**
+ * [SdkWriteResult.NotBroadcast.reason] for the publish's logged outcome: without the SDK's own
+ * message, which [classifyBroadcastFailure] puts into some reasons and which can name the
+ * identity or its address.
+ */
+private fun SdkWriteResult.NotBroadcast.loggableReason(): String =
+    generateSequence(cause) { it.cause }
+        .take(8)
+        .mapNotNull { it.message?.takeIf(String::isNotBlank) }
+        .fold(reason) { text, message -> text.replace(message, "message not logged") }
+
 /** rs-dpp `BalanceIsNotEnoughError` (fee) and `IdentityInsufficientBalanceError` (state). */
 private val INSUFFICIENT_BALANCE_CONSENSUS_CODES = setOf(30000, 40210)
 
@@ -385,7 +396,7 @@ class ShieldedAddressPublisher internal constructor(
             publishInner(expected)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("shielded address publish failed; will retry", t)
+            log.warn("shielded address publish failed; will retry ({})", safeErrorSummary(t))
             ShieldedAddressPublishOutcome.Retry("failed: ${t.javaClass.simpleName}", mayHaveBeenWritten = false)
         }
         when (outcome) {
@@ -423,7 +434,7 @@ class ShieldedAddressPublisher internal constructor(
             source.recordedKey()
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("shielded address publish record unreadable; asking Platform", t)
+            log.warn("shielded address publish record unreadable; asking Platform ({})", safeErrorSummary(t))
             null
         }
         if (recorded == recordKey) return ShieldedAddressPublishOutcome.AlreadyRecorded
@@ -490,7 +501,7 @@ class ShieldedAddressPublisher internal constructor(
         when (written) {
             is SdkWriteResult.Broadcast -> Unit
             is SdkWriteResult.NotBroadcast -> return insufficientCreditsOf(written.cause)
-                ?: ShieldedAddressPublishOutcome.Retry("not submitted: ${written.reason}", mayHaveBeenWritten = false)
+                ?: ShieldedAddressPublishOutcome.Retry("not submitted: ${written.loggableReason()}", mayHaveBeenWritten = false)
             is SdkWriteResult.Ambiguous -> return insufficientCreditsOf(written.cause)
                 ?: ShieldedAddressPublishOutcome.Retry("outcome unknown", mayHaveBeenWritten = true)
         }
@@ -499,7 +510,7 @@ class ShieldedAddressPublisher internal constructor(
             source.readProfile(identityId)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("could not read the profile back after the write", t)
+            log.warn("could not read the profile back after the write ({})", safeErrorSummary(t))
             return ShieldedAddressPublishOutcome.Retry("written, read-back failed", mayHaveBeenWritten = true)
         }
         val verifiedAddress = verified?.shieldedAddress
@@ -525,7 +536,10 @@ class ShieldedAddressPublisher internal constructor(
             source.record(recordKey)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            log.warn("could not record the shielded address publish; the next launch re-checks Platform", t)
+            log.warn(
+                "could not record the shielded address publish; the next launch re-checks Platform ({})",
+                safeErrorSummary(t)
+            )
         }
     }
 

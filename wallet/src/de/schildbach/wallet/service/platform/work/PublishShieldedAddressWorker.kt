@@ -44,10 +44,14 @@ internal enum class PublishWorkDecision { SUCCESS, RETRY, FAILURE }
  * The worker's decision for [outcome] on attempt [runAttemptCount] (0-based):
  * - done, nothing to do, or unsupported (a later launch checks again): success;
  * - [ShieldedAddressPublishOutcome.Retry]: retry with backoff, at most
- *   [PublishShieldedAddressWorker.MAX_ATTEMPTS] attempts, then fail (the next launch
- *   enqueues again);
- * - [ShieldedAddressPublishOutcome.InsufficientCredits]: fail, no retry loop (AC2);
+ *   [PublishShieldedAddressWorker.MAX_ATTEMPTS] attempts, then end as success;
+ * - [ShieldedAddressPublishOutcome.InsufficientCredits]: end as success, no retry loop (AC2);
  * - [ShieldedAddressPublishOutcome.WalletWiped]: fail, never retried (the wallet is being wiped).
+ *
+ * Success here means "this request is over", not "published": WorkManager fails every request
+ * appended behind a failed one, so a failure would drop a trigger that arrived during this pass
+ * and has not run yet. Only the wipe may drop those: they are for the wallet being wiped. What
+ * the pass did is in [PublishShieldedAddressWorker.KEY_OUTCOME].
  */
 internal fun publishWorkDecision(outcome: ShieldedAddressPublishOutcome, runAttemptCount: Int): PublishWorkDecision =
     when (outcome) {
@@ -60,9 +64,9 @@ internal fun publishWorkDecision(outcome: ShieldedAddressPublishOutcome, runAtte
             if (runAttemptCount + 1 < PublishShieldedAddressWorker.MAX_ATTEMPTS) {
                 PublishWorkDecision.RETRY
             } else {
-                PublishWorkDecision.FAILURE
+                PublishWorkDecision.SUCCESS
             }
-        is ShieldedAddressPublishOutcome.InsufficientCredits,
+        is ShieldedAddressPublishOutcome.InsufficientCredits -> PublishWorkDecision.SUCCESS
         is ShieldedAddressPublishOutcome.WalletWiped -> PublishWorkDecision.FAILURE
     }
 
@@ -113,10 +117,9 @@ class PublishShieldedAddressWorker @AssistedInject constructor(
          * returning Skipped) would swallow a trigger that arrives before WorkManager records its
          * completion, and the scheduler stops retrying once the enqueue is stored. Appended, the
          * new trigger runs one fresh pass after the current one; a pass is idempotent (recorded
-         * or already published means no write). A failed or cancelled chain (insufficient
-         * credits, attempts exhausted, a wipe) is replaced, so the trigger starts a new one. A
-         * pass appended to one that then fails is failed with it, as under KEEP; the next
-         * trigger replaces that chain.
+         * or already published means no write), also when the current one ran out of attempts or
+         * credits ([publishWorkDecision]). A chain that a wipe failed or cancelled takes the
+         * triggers appended to it along, and is replaced by the next trigger.
          */
         internal val ENQUEUE_POLICY = ExistingWorkPolicy.APPEND_OR_REPLACE
 

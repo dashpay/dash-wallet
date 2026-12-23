@@ -118,7 +118,7 @@ class ShieldedAddressPublishScheduler internal constructor(
                 .distinctUntilChanged()
                 .retryWhen { e, _ ->
                     if (e is CancellationException) throw e
-                    log.warn("shielded address publish eligibility unreadable; retrying", e)
+                    log.warn("shielded address publish eligibility unreadable; retrying ({})", safeErrorSummary(e))
                     delay(retryDelayMs)
                     true
                 }
@@ -134,7 +134,7 @@ class ShieldedAddressPublishScheduler internal constructor(
                             break
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
-                            log.warn("could not enqueue the shielded address publish; retrying", e)
+                            log.warn("could not enqueue the shielded address publish; retrying ({})", safeErrorSummary(e))
                         }
                         delay(retryDelayMs)
                     }
