@@ -33,9 +33,11 @@ import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.dash.wallet.common.data.Resource
 import org.dash.wallet.common.services.NetworkStateInt
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.explore.ExploreDataSource
 import org.dash.wallet.features.exploredash.data.explore.model.GeoBounds
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
@@ -1038,6 +1040,65 @@ class ExploreViewModelTest {
             val actual = viewModel.selectedItem.value as Merchant
 
             assertEquals(expected, actual)
+        }
+    }
+
+    private fun viewModelIn(country: String, dataSource: ExploreDataSource): ExploreViewModel {
+        val network = mock<NetworkStateInt> {
+            on { isConnected } doReturn MutableStateFlow(true)
+            on { observeCountryFromIP() } doReturn flowOf(country)
+        }
+        val dataSyncStatus = mock<DataSyncStatusService> {
+            on { getSyncProgressFlow() } doReturn flow { emit(Resource.loading(50.0)) }
+            on { hasObservedLastError() } doReturn flow { emit(false) }
+        }
+        return ExploreViewModel(
+            dataSource,
+            mock<UserLocationStateInt>(),
+            dataSyncStatus,
+            network,
+            mockPreferences,
+            mock<AnalyticsService>()
+        )
+    }
+
+    private fun verifyExcludedInTheList(country: String, excludeProvider: String) {
+        runBlocking {
+            val dataSource = mockDataSource()
+            val viewModel = viewModelIn(country, dataSource)
+            withTimeout(5000) { viewModel.location.first { it == country } }
+            viewModel.init(ExploreTopic.Merchants)
+
+            verify(dataSource, timeout(5000).atLeastOnce()).observeMerchantsPaging(
+                any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), eq(excludeProvider)
+            )
+            viewModel.onExitSearch()
+        }
+    }
+
+    @Test
+    fun merchantList_whereDetailsHidePiggyCards_leavesItOutOfTheDiscount() {
+        verifyExcludedInTheList("RU", "PiggyCards")
+    }
+
+    @Test
+    fun merchantList_elsewhere_countsEveryProvider() {
+        verifyExcludedInTheList("US", "")
+    }
+
+    @Test
+    fun updateSelectedItem_publishesChangedTermsOfAnyProvider() {
+        // PiggyCards has the best discount, so a change of CTX's terms leaves the merchant's own unchanged.
+        val ctx = GiftCardProvider(1, "m", "CTX", "barcode", 380, true, "min-max", "ctx-m")
+        val piggy = GiftCardProvider(2, "m", "PiggyCards", "barcode", 450, true, "fixed", "piggy-m")
+        val opened = Merchant(merchantId = "m", savingsPercentage = 450, giftCardProviders = listOf(ctx, piggy))
+        val viewModel = viewModelIn("US", mockDataSource())
+
+        listOf(ctx.copy(savingsPercentage = 100), ctx.copy(denominationsType = "fixed")).forEach { refreshed ->
+            viewModel.updateSelectedItem(opened)
+            viewModel.updateSelectedItem(opened.deepCopy(giftCardProviders = listOf(refreshed, piggy)))
+
+            assertEquals(listOf(refreshed, piggy), (viewModel.selectedItem.value as Merchant).giftCardProviders)
         }
     }
 }

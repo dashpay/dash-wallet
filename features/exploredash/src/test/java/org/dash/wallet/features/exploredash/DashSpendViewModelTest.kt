@@ -591,4 +591,20 @@ class DashSpendViewModelTest {
             verify(api, never()).getGiftCardByTxId(any())
         }
     }
+
+    @Test
+    fun setGiftCardMerchant_publishesARefreshThatOnlyChangesTheLimits() {
+        val viewModel = viewModel(mock())
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardMerchant(
+            merchant().apply {
+                minCardPurchase = 3.0
+                maxCardPurchase = 2000.0
+            }
+        )
+
+        assertEquals(3.0, viewModel.giftCardMerchant.value?.minCardPurchase)
+        assertEquals(2000.0, viewModel.giftCardMerchant.value?.maxCardPurchase)
+    }
 }

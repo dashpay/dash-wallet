@@ -799,7 +799,8 @@ class ExploreViewModel @Inject constructor(
                     sortOption,
                     userLat ?: 0.0,
                     userLng ?: 0.0,
-                    onlineFirst
+                    onlineFirst,
+                    getExcludeProvider()
                 )
             }.flow.map { data ->
                 val excludeProvider = getExcludeProvider()

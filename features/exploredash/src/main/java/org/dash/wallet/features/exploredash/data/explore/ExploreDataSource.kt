@@ -48,7 +48,8 @@ interface ExploreDataSource {
         sortOption: SortOption,
         userLat: Double,
         userLng: Double,
-        onlineFirst: Boolean
+        onlineFirst: Boolean,
+        excludeProvider: String = ""
     ): PagingSource<Int, MerchantInfo>
 
     suspend fun getMerchantsResultCount(
@@ -193,7 +194,8 @@ open class MerchantAtmDataSource @Inject constructor(
         sortOption: SortOption,
         userLat: Double,
         userLng: Double,
-        onlineFirst: Boolean
+        onlineFirst: Boolean,
+        excludeProvider: String
     ): PagingSource<Int, MerchantInfo> {
         val denominationType = if (denomType == DenomOption.Both) {
             ""
@@ -219,7 +221,8 @@ open class MerchantAtmDataSource @Inject constructor(
                         provider,
                         sortByDiscount,
                         userLat,
-                        userLng
+                        userLng,
+                        excludeProvider
                     )
                 } else {
                     merchantDao.pagingGetGrouped(
@@ -229,7 +232,8 @@ open class MerchantAtmDataSource @Inject constructor(
                         provider,
                         sortByDiscount,
                         userLat,
-                        userLng
+                        userLng,
+                        excludeProvider
                     )
                 }
             }
@@ -251,7 +255,8 @@ open class MerchantAtmDataSource @Inject constructor(
                         bounds.westLng,
                         sortOption.ordinal,
                         userLat,
-                        userLng
+                        userLng,
+                        excludeProvider
                     )
                 } else {
                     merchantDao.pagingGetByCoordinates(
@@ -265,7 +270,8 @@ open class MerchantAtmDataSource @Inject constructor(
                         bounds.westLng,
                         sortOption.ordinal,
                         userLat,
-                        userLng
+                        userLng,
+                        excludeProvider
                     )
                 }
             }
@@ -293,7 +299,8 @@ open class MerchantAtmDataSource @Inject constructor(
                         userLat,
                         userLng,
                         onlineOrder,
-                        physicalOrder
+                        physicalOrder,
+                        excludeProvider
                     )
                 } else {
                     merchantDao.pagingGetByTerritory(
@@ -306,7 +313,8 @@ open class MerchantAtmDataSource @Inject constructor(
                         userLat,
                         userLng,
                         onlineOrder,
-                        physicalOrder
+                        physicalOrder,
+                        excludeProvider
                     )
                 }
             }
