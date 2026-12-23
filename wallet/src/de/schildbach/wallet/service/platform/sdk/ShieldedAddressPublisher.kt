@@ -156,21 +156,20 @@ private fun SdkWriteResult.NotBroadcast.loggableReason(): String =
 private val INSUFFICIENT_BALANCE_CONSENSUS_CODES = setOf(30000, 40210)
 
 /**
- * The registered identity whose profile carries the shielded address: the stored identity id,
- * when the identity has a usable username, as [BlockchainIdentityData.hasUsername] decides:
- * - its creation reached [IdentityCreationState.DONE] and it has a non-blank username; or
- * - its contested primary name is still in its vote ([IdentityCreationState.VOTING]) and its
- *   instant secondary name is non-blank and CONFIRMED ([showsSecondaryUsername]).
+ * The username the identity owns now, as [BlockchainIdentityData.hasUsername] and
+ * [BlockchainIdentityData.activeUsername] decide:
+ * - the primary name, once its creation reached [IdentityCreationState.DONE]; or
+ * - the instant secondary name, while the contested primary name is still in its vote
+ *   ([IdentityCreationState.VOTING]) and the secondary one is CONFIRMED ([showsSecondaryUsername]).
  *
- * A contested name in its vote with no confirmed secondary name is not publishable. Null
- * otherwise. An unknown creation state or secondary status throws: unknown is not "none".
+ * Null when it has none (a contested name in its vote is not owned yet), or a blank one. An
+ * unknown creation state or secondary status throws: unknown is not "none".
  */
-internal fun publishableIdentity(
-    id: String?,
+private fun ownedUsername(
     state: String?,
     username: String?,
-    usernameSecondary: String? = null,
-    usernameSecondaryStatus: String? = null
+    usernameSecondary: String?,
+    usernameSecondaryStatus: String?
 ): String? {
     val creation = IdentityCreationState.valueOf(state ?: IdentityCreationState.NONE.name)
     val secondaryStatus = usernameSecondaryStatus?.let { UsernameStatus.valueOf(it) }
@@ -179,7 +178,31 @@ internal fun publishableIdentity(
         showsSecondaryUsername(creation, usernameSecondary, secondaryStatus) -> usernameSecondary
         else -> null
     }
-    return id?.takeIf { it.isNotBlank() && !name.isNullOrBlank() }
+    return name?.takeIf { it.isNotBlank() }
+}
+
+/** [ownedUsername] of the stored identity record, error-preserving: throws when unreadable. */
+private suspend fun BlockchainIdentityConfig.ownedUsernameOrThrow(): String? = ownedUsername(
+    getPreservingErrors(BlockchainIdentityConfig.CREATION_STATE),
+    getPreservingErrors(BlockchainIdentityConfig.USERNAME),
+    getPreservingErrors(BlockchainIdentityConfig.USERNAME_SECONDARY),
+    getPreservingErrors(BlockchainIdentityConfig.USERNAME_SECONDARY_REGISTRATION_STATUS)
+)
+
+/**
+ * The registered identity whose profile carries the shielded address: the stored identity id,
+ * when the identity has a usable username ([ownedUsername]). Null otherwise. An unknown creation
+ * state or secondary status throws: unknown is not "none".
+ */
+internal fun publishableIdentity(
+    id: String?,
+    state: String?,
+    username: String?,
+    usernameSecondary: String? = null,
+    usernameSecondaryStatus: String? = null
+): String? {
+    val name = ownedUsername(state, username, usernameSecondary, usernameSecondaryStatus)
+    return id?.takeIf { it.isNotBlank() && name != null }
 }
 
 /** [publishableIdentity] of the stored identity record, error-preserving: throws when unreadable. */
@@ -293,12 +316,12 @@ internal class DashSdkShieldedAddressPublishSource(
 
     override suspend fun reconcileLocal(identityId: String, profile: OwnProfileRead) {
         // The username is local-only (not on the profile document): keep the label the row
-        // already holds, else the stored username.
+        // already holds, else the name the identity owns now (never a contested one in its vote).
         val username = identityRepository.getLocalUserProfile()
             ?.takeIf { it.userId == identityId }
             ?.username
             ?.takeIf { it.isNotEmpty() }
-            ?: identityConfig.getPreservingErrors(BlockchainIdentityConfig.USERNAME)
+            ?: identityConfig.ownedUsernameOrThrow()
             ?: ""
         platformRepo.updateDashPayProfile(DashPayProfile.fromDocument(profile.document, username))
     }

@@ -25,8 +25,10 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.payments.FundingSelectionLock
 import de.schildbach.wallet.service.platform.DashPayProfileWriteLock
+import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.work.PublishWorkDecision
 import de.schildbach.wallet.service.platform.work.publishWorkDecision
+import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -602,9 +604,17 @@ class ShieldedAddressPublisherTest {
 
     @Test
     fun publishableIdentity_ofTheStoredRecord_readsTheSecondaryName() = runBlocking {
+        val config = storedRecord("VOTING")
+
+        assertEquals(IDENTITY, config.publishableIdentityOrThrow())
+        assertEquals(IDENTITY, config.observePublishableIdentity().first())
+    }
+
+    /** The stored record of "alice" (contested) with the confirmed instant name "alice2". */
+    private fun storedRecord(state: String): BlockchainIdentityConfig {
         val values: List<Pair<androidx.datastore.preferences.core.Preferences.Key<String>, String>> = listOf(
             Pair(BlockchainIdentityConfig.IDENTITY_ID, IDENTITY),
-            Pair(BlockchainIdentityConfig.CREATION_STATE, "VOTING"),
+            Pair(BlockchainIdentityConfig.CREATION_STATE, state),
             Pair(BlockchainIdentityConfig.USERNAME, "alice"),
             Pair(BlockchainIdentityConfig.USERNAME_SECONDARY, "alice2"),
             Pair(BlockchainIdentityConfig.USERNAME_SECONDARY_REGISTRATION_STATUS, "CONFIRMED")
@@ -614,9 +624,55 @@ class ShieldedAddressPublisherTest {
             coEvery { config.getPreservingErrors(key) } returns value
             every { config.observePreservingErrors(key) } returns flowOf(value)
         }
+        return config
+    }
 
-        assertEquals(IDENTITY, config.publishableIdentityOrThrow())
-        assertEquals(IDENTITY, config.observePublishableIdentity().first())
+    // ── The local row (production source) ────────────────────────────────
+
+    /** The username of the row [DashSdkShieldedAddressPublishSource.reconcileLocal] stores. */
+    private suspend fun reconciledUsername(config: BlockchainIdentityConfig, row: DashPayProfile?): String {
+        val repository = mockk<IdentityRepository> { coEvery { getLocalUserProfile() } returns row }
+        val stored = mutableListOf<DashPayProfile>()
+        val platformRepo = mockk<PlatformRepo> {
+            coEvery { updateDashPayProfile(capture(stored)) } returns Unit
+        }
+        DashSdkShieldedAddressPublishSource(
+            dashPayConfig = mockk(),
+            identityConfig = config,
+            shieldedBalanceService = mockk(),
+            sdkService = mockk(),
+            sdkProfileQueries = mockk(),
+            sdkDashPayWrites = mockk(),
+            identityRepository = repository,
+            platformRepo = platformRepo
+        ).reconcileLocal(IDENTITY, profile(shielded = ADDRESS))
+        return stored.single().username
+    }
+
+    @Test
+    fun aMissingLocalRow_takesTheConfirmedSecondaryName_whileThePrimaryIsInItsVote() = runBlocking {
+        assertEquals("alice2", reconciledUsername(storedRecord("VOTING"), row = null))
+        // Another identity's row, or one without a name, is no better than none.
+        assertEquals("alice2", reconciledUsername(storedRecord("VOTING"), DashPayProfile(OTHER_IDENTITY, "bob")))
+        assertEquals("alice2", reconciledUsername(storedRecord("VOTING"), DashPayProfile(IDENTITY, "")))
+    }
+
+    @Test
+    fun aMissingLocalRow_takesThePrimaryName_onceItIsOwned_andAnExistingRowKeepsItsName() = runBlocking {
+        assertEquals("alice", reconciledUsername(storedRecord("DONE"), row = null))
+        assertEquals("Al1ce", reconciledUsername(storedRecord("DONE"), DashPayProfile(IDENTITY, "Al1ce")))
+    }
+
+    @Test
+    fun aMissingLocalRow_withAnUnreadableRecord_throws() = runBlocking {
+        val config = storedRecord("VOTING")
+        coEvery {
+            config.getPreservingErrors(BlockchainIdentityConfig.USERNAME_SECONDARY)
+        } throws java.io.IOException("unreadable")
+
+        val failure = runCatching { reconciledUsername(config, row = null) }.exceptionOrNull()
+
+        assertTrue("$failure", failure is java.io.IOException)
     }
 
     // ── Reset Wallet ─────────────────────────────────────────────────────
