@@ -51,6 +51,8 @@ import org.dash.wallet.common.R
  * @param scrollableBody Lets everything between the icon and the buttons scroll so the buttons stay on screen.
  *   Keep it off when a button is destructive: turning it on lets the warning scroll out of view while the button
  *   stays visible. When on, [content] must not contain vertically scrolling or lazy layouts of its own.
+ * @param startAligned Puts the icon, heading and text at the start edge, a little inside the buttons, and lets a
+ *   button grow with large text. [textAlign] is then ignored.
  */
 @Composable
 fun ModalDialog(
@@ -65,9 +67,13 @@ fun ModalDialog(
     buttons: List<ButtonData> = emptyList(),
     content: @Composable (() -> Unit)? = null,
     horizontalPadding: androidx.compose.ui.unit.Dp = 15.dp,
-    scrollableBody: Boolean = false
+    scrollableBody: Boolean = false,
+    startAligned: Boolean = false
 ) {
     if (showDialog) {
+        val horizontalAlignment = if (startAligned) Alignment.Start else Alignment.CenterHorizontally
+        val blockAlign = if (startAligned) TextAlign.Start else textAlign
+        val textInset = if (startAligned) 10.dp else 0.dp
         DashWalletTheme {
             val colors = LocalDashColors.current
             Dialog(
@@ -95,12 +101,13 @@ fun ModalDialog(
                             .fillMaxWidth()
                             .background(colors.backgroundSecondary)
                             .padding(start = 20.dp, end = 20.dp, top = 32.dp, bottom = 20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                        horizontalAlignment = horizontalAlignment,
                     ) {
                         // Info icon if provided
                         icon?.let {
                             Box(
                                 modifier = Modifier
+                                    .padding(horizontal = textInset)
                                     .size(46.dp),
                                 //.background(iconBackgroundColor, CircleShape),
                                 contentAlignment = Alignment.Center
@@ -125,19 +132,19 @@ fun ModalDialog(
                             } else {
                                 Modifier.fillMaxWidth()
                             },
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                            horizontalAlignment = horizontalAlignment,
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             // Heading and text blocks
                             Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = textInset),
+                                horizontalAlignment = horizontalAlignment,
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
                                     text = heading,
                                     style = MyTheme.SubtitleSemibold,
-                                    textAlign = textAlign,
+                                    textAlign = blockAlign,
                                     color = colors.textPrimary
                                 )
 
@@ -147,7 +154,7 @@ fun ModalDialog(
                                     Text(
                                         text = textBlock,
                                         style = MyTheme.Body2Regular,
-                                        textAlign = textAlign,
+                                        textAlign = blockAlign,
                                         color = colors.textPrimary
                                     )
                                 }
@@ -202,7 +209,7 @@ fun ModalDialog(
                                         Text(
                                             text = textBlock,
                                             style = MyTheme.Body2Regular,
-                                            textAlign = textAlign,
+                                            textAlign = blockAlign,
                                             color = colors.textPrimary
                                         )
                                     }
@@ -239,7 +246,8 @@ fun ModalDialog(
                                     size = Size.Medium,
                                     style = buttonData.style,
                                     isEnabled = buttonData.enabled,
-                                    isLoading = buttonData.progress
+                                    isLoading = buttonData.progress,
+                                    growsWithText = startAligned
                                 )
                             }
                         }

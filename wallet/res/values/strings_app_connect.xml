@@ -58,6 +58,10 @@
     <string name="dash_connect_disconnect_action">Disconnect</string>
     <string name="dash_connect_identity_mismatch_title">This request is for a different identity</string>
     <string name="dash_connect_identity_mismatch_message">The app asked to sign in with identity %1$s.\n\nThis wallet’s identity is %2$s.\n\nSign in to the app with this wallet’s identity, then scan or open the new request it shows.</string>
+    <string name="dash_connect_update_title">Update the app to continue</string>
+    <string name="dash_connect_update_message">This link uses a feature that your version of the app doesn’t support. Update the app in Google Play, then open the link again.</string>
+    <string name="dash_connect_update_open_store">Open Google Play</string>
+    <string name="dash_connect_update_no_store">Google Play could not be opened. Update the app from where you installed it.</string>
     <string name="dash_connect_disconnect_confirm_title">Disconnect %1$s?</string>
     <string name="dash_connect_disconnect_confirm_message">%1$s’s keys will be disabled on Platform for good. To use %1$s again, connect from %1$s with a new QR code or link.</string>
     <string name="dash_connect_expired_on">Connection expired</string>

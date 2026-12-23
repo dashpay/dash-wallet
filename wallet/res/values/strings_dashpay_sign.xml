@@ -142,9 +142,10 @@
     <string name="dashpay_sign_invalid_message">It is incomplete, already signed or not written the way it has to be. Go back to the app and ask again. If it keeps happening, this wallet may need an update.</string>
     <string name="dashpay_sign_unsupported_title">This wallet can’t sign this yet</string>
     <string name="dashpay_sign_unsupported_message">The request is of a kind this version doesn’t know, or that this wallet doesn’t sign. Update the wallet and try again.</string>
-    <string name="dashpay_sign_identity_title">This request is for a different identity</string>
-    <string name="dashpay_sign_identity_message">It has to be signed by your identity %1$s.\n\nThe active identity is %2$s.\n\nSwitch to the right identity, then open the request again.</string>
-    <string name="dashpay_sign_identity_none_message">It has to be signed by your identity %1$s, which is not active in this wallet.\n\nSwitch to it, then open the request again.</string>
+    <string name="dashpay_sign_identity_title">This request is for another identity</string>
+    <string name="dashpay_sign_identity_message">%1$s requested a signature from %2$s, but this wallet uses %3$s. Sign in to %1$s as %3$s and try again.</string>
+    <string name="dashpay_sign_identity_scanned_message">The app requested a signature from %1$s, but this wallet uses %2$s. Sign in to the app as %2$s and try again.</string>
+    <string name="dashpay_sign_identity_none_message">It has to be signed by your identity %1$s, which is not active in this wallet. Switch to it, then open the request again.</string>
     <string name="dashpay_sign_not_held_title">This wallet doesn’t have this identity</string>
     <string name="dashpay_sign_not_held_message">The request has to be signed by identity %1$s. Open it in the wallet that holds that identity.</string>
     <string name="dashpay_sign_no_key_title">No key can sign this</string>
@@ -154,5 +155,6 @@
     <string name="dashpay_sign_unavailable_title">Could not check this request</string>
     <string name="dashpay_sign_unavailable_message">Nothing was sent. The wallet couldn’t get everything it needs for this request. It may not have reached the network, or the request may name something your identity doesn’t have, such as a key. If trying again doesn’t help, go back to the app.</string>
     <string name="dashpay_sign_records_message">The wallet can’t read its own records right now, so it can’t tell what became of this request. Try again before you repeat it in the app.</string>
+    <string name="dashpay_sign_stay_in_wallet">Stay in wallet</string>
     <string name="dashpay_sign_return_to">Return to %1$s</string>
 </resources>

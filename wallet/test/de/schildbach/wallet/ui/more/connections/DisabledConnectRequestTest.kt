@@ -72,13 +72,17 @@ class DisabledConnectRequestTest {
     @Test fun `network below protocol 14 rejects login URL before identity initialization`() =
         rejectsBeforeInitialization(openedFromUrl = true)
 
-    private fun refusesLegacyCode(uri: String, openedFromUrl: Boolean) {
+    private fun refusesUnread(
+        uri: String,
+        openedFromUrl: Boolean,
+        outcome: ConnectionsViewModel.ScanOutcome = ConnectionsViewModel.ScanOutcome.LegacyCodeRefused
+    ) {
         val current = ConnectionsViewModel(repository, identities, applicationScope, mockk(relaxed = true))
         model = current
         current.bindWalletUnlockCheck { true }
         if (openedFromUrl) current.onUrlOpened(uri) else current.onQrScanned(uri)
         // Refused synchronously: nothing is read, parsed or scheduled first.
-        assertEquals(ConnectionsViewModel.ScanOutcome.LegacyCodeRefused, current.scanOutcome.value)
+        assertEquals(outcome, current.scanOutcome.value)
         assertFalse(current.uiState.value.isLoading)
         dispatcher.scheduler.runCurrent()
         assertNull(current.uiState.value.pendingRequest)
@@ -90,14 +94,21 @@ class DisabledConnectRequestTest {
     }
 
     @Test fun `scanned dash-key code is refused by its scheme alone`() =
-        refusesLegacyCode("dash-key:2fAANHHASdojyjV9?n=t&v=2", openedFromUrl = false)
+        refusesUnread("dash-key:2fAANHHASdojyjV9?n=t&v=2", openedFromUrl = false)
 
     @Test fun `opened dash-st link is refused by its scheme alone`() =
-        refusesLegacyCode("dash-st:2?n=m&v=1", openedFromUrl = true)
+        refusesUnread("dash-st:2?n=m&v=1", openedFromUrl = true)
+
+    @Test fun `a link only a newer version knows asks for an update, scanned or opened`() {
+        for (openedFromUrl in listOf(false, true)) {
+            refusesUnread(" dashpay://pay?v=1 ", openedFromUrl, ConnectionsViewModel.ScanOutcome.NeedsNewerWallet)
+            model?.viewModelScope?.cancel()
+        }
+    }
 
     @Test fun `legacy schemes are refused in any case and on every network`() {
         listOf("DASH-KEY:abc?n=m&v=2", "Dash-St:abc?n=t&v=1", "dash-key:", "dash-st:garbage").forEach {
-            refusesLegacyCode(it, openedFromUrl = false)
+            refusesUnread(it, openedFromUrl = false)
             model?.viewModelScope?.cancel()
         }
     }

@@ -75,9 +75,9 @@ class ConnectionDialogsTest {
         })
         val mismatch = ConnectionsViewModel.ScanOutcome.IdentityMismatch("RequestedId", "WalletId", "alice")
         val locked = MutableStateFlow(false)
-        val shown = mutableListOf<ConnectionsViewModel.ScanOutcome.IdentityMismatch?>()
+        val shown = mutableListOf<ConnectionsViewModel.ScanOutcome?>()
         val job = fragment.viewLifecycleOwner.lifecycleScope.launch {
-            identityMismatchToShow(MutableStateFlow(mismatch), activity.lifecycle, viewLifecycle, locked) { true }
+            scanDialogToShow(MutableStateFlow(mismatch), activity.lifecycle, viewLifecycle, locked) { true }
                 .collect { shown += it }
         }
         try {
@@ -106,6 +106,16 @@ class ConnectionDialogsTest {
         } finally {
             job.cancel()
             controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun `only outcomes with a dialog of their own are shown as one`() {
+        val mismatch = ConnectionsViewModel.ScanOutcome.IdentityMismatch("RequestedId", "WalletId", null)
+        assertTrue(mismatch.isDialog)
+        assertTrue(ConnectionsViewModel.ScanOutcome.NeedsNewerWallet.isDialog)
+        listOf(ConnectionsViewModel.ScanOutcome.Idle, ConnectionsViewModel.ScanOutcome.ConnectionRequested,
+            ConnectionsViewModel.ScanOutcome.LegacyCodeRefused, ConnectionsViewModel.ScanOutcome.Error("")).forEach {
+            assertFalse(it.isDialog)
         }
     }
 

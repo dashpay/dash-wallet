@@ -55,8 +55,11 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import de.schildbach.wallet.ui.compose_views.ConnectCard
@@ -518,7 +521,9 @@ private class EndText(
 )
 
 @Composable
-private fun endText(end: SignEnd): EndText = when (end) {
+private fun endText(end: SignEnd): EndText? = when (end) {
+    // Has a layout of its own.
+    is SignEnd.WrongIdentity -> null
     SignEnd.Confirmed -> EndText(
         R.drawable.ic_success_green,
         stringResource(R.string.dashpay_sign_confirmed_title),
@@ -571,12 +576,6 @@ private fun endText(end: SignEnd): EndText = when (end) {
         stringResource(R.string.dashpay_sign_invalid_message)
     )
     SignEnd.Unsupported -> warning(R.string.dashpay_sign_unsupported_title, R.string.dashpay_sign_unsupported_message)
-    is SignEnd.WrongIdentity -> EndText(
-        R.drawable.ic_warning_yellow_circle,
-        stringResource(R.string.dashpay_sign_identity_title),
-        end.activeId?.let { stringResource(R.string.dashpay_sign_identity_message, end.requestedId, it) }
-            ?: stringResource(R.string.dashpay_sign_identity_none_message, end.requestedId)
-    )
     is SignEnd.NotHeld -> EndText(
         R.drawable.ic_warning_yellow_circle,
         stringResource(R.string.dashpay_sign_not_held_title),
@@ -625,10 +624,9 @@ private fun EndContent(
     isResuming: Boolean,
     actions: SignSheetActions
 ) = BoxWithConstraints(Modifier.fillMaxWidth()) {
-    val colors = LocalDashColors.current
-    val text = endText(end)
     // A long website name in large text must not push the buttons off the screen or hide the message.
     val maxButtonsHeight = maxHeight * MAX_BUTTONS_SHARE
+    val text = endText(end)
     Column {
         Column(
             Modifier
@@ -637,50 +635,28 @@ private fun EndContent(
                 .nestedScroll(rememberNestedScrollInteropConnection())
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 40.dp)
-                .padding(top = 40.dp, bottom = 20.dp)
-                .semantics { liveRegion = LiveRegionMode.Polite },
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }
         ) {
-            Box(Modifier.padding(bottom = 8.dp).size(48.dp), contentAlignment = Alignment.Center) {
-                Image(painterResource(text.icon), contentDescription = null, modifier = Modifier.size(48.dp))
-            }
-            Text(
-                text.title,
-                style = MyTheme.Typography.HeadlineSmallBold,
-                color = colors.textPrimary,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.semantics { heading() }
-            )
-            Text(
-                text.message,
-                style = MyTheme.Typography.BodyMedium,
-                color = colors.textSecondary,
-                textAlign = TextAlign.Center
-            )
-            if (returnHost != null) {
-                Text(
-                    stringResource(R.string.dash_connect_return_warning),
-                    style = MyTheme.Typography.Footnote,
-                    color = colors.textTertiary,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
+            when {
+                end is SignEnd.WrongIdentity -> WrongIdentityText(end, returnHost)
+                text != null -> CenteredText(text, warnsOfReturn = returnHost != null)
             }
         }
         // While a stored request is checked again there is no answer to act on or to report yet.
         val buttons = buildList {
-            if (text.canBuyCredits) {
+            if (text?.canBuyCredits == true) {
                 add(EndButton(stringResource(R.string.credit_balance_button_buy), actions.onBuyCredits, !isResuming))
             }
-            if (text.canRetry) {
+            if (text?.canRetry == true) {
                 add(EndButton(stringResource(text.retryText), actions.onRetry, !isResuming, isLoading = isResuming))
             }
             if (returnHost != null) {
                 val label = stringResource(R.string.dashpay_sign_return_to, returnHost)
                 add(EndButton(label, actions.onReturn, !isResuming))
             }
-            if (size < MAX_END_BUTTONS) add(EndButton(stringResource(R.string.button_close), actions.onClose))
+            val staysInWallet = end is SignEnd.WrongIdentity && returnHost != null
+            val closeText = if (staysInWallet) R.string.dashpay_sign_stay_in_wallet else R.string.button_close
+            if (size < MAX_END_BUTTONS) add(EndButton(stringResource(closeText), actions.onClose))
         }
         Column(
             Modifier
@@ -705,6 +681,99 @@ private fun EndContent(
         }
     }
 }
+
+@Composable
+private fun CenteredText(text: EndText, warnsOfReturn: Boolean) = Column(
+    Modifier.fillMaxWidth().padding(top = 40.dp, bottom = 20.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(12.dp)
+) {
+    val colors = LocalDashColors.current
+    Box(Modifier.padding(bottom = 8.dp).size(48.dp), contentAlignment = Alignment.Center) {
+        Image(painterResource(text.icon), contentDescription = null, modifier = Modifier.size(48.dp))
+    }
+    Text(
+        text.title,
+        style = MyTheme.Typography.HeadlineSmallBold,
+        color = colors.textPrimary,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.semantics { heading() }
+    )
+    Text(
+        text.message,
+        style = MyTheme.Typography.BodyMedium,
+        color = colors.textSecondary,
+        textAlign = TextAlign.Center
+    )
+    if (warnsOfReturn) {
+        Text(
+            stringResource(R.string.dash_connect_return_warning),
+            style = MyTheme.Typography.Footnote,
+            color = colors.textTertiary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
+}
+
+/** Figma "Bottom sheet Another identity" (40871:9165). */
+@Composable
+private fun WrongIdentityText(end: SignEnd.WrongIdentity, returnHost: String?) = Column(
+    Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 30.dp)
+) {
+    val colors = LocalDashColors.current
+    val requested = end.requestedName ?: end.requestedId
+    val active = end.activeName ?: end.activeId
+    val message = when {
+        active == null -> withBoldNames(stringResource(R.string.dashpay_sign_identity_none_message), Bold(requested))
+        returnHost == null -> withBoldNames(
+            stringResource(R.string.dashpay_sign_identity_scanned_message),
+            Bold(requested),
+            Bold(active)
+        )
+        else -> withBoldNames(
+            stringResource(R.string.dashpay_sign_identity_message),
+            returnHost,
+            Bold(requested),
+            Bold(active)
+        )
+    }
+    Image(
+        painterResource(R.drawable.ic_warning_yellow_rounded),
+        contentDescription = null,
+        modifier = Modifier.padding(20.dp).size(90.dp)
+    )
+    Text(
+        stringResource(R.string.dashpay_sign_identity_title),
+        style = MyTheme.Typography.HeadlineMediumBold,
+        color = colors.textPrimary,
+        modifier = Modifier.padding(top = 20.dp).semantics { heading() }
+    )
+    Text(
+        message,
+        style = MyTheme.Typography.BodyLarge,
+        color = colors.textPrimary,
+        modifier = Modifier.padding(top = 4.dp)
+    )
+}
+
+private class Bold(val text: String)
+
+/** Puts [args] in the places `%1$s`, `%2$s`… of [template], which a formatted string can't do with a style. */
+private fun withBoldNames(template: String, vararg args: Any): AnnotatedString = buildAnnotatedString {
+    var end = 0
+    PLACEHOLDER.findAll(template).forEach { place ->
+        append(template, end, place.range.first)
+        when (val arg = args[place.groupValues[1].toInt() - 1]) {
+            is Bold -> withStyle(MyTheme.Typography.BodyLargeSemibold.toSpanStyle()) { append(arg.text) }
+            else -> append(arg.toString())
+        }
+        end = place.range.last + 1
+    }
+    append(template, end, template.length)
+}
+
+private val PLACEHOLDER = Regex("%(\\d)\\\$s")
 
 private const val MAX_BUTTONS_SHARE = 0.6f
 

@@ -89,17 +89,21 @@ private fun Lifecycle.resumedFlow(): Flow<Boolean> = callbackFlow {
     awaitClose { removeObserver(observer) }
 }.conflate().distinctUntilChanged()
 
-/** The mismatch to show now: only while the host and the fragment view are both resumed and the wallet is unlocked. */
-internal fun identityMismatchToShow(
+/** The outcomes shown in a Compose dialog; the others are a toast or open a sheet. */
+internal val ConnectionsViewModel.ScanOutcome.isDialog: Boolean
+    get() = this is ConnectionsViewModel.ScanOutcome.IdentityMismatch ||
+        this is ConnectionsViewModel.ScanOutcome.NeedsNewerWallet
+
+/** The dialog to show now: only while the host and the fragment view are both resumed and the wallet is unlocked. */
+internal fun scanDialogToShow(
     outcome: Flow<ConnectionsViewModel.ScanOutcome>,
     host: Lifecycle,
     view: Lifecycle,
     locked: Flow<Boolean>,
     isUnlocked: () -> Boolean
-): Flow<ConnectionsViewModel.ScanOutcome.IdentityMismatch?> =
+): Flow<ConnectionsViewModel.ScanOutcome?> =
     combine(outcome, host.resumedFlow(), view.resumedFlow(), locked) { current, hostResumed, viewResumed, isLocked ->
-        (current as? ConnectionsViewModel.ScanOutcome.IdentityMismatch)
-            ?.takeIf { hostResumed && viewResumed && !isLocked && isUnlocked() }
+        current.takeIf { it.isDialog && hostResumed && viewResumed && !isLocked && isUnlocked() }
     }.distinctUntilChanged()
 
 @Composable
@@ -140,6 +144,22 @@ internal fun IdentityMismatchDialog(
         scrollableBody = true
     )
 }
+
+/** Shown for a link only a newer version of the app can open. */
+@Composable
+internal fun UpdateAppDialog(onOpenStore: () -> Unit, onDismiss: () -> Unit) = ModalDialog(
+    showDialog = true,
+    onDismissRequest = onDismiss,
+    icon = ImageVector.vectorResource(R.drawable.ic_info_blue_rounded),
+    heading = stringResource(R.string.dash_connect_update_title),
+    textBlocks = listOf(stringResource(R.string.dash_connect_update_message)),
+    buttons = listOf(
+        ButtonData(stringResource(R.string.dash_connect_update_open_store), onOpenStore, style = Style.FilledBlue),
+        ButtonData(stringResource(R.string.button_not_now), onDismiss, style = Style.TintedGray)
+    ),
+    scrollableBody = true,
+    startAligned = true
+)
 
 /** Disconnecting revokes the app's keys on Platform for good, so it is confirmed first. */
 internal fun disconnectConfirmationDialog(context: Context, appName: String): AdaptiveDialog = AdaptiveDialog.create(

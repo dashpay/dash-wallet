@@ -101,6 +101,16 @@ object DashConnectUri {
 
     const val VERSION = 2
 
+    /** Whether [uri] is a `dashpay://` link with a verb [parseConnectRequest] does not know but a newer wallet may. */
+    fun needsNewerWallet(uri: String): Boolean {
+        val verb = dashPayVerb(uri)
+        return !verb.isNullOrEmpty() && verb != INVITE_VERB && verb != CONNECT_VERB && !hasUserInfoOrPort(uri)
+    }
+
+    /** Userinfo or a port makes a malformed link, not a verb a newer wallet would know. */
+    private fun hasUserInfoOrPort(uri: String): Boolean =
+        uri.substring(DASHPAY_PREFIX.length).takeWhile { it != '/' && it != '?' && it != '#' }.any { it == '@' || it == ':' }
+
     /**
      * Parses a `dashpay://connect` request (App Connect DIP, "connect URI"). The body after `r=` is
      * the request v2 body and goes through [AppConnectParser].
@@ -119,12 +129,10 @@ object DashConnectUri {
      * @throws DashConnectUriException on any malformed input or validation failure.
      */
     fun parseConnectRequest(uri: String): DashKeyRequest {
-        val verb = dashPayVerb(uri)
-        if (verb.isNullOrEmpty() || verb == INVITE_VERB) throw DashConnectUriException("Invalid connection link")
-        // userinfo or a port makes a malformed link, not a verb a newer wallet would know
-        val authority = uri.substring(DASHPAY_PREFIX.length).takeWhile { it != '/' && it != '?' && it != '#' }
-        if ('@' in authority || ':' in authority) throw DashConnectUriException("Invalid connection link")
-        if (verb != CONNECT_VERB) throw DashConnectUriException(NEEDS_NEWER_WALLET_ERROR)
+        if (needsNewerWallet(uri)) throw DashConnectUriException(NEEDS_NEWER_WALLET_ERROR)
+        if (dashPayVerb(uri) != CONNECT_VERB || hasUserInfoOrPort(uri)) {
+            throw DashConnectUriException("Invalid connection link")
+        }
         if (uri.toByteArray(Charsets.UTF_8).size > MAX_CONNECT_URI_BYTES) {
             throw DashConnectUriException("Connection QR is too large")
         }

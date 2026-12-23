@@ -78,6 +78,7 @@ class SignRequestSheetTest {
         SignEnd.Unsupported,
         SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY),
         SignEnd.WrongIdentity(OWNER, null),
+        SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, "alice", "bob"),
         SignEnd.NotHeld(OWNER),
         SignEnd.NoEligibleKey,
         SignEnd.SigningFailed,
@@ -231,6 +232,31 @@ class SignRequestSheetTest {
         assertEquals(3, drawn.buttons.size)
         drawn.button(close).config[SemanticsActions.OnClick].action!!()
         assertEquals(1, closed)
+    }
+
+    @Test
+    fun `a request for another identity names both and leads back to the website`() {
+        fun message(end: SignEnd, returnHost: String?) =
+            draw(SignRequestUIState(end = end, returnHost = returnHost)).run {
+                assertTrue(has(string(R.string.dashpay_sign_identity_title)))
+                texts.map { it.text!! }
+            }
+        val named = SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, "alice", "bob")
+        assertTrue(
+            "example.app requested a signature from alice, but this wallet uses bob. " +
+                "Sign in to example.app as bob and try again." in message(named, host)
+        )
+        assertTrue(
+            "The app requested a signature from alice, but this wallet uses bob. " +
+                "Sign in to the app as bob and try again." in message(named, null)
+        )
+        assertTrue(message(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY), host).any { OWNER in it && OTHER_IDENTITY in it })
+        assertTrue(message(SignEnd.WrongIdentity(OWNER, null), host).any { OWNER in it })
+        fun buttons(returnHost: String?) =
+            draw(SignRequestUIState(end = named, returnHost = returnHost)).buttons.map { it.label.text }
+        val stay = string(R.string.dashpay_sign_stay_in_wallet)
+        assertEquals(listOf(string(R.string.dashpay_sign_return_to, host), stay), buttons(host))
+        assertEquals(listOf(string(R.string.button_close)), buttons(null))
     }
 
     @Test

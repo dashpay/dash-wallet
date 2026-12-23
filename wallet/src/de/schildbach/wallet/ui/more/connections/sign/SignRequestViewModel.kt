@@ -36,6 +36,8 @@ import de.schildbach.wallet.ui.more.connections.protocol.SignStatus
 import de.schildbach.wallet.ui.more.connections.protocol.SignUriException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -77,8 +79,15 @@ sealed class SignEnd(val status: SignStatus) {
     object Invalid : SignEnd(SignStatus.INVALID)
     object Unsupported : SignEnd(SignStatus.UNSUPPORTED)
 
-    /** The wallet holds the identity, but another one is active. */
-    data class WrongIdentity(val requestedId: String, val activeId: String?) : SignEnd(SignStatus.FAILED)
+    /** Another identity is active, whether or not the wallet holds the requested one. The names are registered ones. */
+    data class WrongIdentity(
+        val requestedId: String,
+        val activeId: String?,
+        val requestedName: String? = null,
+        val activeName: String? = null
+    ) : SignEnd(SignStatus.FAILED)
+
+    /** The wallet does not hold the identity, and has no active one to name instead. */
     data class NotHeld(val requestedId: String) : SignEnd(SignStatus.FAILED)
     object NoEligibleKey : SignEnd(SignStatus.FAILED)
     object SigningFailed : SignEnd(SignStatus.FAILED)
@@ -174,7 +183,7 @@ class SignRequestViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                finish(endFor(e))
+                finishWith(e)
             }
         }
     }
@@ -207,6 +216,9 @@ class SignRequestViewModel @Inject constructor(
         } catch (e: AppTransitionException.NoEligibleKey) {
             // An identity that is not the active one is named first, whatever keys it has.
             e.identityId?.let { requireActive(it) }
+            throw e
+        } catch (e: AppTransitionException.NotHeld) {
+            if (activeIdentityId() != null) requireActive(e.identityId)
             throw e
         }
         requireActive(reviewed.identityId)
@@ -296,7 +308,7 @@ class SignRequestViewModel @Inject constructor(
                 _uiState.update { it.copy(review = null, step = SignStep.REVIEW) }
                 check(keyChanged = true)
             } catch (e: Exception) {
-                finish(endFor(e))
+                finishWith(e)
             }
         }
     }
@@ -320,7 +332,7 @@ class SignRequestViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                finish(endFor(e))
+                finishWith(e)
             }
         }
     }
@@ -335,7 +347,7 @@ class SignRequestViewModel @Inject constructor(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        finish(endFor(e))
+        finishWith(e)
         false
     }
 
@@ -395,13 +407,29 @@ class SignRequestViewModel @Inject constructor(
     }
 
     private suspend fun requireActive(identityId: String) {
+        val active = activeIdentityId()
+        if (active != identityId) throw RefusedException(SignEnd.WrongIdentity(identityId, active))
+    }
+
+    private suspend fun activeIdentityId(): String? {
         identityRepository.initializationResult.filterNotNull().first().getOrThrow()
-        val active = if (identityRepository.hasInitializedIdentityScope()) {
+        return if (identityRepository.hasInitializedIdentityScope()) {
             identityRepository.blockchainIdentity?.uniqueIdString
         } else {
             null
         }
-        if (active != identityId) throw RefusedException(SignEnd.WrongIdentity(identityId, active))
+    }
+
+    private suspend fun finishWith(error: Exception) {
+        val end = endFor(error)
+        finish(if (end is SignEnd.WrongIdentity) named(end) else end)
+    }
+
+    /** The user knows the two identities by name rather than by id. */
+    private suspend fun named(end: SignEnd.WrongIdentity): SignEnd = coroutineScope {
+        val requested = async { registeredNames(end.requestedId)?.firstOrNull() }
+        val active = async { end.activeId?.let { usernameOrNull(it) } }
+        end.copy(requestedName = requested.await(), activeName = active.await())
     }
 
     /**
@@ -414,10 +442,16 @@ class SignRequestViewModel @Inject constructor(
         if (known.isEmpty()) {
             null
         } else {
-            usernames.getDomainDocumentsByOwnerOrNull(identityId)
-                ?.map { DomainDocument(it).label }
-                ?.let { registeredLabel(known, it, Names::normalizeString) }
+            registeredNames(identityId)?.let { registeredLabel(known, it, Names::normalizeString) }
         }
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        null
+    }
+
+    /** The names Platform has for [identityId], or null when it did not answer. */
+    private suspend fun registeredNames(identityId: String): List<String>? = try {
+        usernames.getDomainDocumentsByOwnerOrNull(identityId)?.map { DomainDocument(it).label }
     } catch (e: Exception) {
         // A cancellation from inside the SDK is a failed read; only our own ends the work.
         currentCoroutineContext().ensureActive()

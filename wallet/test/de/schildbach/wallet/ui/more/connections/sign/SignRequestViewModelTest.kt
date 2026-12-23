@@ -212,9 +212,21 @@ class SignRequestViewModelTest {
     @Test
     fun `an identity that is not the active one is refused and never switched to`() = test {
         activeId = OTHER_IDENTITY
-        assertEquals(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY), ended())
+        assertEquals(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, requestedName = "bob"), ended())
         activeId = null
-        assertEquals(SignEnd.WrongIdentity(OWNER, null), ended())
+        assertEquals(SignEnd.WrongIdentity(OWNER, null, requestedName = "bob"), ended())
+    }
+
+    @Test
+    fun `a request for an identity the wallet does not hold names both identities`() = test {
+        signer.reviewError = AppTransitionException.NotHeld(OTHER_IDENTITY)
+        coEvery { usernames.getDomainDocumentsByOwnerOrNull(OTHER_IDENTITY) } returns listOf(domain("olivia"))
+        assertEquals(SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, "olivia", "alice"), ended())
+        // Without the names the two ids are left.
+        coEvery { usernames.getDomainDocumentsByOwnerOrNull(any()) } throws IOException()
+        assertEquals(SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER), ended())
+        activeId = null
+        assertEquals(SignEnd.NotHeld(OTHER_IDENTITY), ended())
     }
 
     @Test
@@ -226,7 +238,7 @@ class SignRequestViewModelTest {
             AppTransitionException.NoEligibleKey() to SignEnd.NoEligibleKey,
             AppTransitionException.SigningFailed() to SignEnd.SigningFailed,
             AppTransitionException.NoEligibleKey(OWNER) to SignEnd.NoEligibleKey,
-            AppTransitionException.NoEligibleKey(OTHER_IDENTITY) to SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER),
+            AppTransitionException.NoEligibleKey(OTHER_IDENTITY) to SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, activeName = "alice"),
             AppTransitionException.Unavailable() to SignEnd.Unavailable,
             IllegalStateException() to SignEnd.Unavailable
         ).forEach { (error, end) ->
@@ -281,7 +293,7 @@ class SignRequestViewModelTest {
     @Test
     fun `the checks run again right before the signature`() = test {
         val changes = listOf<Pair<() -> Unit, SignEnd>>(
-            { activeId = OTHER_IDENTITY } to SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY),
+            { activeId = OTHER_IDENTITY } to SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, requestedName = "bob"),
             { walletNetwork = DashConnectNetwork.MAINNET } to
                 SignEnd.WrongNetwork(network, DashConnectNetwork.MAINNET),
             { clockShift = 700_000 } to SignEnd.Expired
@@ -319,7 +331,7 @@ class SignRequestViewModelTest {
         assertTrue(viewModel.canBuyCredits())
         activeId = OTHER_IDENTITY
         assertFalse(viewModel.canBuyCredits())
-        assertEquals(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY), viewModel.state.end)
+        assertEquals(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, requestedName = "bob"), viewModel.state.end)
     }
 
     @Test

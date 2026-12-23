@@ -195,7 +195,7 @@ The same v2 request body is also accepted as
 `dashpay://connect?v=2&n=<m|t|d>&r=<base64url body>[&cb=<https URL>]` (App Connect DIP,
 dashpay/dips#181), from the scanners and as an Android browsable link. `dashpay://invite` is
 unchanged and still goes to the invitation handler; `dashpay://sign` has its own screen (below);
-any other `dashpay://` verb is refused with a "needs a newer version of the wallet" message. `r` must be canonical
+any other `dashpay://` verb is refused with a dialog that asks the user to update the app. `r` must be canonical
 base64url (no padding, no `+` or `/`, no non-zero trailing bits). It is at most 1,366 characters
 and decodes to at most 1,024 bytes, and the whole URI is at most 4,096 bytes.
 
@@ -236,8 +236,9 @@ browsable link, capped at 28 KiB. Like `connect`, it is available only after the
   checked again right before the signature, together with the wallet lock, the network and the
   active identity, and once more before the signed bytes are stored. It never blocks bytes that are
   already stored. The signature is bound to the SDK's hash of the review the user saw.
-- A request for an identity that is held but not active is refused by name; the wallet never
-  switches identities for a request.
+- A request for an identity that is not the active one is refused. The sheet names both identities, by id
+  when Platform didn't give a name, and asks the user to sign in to the app as the active one. The wallet
+  never switches identities for a request.
 - The sheet lists everything the transition does, and what the summary does not cover as decoded
   fields. Approve is enabled once all of it has been on the screen. A transition that cannot be
   shown in full is refused. A key it disables is named only by id, so its details come from the SDK's

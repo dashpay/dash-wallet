@@ -125,6 +125,9 @@ class ConnectionsViewModel @Inject constructor(
         /** A `dash-key:` or `dash-st:` code: refused by its scheme alone, for a scan and a link alike. */
         object LegacyCodeRefused : ScanOutcome()
 
+        /** A `dashpay://` link this version does not know: the user is asked to update the app. */
+        object NeedsNewerWallet : ScanOutcome()
+
         data class IdentityMismatch(
             val requestedIdentityId: String,
             val walletIdentityId: String,
@@ -294,9 +297,14 @@ class ConnectionsViewModel @Inject constructor(
     fun onUrlOpened(uri: String) = prepareRequest(uri, openedFromUrl = true)
 
     private fun prepareRequest(qrContent: String, openedFromUrl: Boolean) {
-        // Before any parse, username or busy check: these codes are never answered (iOS ADR-0080).
+        // Before any parse, username or busy check: these codes are never answered (iOS ADR-0080), and
+        // neither is a link only a newer version knows.
         if (DashConnectUri.isLegacyUri(qrContent.trim())) {
             _scanOutcome.value = ScanOutcome.LegacyCodeRefused
+            return
+        }
+        if (DashConnectUri.needsNewerWallet(qrContent.trim())) {
+            _scanOutcome.value = ScanOutcome.NeedsNewerWallet
             return
         }
         if (operationInProgress || pendingLoginRequest != null) return
