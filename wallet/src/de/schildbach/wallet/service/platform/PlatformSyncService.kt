@@ -2682,6 +2682,7 @@ class PlatformSynchronizationService @Inject constructor(
                             return@let
                         }
                         val votes = usernameVoteDao.getVotes(name)
+                        val pollRequests = arrayListOf<ContenderRequest>()
 
                         voteContender.map.forEach { (identifier, contender) ->
 
@@ -2704,7 +2705,7 @@ class PlatformSynchronizationService @Inject constructor(
                                         lockVotes = voteContender.lockVoteTally,
                                         isApproved = lastVote?.let { it.identity == identifier.toString() } ?: false
                                     )
-                                    storeContenderRequest(usernameRequest, linkKnown = linkRead != null)
+                                    pollRequests.add(ContenderRequest(usernameRequest, linkKnown = linkRead != null))
                                     currentRequestList.remove(usernameRequest)
                                 } else {
                                     // No winner and no request document for this contender. A
@@ -2725,6 +2726,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 usernameVoteDao.remove(name)
                             }
                         }
+                        storePollRequests(normalizedLabel, pollRequests)
                     }
                 } catch (e: Exception) {
                     log.warn("problem getting vote polls", e)
@@ -2766,35 +2768,49 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     /**
-     * Stores a contender's [request] after its verification link was read through the Kotlin
-     * SDK's document search (dashpay/platform#4088, the generic API).
-     *
-     * With [linkKnown] the request carries what Platform answered, a link or none, and replaces
-     * the stored row. Without it the read could not be answered, which is unknown and not "no
-     * link": the stored row is updated by one statement that leaves its link alone, so a failed
-     * read never blanks a link, not even one another refresh stored in the meantime. When no row
-     * is stored yet there is no link to keep, and none may be recorded as absent, so the
-     * contender is left out until a pass can read its link.
+     * One contender's request as a refresh read it. [linkKnown] says whether its verification
+     * link was answered, with a link or with none; without it the request's link is unknown, not
+     * absent.
      */
-    private suspend fun storeContenderRequest(request: UsernameRequest, linkKnown: Boolean) {
-        if (linkKnown) {
-            usernameRequestDao.insert(request)
-            return
-        }
-        val updated = usernameRequestDao.updateKeepingLink(
-            requestId = request.requestId,
-            username = request.username,
-            createdAt = request.createdAt,
-            votes = request.votes,
-            lockVotes = request.lockVotes,
-            isApproved = request.isApproved
-        )
-        if (updated == 0) {
-            log.warn(
-                "verification link for {} could not be read and no request is stored yet: not shown this pass",
-                request.normalizedLabel
+    private class ContenderRequest(val request: UsernameRequest, val linkKnown: Boolean)
+
+    /**
+     * Stores the [requests] a refresh read for the open poll [normalizedLabel], whose verification
+     * links come through the Kotlin SDK's document search (dashpay/platform#4088, the generic API).
+     *
+     * A request whose link is known replaces its stored row. One whose link is unknown never
+     * writes the link column: its stored row is updated by one statement that leaves the link
+     * alone, so a failed read cannot blank a link, not even one another refresh stored in the
+     * meantime.
+     *
+     * The poll is stored whole or not at all. A contender whose link is unknown and who has no
+     * stored row can neither be stored with "no link" nor be left out: Quick Vote picks the first
+     * request among the stored ones, and the list hides a name with a single stored request. So
+     * the unknown links are written first, and when one of them finds no row nothing more is
+     * written for this poll in this pass. What was stored for it stays, and the next pass that
+     * can read every link stores it.
+     */
+    private suspend fun storePollRequests(normalizedLabel: String, requests: List<ContenderRequest>) {
+        for (contender in requests.filterNot { it.linkKnown }) {
+            val request = contender.request
+            val updated = usernameRequestDao.updateKeepingLink(
+                requestId = request.requestId,
+                username = request.username,
+                createdAt = request.createdAt,
+                votes = request.votes,
+                lockVotes = request.lockVotes,
+                isApproved = request.isApproved
             )
+            if (updated == 0) {
+                log.warn(
+                    "a verification link for {} could not be read for a contender not stored yet: " +
+                        "the poll is left as stored in this pass",
+                    normalizedLabel
+                )
+                return
+            }
         }
+        requests.filter { it.linkKnown }.forEach { contender -> usernameRequestDao.insert(contender.request) }
     }
 
     /**
@@ -2803,6 +2819,7 @@ class PlatformSynchronizationService @Inject constructor(
     override suspend fun updateUsernameRequestWithVotes(name: String) {
         try {
             val voteContender = platformRepo.getVoteContenders(name)
+            val pollRequests = arrayListOf<ContenderRequest>()
 
             voteContender.map.forEach { (identifier, contender) ->
                 // The label as the contender typed it; null when Platform holds no request document.
@@ -2827,7 +2844,7 @@ class PlatformSynchronizationService @Inject constructor(
                             lockVotes = voteContender.lockVoteTally,
                             isApproved = lastVote?.let { it.identity == identifier.toString() } ?: false
                         )
-                        storeContenderRequest(usernameRequest, linkKnown = linkRead != null)
+                        pollRequests.add(ContenderRequest(usernameRequest, linkKnown = linkRead != null))
                     }
                 } else {
                     // voting is complete
@@ -2838,6 +2855,7 @@ class PlatformSynchronizationService @Inject constructor(
                     usernameVoteDao.remove(name)
                 }
             }
+            storePollRequests(name, pollRequests)
         } catch (e: Exception) {
             log.info("problem obtaining votes for {}:", name, e)
         }

@@ -629,6 +629,67 @@ class PlatformUsernameReconcileTest {
         coVerify(exactly = 0) { requests.insert(any()) }
     }
 
+    /**
+     * "alice" is open with two contenders. The first one's verification link cannot be read; the
+     * second one has none. Returns the two request ids, in that order.
+     */
+    private fun aliceWithTwoContenders_theFirstLinkUnreadable(): Triple<String, String, SdkIdentityVerifyQueries> {
+        val first = Identifier.from(ByteArray(32) { 9 })
+        val second = Identifier.from(ByteArray(32) { 8 })
+        val contenders = linkedMapOf(
+            first to VoteContender(first, votes = 1, label = "alice", createdAt = 1_000L),
+            second to VoteContender(second, votes = 2, label = "alice", createdAt = 2_000L)
+        )
+        every { platformRepo.getVoteContendersOrNull("alice") } returns
+            VoteContenders(Optional.empty(), contenders, 0, 0)
+        every { platformRepo.getVoteContenders("alice") } returns
+            VoteContenders(Optional.empty(), contenders, 0, 0)
+        val verifyQueries = mockk<SdkIdentityVerifyQueries> {
+            coEvery { getVerificationUrl(first, any()) } returns null
+            coEvery { getVerificationUrl(second, any()) } returns Optional.empty()
+        }
+        return Triple(
+            UsernameRequest.getRequestId(first.toString(), "alice"),
+            UsernameRequest.getRequestId(second.toString(), "alice"),
+            verifyQueries
+        )
+    }
+
+    @Test
+    fun aPollWithAnUnknownLinkForAContenderNotStoredYet_isNotStoredInPart() = runBlocking {
+        val votes = openPollForAlice()
+        val (_, _, verifyQueries) = aliceWithTwoContenders_theFirstLinkUnreadable()
+        val requests = mockk<UsernameRequestDao>(relaxed = true) {
+            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 0
+        }
+
+        service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
+        service(usernameRequestDao = requests, sdkIdentityVerifyQueries = verifyQueries)
+            .updateUsernameRequestWithVotes("alice")
+
+        // Storing only the second contender would make it the first request of the poll, the one
+        // Quick Vote picks, and a name with one stored request is not listed as contested.
+        coVerify(exactly = 0) { requests.insert(any()) }
+        coVerify(exactly = 0) { requests.remove(any()) }
+        coVerify(exactly = 0) { votes.remove("alice") }
+    }
+
+    @Test
+    fun aPollWithAnUnknownLinkForAStoredContender_isStoredWhole() = runBlocking {
+        val votes = openPollForAlice()
+        val (firstId, secondId, verifyQueries) = aliceWithTwoContenders_theFirstLinkUnreadable()
+        val requests = mockk<UsernameRequestDao>(relaxed = true) {
+            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 1
+        }
+
+        service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
+
+        // The first contender keeps whatever link is stored; the second is replaced with its answer.
+        coVerify(exactly = 1) { requests.updateKeepingLink(firstId, "alice", 1_000L, 1, 0, false) }
+        coVerify(exactly = 1) { requests.insert(match { it.requestId == secondId && it.link == null }) }
+        coVerify(exactly = 0) { requests.insert(match { it.requestId == firstId }) }
+    }
+
     @Test
     fun aVerificationLinkTheSdkReportsAbsent_clearsTheStoredLink() = runBlocking {
         val votes = openPollForAlice()
