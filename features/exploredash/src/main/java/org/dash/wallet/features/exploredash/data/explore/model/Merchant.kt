@@ -68,6 +68,8 @@ data class Merchant(
     val savingsPercentageAsDouble: Double
         get() = savingsFraction * 100
 
+    // Everything a refresh from the providers can change is compared: the details and purchase screens hold
+    // the merchant in a StateFlow, which drops a value equal to the one it has.
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is Merchant) return false
@@ -77,7 +79,10 @@ data class Merchant(
             denominations == other.denominations &&
             fixedDenomination == other.fixedDenomination &&
             savingsPercentage == other.savingsPercentage &&
-            giftCardProviders.map { it.active } == other.giftCardProviders.map { it.active } &&
+            denominationsType == other.denominationsType &&
+            minCardPurchase == other.minCardPurchase &&
+            maxCardPurchase == other.maxCardPurchase &&
+            giftCardProviders == other.giftCardProviders &&
             quantities == other.quantities
     }
 
@@ -88,7 +93,10 @@ data class Merchant(
         result = 31 * result + denominations.hashCode()
         result = 31 * result + fixedDenomination.hashCode()
         result = 31 * result + (savingsPercentage?.hashCode() ?: 0)
-        result = 31 * result + giftCardProviders.map { it.active }.hashCode()
+        result = 31 * result + (denominationsType?.hashCode() ?: 0)
+        result = 31 * result + (minCardPurchase?.hashCode() ?: 0)
+        result = 31 * result + (maxCardPurchase?.hashCode() ?: 0)
+        result = 31 * result + giftCardProviders.hashCode()
         return result
     }
 

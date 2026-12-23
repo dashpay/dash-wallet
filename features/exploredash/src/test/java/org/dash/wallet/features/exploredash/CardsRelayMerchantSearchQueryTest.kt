@@ -22,10 +22,14 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import org.dash.wallet.features.exploredash.data.explore.MerchantAtmDataSource
+import org.dash.wallet.features.exploredash.data.explore.model.GeoBounds
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.data.explore.model.MerchantInfo
 import org.dash.wallet.features.exploredash.data.explore.model.MerchantType
 import org.dash.wallet.features.exploredash.data.explore.model.PaymentMethod
+import org.dash.wallet.features.exploredash.data.explore.model.SortOption
+import org.dash.wallet.features.exploredash.ui.explore.DenomOption
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -82,12 +86,17 @@ class CardsRelayMerchantSearchQueryTest {
         database.close()
     }
 
-    private fun merchant(id: String, paymentMethod: String = PaymentMethod.GIFT_CARD, savingsPercentage: Int? = null) {
+    private fun merchant(
+        id: String,
+        paymentMethod: String = PaymentMethod.GIFT_CARD,
+        savingsPercentage: Int? = null,
+        type: String = MerchantType.ONLINE
+    ) {
         database.openHelper.writableDatabase.execSQL(
             "INSERT INTO merchant (merchantId, name, type, paymentMethod, territory, active, latitude, " +
-                "longitude, redeemType, denominationsType, savingsPercentage) VALUES (?, ?, 'online', ?, 'Texas', " +
+                "longitude, redeemType, denominationsType, savingsPercentage) VALUES (?, ?, ?, ?, 'Texas', " +
                 "1, 30.0, -97.0, 'barcode', 'fixed', ?)",
-            arrayOf(id, id, paymentMethod, savingsPercentage)
+            arrayOf(id, id, type, paymentMethod, savingsPercentage)
         )
     }
 
@@ -191,5 +200,74 @@ class CardsRelayMerchantSearchQueryTest {
             merchants.map { it.merchantId }
         )
         assertEquals(0, merchants.discounts()["Applebees"])
+    }
+
+    /** The first page of every merchant list the search screen can show, sorted by discount. */
+    private suspend fun everyListByDiscount(excludeProvider: String): Map<String, List<Merchant>> {
+        val dataSource =
+            MerchantAtmDataSource(database.merchantDao(), database.atmDao(), database.giftCardProviderDao())
+        val nearby = GeoBounds(31.0, -96.0, 29.0, -98.0, 30.0, -97.0)
+
+        return listOf("", "Deal").flatMap { query ->
+            listOf(
+                Triple(MerchantType.ONLINE, "", GeoBounds.noBounds),
+                Triple(MerchantType.PHYSICAL, "", nearby),
+                Triple(MerchantType.BOTH, "Texas", GeoBounds.noBounds)
+            ).map { (type, territory, bounds) ->
+                "$type, query '$query'" to dataSource.observeMerchantsPaging(
+                    query,
+                    territory,
+                    type,
+                    PaymentMethod.GIFT_CARD,
+                    DenomOption.Both,
+                    EVERY_PROVIDER,
+                    bounds,
+                    SortOption.Discount,
+                    30.0,
+                    -97.0,
+                    onlineFirst = false,
+                    excludeProvider = excludeProvider
+                ).firstPage().filter { it.merchantId.orEmpty().startsWith("Deal") }
+            }
+        }.toMap()
+    }
+
+    private fun dealsWithPiggyCards() {
+        // PiggyCards has the best offer of A, but B is the better deal where PiggyCards isn't available.
+        merchant("Deal A", type = MerchantType.BOTH)
+        offer("Deal A", CTX, 380)
+        offer("Deal A", PIGGY, 900)
+        merchant("Deal B", type = MerchantType.BOTH)
+        offer("Deal B", CTX, 500)
+        // Without PiggyCards, C has no active offer left: its best other offer, not PiggyCards'.
+        merchant("Deal C", type = MerchantType.BOTH)
+        offer("Deal C", PIGGY, 800)
+        offer("Deal C", CARDS_RELAY, 200, active = false)
+    }
+
+    @Test
+    fun excludedProvider_neitherRaisesTheDiscountNorTheRank_inEveryList() = runTest {
+        dealsWithPiggyCards()
+
+        everyListByDiscount(excludeProvider = PIGGY).forEach { (list, merchants) ->
+            assertEquals(
+                list,
+                listOf("Deal B" to 500, "Deal A" to 380, "Deal C" to 200),
+                merchants.map { it.merchantId to it.savingsPercentage }
+            )
+        }
+    }
+
+    @Test
+    fun noExcludedProvider_everyProviderCounts_inEveryList() = runTest {
+        dealsWithPiggyCards()
+
+        everyListByDiscount(excludeProvider = "").forEach { (list, merchants) ->
+            assertEquals(
+                list,
+                listOf("Deal A" to 900, "Deal C" to 800, "Deal B" to 500),
+                merchants.map { it.merchantId to it.savingsPercentage }
+            )
+        }
     }
 }
