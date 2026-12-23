@@ -495,17 +495,22 @@ internal suspend fun BlockchainIdentityConfig.ownIdentityIdOrThrow(): String? = 
 )
 
 /**
- * [ownRegisteredIdentity] of the stored identity record, live and error-preserving: the flow
- * throws while the record is unreadable, and on an unknown creation state (unknown, not "no
- * identity"). The identity a payment to the user's username pays (the Identity Shielded
- * balance, MO-1242). Keyed on registration alone, not on the username: the identity's notes
- * leave the ordinary balance as soon as it is registered, and the username is recovered later
- * (or not at all), so waiting for it would leave them out of every total.
+ * The id of the user's registered identity from the stored identity record, live and
+ * error-preserving: null when none is stored, and the flow throws while the record is unreadable
+ * (unknown, not "no identity"). The identity a payment to the user's username pays (the Identity
+ * Shielded balance, MO-1242).
+ *
+ * The stored id alone decides, because it is only ever stored for an identity Platform returned
+ * or confirmed. The creation state is a workflow position that is rewound after registration (a
+ * lost or locked name's retry, a replacement name), and the username is recovered later or not
+ * at all, while the identity's notes leave the ordinary balance as soon as it is registered:
+ * waiting for either would leave them out of every total. An id that were not registered after
+ * all cannot be proved, so its balance is unknown, never zero.
  */
-internal fun BlockchainIdentityConfig.observeOwnRegisteredIdentityId(): Flow<String?> = combine(
-    observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
-    observePreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
-) { id, state -> ownRegisteredIdentity(id, state) }.distinctUntilChanged()
+internal fun BlockchainIdentityConfig.observeOwnRegisteredIdentityId(): Flow<String?> =
+    observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID)
+        .map { id -> id?.takeIf { it.isNotBlank() } }
+        .distinctUntilChanged()
 
 /** `USE_KOTLIN_SDK_SHIELDED`, error-preserving (absent = off): throws when unreadable. */
 internal suspend fun DashPayConfig.shieldedEnabledOrThrow(): Boolean =

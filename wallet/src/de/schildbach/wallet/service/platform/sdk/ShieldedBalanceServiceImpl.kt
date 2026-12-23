@@ -1723,8 +1723,8 @@ class ShieldedBalanceServiceImpl internal constructor(
     private val coreScriptToAddress: (ByteArray) -> String? = { null },
     /**
      * The user's registered identity id (base58), null when there is none; the flow throws
-     * while the identity record is unreadable or its creation state is unknown. Registration
-     * alone, not the username: see [observeOwnRegisteredIdentityId]. Prod reads
+     * while the identity record is unreadable. The stored id alone, not the creation state or
+     * the username: see [observeOwnRegisteredIdentityId]. Prod reads
      * [de.schildbach.wallet.database.entity.BlockchainIdentityConfig]. The default (no identity)
      * keeps constructions that do not exercise [observeIdentityShieldedBalance] inert.
      */
@@ -2895,12 +2895,13 @@ class ShieldedBalanceServiceImpl internal constructor(
     /**
      * Unknown first, then one read of [identityId]'s account balance now and after every
      * successful sync pass of [walletId], as re-published in [passResults] (a newer pass cancels
-     * a read still waiting). The first `Unverified` proves the account
-     * ([ShieldedSource.prepareIdentityAccount]) and reads again; one after that stays unknown.
-     * An `Available` read ends that episode: a later `Unverified` (a replaced SDK manager that
-     * has not proved the account) is proved once again. A busy read emits nothing (the last
-     * value stands) and is retried after [identityBalanceBusyRetryMs]. Any other failure fails
-     * the flow.
+     * a read still waiting). An `Unverified` read proves the account
+     * ([ShieldedSource.prepareIdentityAccount], idempotent, no prompt) and reads again, at most
+     * once per pass: one still `Unverified` after that is unknown until the next pass, which may
+     * prove again. Nothing is remembered between passes, so an SDK manager replaced at any point
+     * (it has not proved the account) is proved by its next successful pass. A busy read emits
+     * nothing (the last value stands) and is retried after [identityBalanceBusyRetryMs]. Any
+     * other failure, a failed proof included, fails the flow.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun identityShieldedBalanceReads(
@@ -2908,7 +2909,6 @@ class ShieldedBalanceServiceImpl internal constructor(
         identityId: ByteArray
     ): Flow<IdentityShieldedBalance> = flow {
         emit(IdentityShieldedBalance.Unknown)
-        val prepared = java.util.concurrent.atomic.AtomicBoolean(false)
         // Through the settlement collectors (each session's own subscription), so a
         // replaced manager under the same wallet id still delivers its passes here.
         val passes = passResults
@@ -2916,6 +2916,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             .map { }
         emitAll(
             merge(flowOf(Unit), passes).transformLatest {
+                var provedInThisPass = false
                 while (true) {
                     val read = try {
                         withContext(Dispatchers.IO) { source.identityShieldedBalance(walletId, identityId) }
@@ -2923,13 +2924,11 @@ class ShieldedBalanceServiceImpl internal constructor(
                         delay(identityBalanceBusyRetryMs)
                         continue
                     }
-                    if (read is ShieldedIdentityBalance.Unverified && !prepared.get()) {
+                    if (read is ShieldedIdentityBalance.Unverified && !provedInThisPass) {
                         withContext(Dispatchers.IO) { source.prepareIdentityAccount(walletId, identityId) }
-                        prepared.set(true)
+                        provedInThisPass = true
                         continue
                     }
-                    // One proof per Unverified episode, not per reader lifetime.
-                    if (read is ShieldedIdentityBalance.Available) prepared.set(false)
                     emit(identityShieldedBalanceOf(read))
                     break
                 }

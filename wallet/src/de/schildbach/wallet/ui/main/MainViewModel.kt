@@ -1144,8 +1144,8 @@ internal fun homeShieldedBalanceFlow(
  * its READY state down when it stops.
  *
  * The Identity Shielded balance ([identity], MO-1242) is money the wallet can
- * spend too, so it is added: none when the user has no identity with a
- * username, and while it is unknown the whole shielded part is unknown.
+ * spend too, so it is added: none when the user has no registered identity,
+ * and while it is unknown the whole shielded part is unknown.
  */
 internal fun homeShieldedBalance(
     status: ShieldedSyncStatus,
