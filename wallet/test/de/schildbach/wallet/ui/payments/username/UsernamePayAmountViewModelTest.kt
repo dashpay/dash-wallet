@@ -619,8 +619,12 @@ class UsernamePayAmountViewModelTest {
         var ready = true
         val planned = FakePlanner()
         val planner = object : ShieldedSpendPlanner {
-            override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan =
-                if (ready) planned.plan(source, amount) else ShieldedSpendPlan.Unavailable
+            override suspend fun plan(
+                source: ShieldedPaySource,
+                amount: ShieldedSpendAmount,
+                kind: ShieldedSpendKind
+            ): ShieldedSpendPlan =
+                if (ready) planned.plan(source, amount, kind) else ShieldedSpendPlan.Unavailable
         }
         val vm = viewModel(planner)
         // The SDK manager is replaced: its balance still reads the same, but nothing can be planned.
@@ -1220,8 +1224,12 @@ class UsernamePayAmountViewModelTest {
         val planned = FakePlanner()
         var ready = true
         val planner = object : ShieldedSpendPlanner {
-            override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan =
-                if (ready) planned.plan(source, amount) else ShieldedSpendPlan.Unavailable
+            override suspend fun plan(
+                source: ShieldedPaySource,
+                amount: ShieldedSpendAmount,
+                kind: ShieldedSpendKind
+            ): ShieldedSpendPlan =
+                if (ready) planned.plan(source, amount, kind) else ShieldedSpendPlan.Unavailable
         }
         val vm = viewModel(planner)
         vm.type("0.01")
