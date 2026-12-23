@@ -569,6 +569,15 @@ interface ShieldedBalanceService {
     suspend fun notePositionsByCmx(walletIdHex: String): Map<String, Long> = emptyMap()
 
     /**
+     * The last commitment-tree position the wallet's own account has scanned, on the same scale
+     * as [notePositionsByCmx] (one tree for every account), or null when none is recorded:
+     * nothing was scanned yet, or a rescan is running. Reads off the main thread.
+     *
+     * @throws ShieldedStoreReadException when the read fails: never "nothing scanned".
+     */
+    suspend fun lastScannedNotePosition(walletIdHex: String): Long? = null
+
+    /**
      * The value of every own and OVK-recovered outgoing note of [walletIdHex]
      * ([ShieldedNoteValues]). Reads off the main thread.
      *

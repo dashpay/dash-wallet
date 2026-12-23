@@ -1834,6 +1834,12 @@ public class WalletApplication extends MultiDexApplication
             context.getLogger(noisyDashjLogger).setLevel(Level.WARN);
         }
 
+        // Privacy, not noise: the legacy Platform client logs every document query at INFO with
+        // its where clause ("getDocuments(...)") and every identity read with its id, so a lookup
+        // that falls back to it would write the username or identity id looked up (whom a private
+        // payment pays, say) into the log a support report uploads.
+        context.getLogger("org.dashj.platform.dapiclient.DapiClient").setLevel(Level.WARN);
+
         // dashj's peer-timeout diagnostic WARN-logs a full thread dump on
         // EVERY peer timeout (96 dumps = 118k log lines in one flapping
         // session, starving I/O). Keep at most one dump per interval; all

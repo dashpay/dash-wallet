@@ -1014,6 +1014,13 @@ interface ShieldedSource {
     fun observeAllNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>>
 
     /**
+     * How many commitment-tree positions [account] has scanned, i.e. the next one to scan
+     * (`shieldedDao().getSyncState`), or null when the SDK has stored none. Stored by the SDK in
+     * the transaction of the pass's notes, before it reports the pass completed.
+     */
+    suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long?
+
+    /**
      * The wallet's OVK-recovered sent notes (`shieldedDao().observeOutgoingNotesByWallet`)
      * — evidence that a scan has processed a spend's outputs to another wallet.
      */
@@ -1345,6 +1352,9 @@ internal class DashSdkShieldedSource(
 
     override fun observeAllNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
         flow { emitAll(database().shieldedDao().observeNotesByWallet(walletId)) }
+
+    override suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long? =
+        database().shieldedDao().getSyncState(walletId, account)?.lastSyncedIndex
 
     override fun observeOutgoingNotes(walletId: ByteArray): Flow<List<ShieldedOutgoingNoteEntity>> =
         flow { emitAll(database().shieldedDao().observeOutgoingNotesByWallet(walletId)) }
@@ -3882,6 +3892,19 @@ class ShieldedBalanceServiceImpl internal constructor(
             withContext(Dispatchers.IO) {
                 source.observeAllNotes(walletId).first()
                     .associate { note -> note.cmx.joinToString("") { "%02x".format(it) } to note.position }
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw ShieldedStoreReadException(t)
+        }
+    }
+
+    override suspend fun lastScannedNotePosition(walletIdHex: String): Long? {
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        return try {
+            withContext(Dispatchers.IO) {
+                // The next index to scan, so the last one scanned is one below; 0 is none.
+                source.lastSyncedNoteIndex(walletId, DEFAULT_SHIELDED_ACCOUNT)?.takeIf { it > 0 }?.minus(1)
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t

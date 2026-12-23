@@ -35,8 +35,9 @@ import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 //
 // Dates: the SDK records every scan-found receipt undated (time 0). The app dates a receipt by
 // when it first saw the receipt's note, and only for notes that arrived after the wallet's first
-// shielded sync finished ([ShieldedHistoryBaseline]): what that first sync found (a restored
-// wallet's history, or the receipts a wallet had before this version) stays "Date unknown".
+// shielded sync finished ([ShieldedHistoryBaseline]): what lies in the part of the tree that
+// first sync scanned (a restored wallet's history, an identity's included even when its account
+// is scanned later, or the receipts a wallet had before this version) stays "Date unknown".
 // One row per receipt the SDK records, never grouped: the SDK has no payment boundaries.
 
 /** Byte length of a raw Orchard payment address. */
@@ -114,7 +115,7 @@ internal fun ownNotesOf(entry: ShieldedActivityEntry, positionsByCmx: Map<String
     }
 }
 
-/** The highest tree position among the wallet's notes, or -1 when it has none: a [ShieldedHistoryBaseline] position. */
+/** The highest tree position among the wallet's notes, or -1 when it has none: part of a [ShieldedHistoryBaseline]. */
 internal fun maxNotePositionOf(positionsByCmx: Map<String, Long>): Long = positionsByCmx.values.maxOrNull() ?: -1L
 
 /**

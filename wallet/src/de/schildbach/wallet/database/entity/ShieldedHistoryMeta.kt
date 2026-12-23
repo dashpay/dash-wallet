@@ -77,9 +77,14 @@ data class ShieldedNoteFirstSeen(
 
 /**
  * Where a wallet's shielded history began to be dated by first sight: the highest commitment-tree
- * position among the wallet's notes when its first shielded sync finished
- * ([maxNotePosition], -1 for none). Notes at or below it were found by that first sync (a
- * restored wallet's history: "Date unknown"); a note above it was seen arriving.
+ * position known when its first shielded sync finished ([maxNotePosition]). Notes at or below it
+ * are the wallet's history ("Date unknown"), whenever they are found; a note above it arrived
+ * later.
+ *
+ * @property maxNotePosition the last tree position the wallet's own account had scanned, or its
+ *   highest note's position if that is higher. The tree is shared by every account, so this also
+ *   covers an identity's account whose old notes are found only later. A baseline saved before
+ *   this covered the scan holds the highest note's position alone (-1 for none) and is kept.
  */
 @Entity(tableName = "shielded_history_baseline")
 data class ShieldedHistoryBaseline(

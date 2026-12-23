@@ -320,6 +320,7 @@ class ShieldedHistoryRowSync internal constructor(
         val meta = historyMeta
         // The wallet's first-seen baseline (MO-1248), set once: by the first pass after the
         // first sync finished. A failed read or write throws: nothing is written this pass.
+        // No recorded scan position (null) is not "nothing before now": a later pass sets it.
         var baselinePosition = meta?.getBaseline(snapshot.walletIdHex)?.maxNotePosition
         val establishBaseline = meta != null && baselinePosition == null && syncReady
         val positionsByCmx = if (establishBaseline || snapshot.entries.any { it.timestampMs <= 0 }) {
@@ -328,11 +329,15 @@ class ShieldedHistoryRowSync internal constructor(
             emptyMap()
         }
         if (establishBaseline && meta != null) {
-            // Every note the wallet holds now was found by the first sync (a restored wallet's
-            // history): only notes above it are dated by first sight.
-            val position = maxNotePositionOf(positionsByCmx)
-            meta.insertBaseline(ShieldedHistoryBaseline(snapshot.walletIdHex, position, clock()))
-            baselinePosition = meta.getBaseline(snapshot.walletIdHex)?.maxNotePosition ?: position
+            // Everything up to the last scanned position is the wallet's history, a note of an
+            // identity's account that is found only later included: only notes above it are
+            // dated by first sight.
+            val scanned = shieldedBalanceService.lastScannedNotePosition(snapshot.walletIdHex)
+            if (scanned != null) {
+                val position = maxOf(maxNotePositionOf(positionsByCmx), scanned)
+                meta.insertBaseline(ShieldedHistoryBaseline(snapshot.walletIdHex, position, clock()))
+                baselinePosition = meta.getBaseline(snapshot.walletIdHex)?.maxNotePosition ?: position
+            }
         }
         // Names: whom each recorded private payment paid, by address. Dates: when each undated
         // receipt's note was first seen. Both survive the SDK replacing a row (they key off the

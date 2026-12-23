@@ -439,6 +439,11 @@ class ShieldedBalanceServiceTest {
         @Volatile
         var outgoingFailure: Throwable? = null
 
+        /** The scan position of each account ([lastSyncedNoteIndex]); may throw. */
+        var lastSyncedIndex: (Int) -> Long? = { null }
+
+        override suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long? = lastSyncedIndex(account)
+
         override fun observeAllNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
             combine(notesFlow, spentNotesFlow) { unspent, spent -> unspent + spent }
 
@@ -3327,6 +3332,27 @@ class ShieldedBalanceServiceTest {
             service.notePositionsByCmx(walletIdHex)
         )
         assertEquals(emptyMap<String, Long>(), service.notePositionsByCmx("zz"))
+    }
+
+    @Test
+    fun lastScannedNotePosition_isOneBelowTheNextIndexOfTheWalletsOwnAccount_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.lastSyncedIndex = { account -> if (account == 0) 101L else 7L }
+        assertEquals(100L, service.lastScannedNotePosition(walletIdHex))
+        assertNull(service.lastScannedNotePosition("zz"))
+        // Nothing scanned yet, or a rescan running: no position, never -1.
+        source.lastSyncedIndex = { 0L }
+        assertNull(service.lastScannedNotePosition(walletIdHex))
+        source.lastSyncedIndex = { null }
+        assertNull(service.lastScannedNotePosition(walletIdHex))
+
+        source.lastSyncedIndex = { throw IllegalStateException("db closed") }
+        try {
+            service.lastScannedNotePosition(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
     }
 
     @Test
