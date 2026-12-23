@@ -3075,8 +3075,9 @@ class ShieldedBalanceServiceImpl internal constructor(
             log.info("shielded {} not attempted ({})", operation, why)
             return ShieldedTipSendResult.NotSent(reason)
         }
-        // Preflight: nothing is submitted if any of this fails.
-        if (!isEnabled()) return notSent(ShieldedTipNotSentReason.NOT_READY, "flag off")
+        // Preflight: nothing is submitted if any of this fails. Nothing here suspends: a wipe that
+        // completed during a suspension would leave this payment to a wallet restored from the
+        // same seed, whose id is the same. Every read that suspends is inside the hold below.
         // Never a bring-up, as [reviewShieldedTip]: the plan and the review were made on a
         // runtime already ready, and the send runs on that same wallet or not at all.
         val walletIdHex = synchronized(readyMonitor) {
@@ -3097,32 +3098,13 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (request.review.source != request.source) {
             return notSent(ShieldedTipNotSentReason.GENERIC, "the review was made for another source")
         }
-        // [tipSourceOf]: Shielded is account 0; Identity Shielded is the identity itself, never
-        // its account number (the SDK refuses the account of a slot that holds an identity, and
-        // proves the identity's account with the notes claimed). The plan was made for the
-        // account the SDK reports for this identity ([planShieldedTransfer]); a plan for another
-        // account is ShieldedPlanChanged. No readable identity: nothing is sent.
-        val ownIdentity = if (request.source == ShieldedPaySource.IDENTITY_SHIELDED) {
-            try {
-                ownIdentityId().first()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log.warn("shielded {}: own identity unreadable ({})", operation, safeErrorSummary(e))
-                null
-            }
-        } else {
-            null
-        }
-        val tipSource = tipSourceOf(request.source) { ownIdentity }
-            ?: return notSent(ShieldedTipNotSentReason.GENERIC, "no readable registered identity")
         val sdkPlan = request.plan.sdkPlan
         // Under the wallet-wipe barrier every SDK submission holds shared
         // ([FundingSelectionLock.withSharedSubmission], as the External Send's
         // `submitUnderWipeBarrier` and [shieldFromWalletInternal]): a Reset Wallet either refuses
         // the tip before the final binding check, or cancels it and waits for it
-        // (`awaitWipeDrained`) before tearing anything down. The live binding check, the reconcile
-        // marker, the SDK call and its cleanup all run inside the hold.
+        // (`awaitWipeDrained`) before tearing anything down. The flag and identity reads, the live
+        // binding check, the reconcile marker, the SDK call and its cleanup all run inside the hold.
         // - Refused (a wipe was under way): nothing reached the SDK, Not sent.
         // - Cancelled by a wipe: Not sent before the SDK call was reached, unknown after it.
         return fundingSelection.withSharedSubmission(
@@ -3136,6 +3118,28 @@ class ShieldedBalanceServiceImpl internal constructor(
                 }
             }
         ) { mark ->
+            if (!isEnabled()) {
+                return@withSharedSubmission notSent(ShieldedTipNotSentReason.NOT_READY, "flag off")
+            }
+            // [tipSourceOf]: Shielded is account 0; Identity Shielded is the identity itself, never
+            // its account number (the SDK refuses the account of a slot that holds an identity, and
+            // proves the identity's account with the notes claimed). The plan was made for the
+            // account the SDK reports for this identity ([planShieldedTransfer]); a plan for another
+            // account is ShieldedPlanChanged. No readable identity: nothing is sent.
+            val ownIdentity = if (request.source == ShieldedPaySource.IDENTITY_SHIELDED) {
+                try {
+                    ownIdentityId().first()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("shielded {}: own identity unreadable ({})", operation, safeErrorSummary(e))
+                    null
+                }
+            } else {
+                null
+            }
+            val tipSource = tipSourceOf(request.source) { ownIdentity }
+                ?: return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "no readable registered identity")
             // The running manager's own binding, read right before the spend (as the External
             // Send's `stillBound`), not the ready latch: a replacement wallet loaded meanwhile
             // must not have the captured plan of the old one spent. Read from the running SDK

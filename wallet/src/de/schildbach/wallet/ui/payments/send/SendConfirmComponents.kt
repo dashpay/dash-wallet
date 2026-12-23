@@ -20,11 +20,13 @@ package de.schildbach.wallet.ui.payments.send
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -51,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
@@ -136,7 +139,8 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  *   Max's fee): Confirm is shown disabled.
  * @param pinnedWarning what the user must see before Confirm: outside the scrolling details, right
  *   above the buttons. The details shrink for it, so it normally shows in full. In a window too
- *   short even so it scrolls, and Confirm is enabled only while it is scrolled to its end.
+ *   short even so it scrolls together with the details, and Confirm is enabled only while they
+ *   are scrolled to its end.
  */
 @Composable
 internal fun SendConfirmSheet(
@@ -168,12 +172,7 @@ internal fun SendConfirmSheet(
         )
         // Weighted (not filling) so the scrolling details shrink on a short screen or with large
         // text and the Cancel/Confirm row below always keeps its height.
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState())
-        ) {
+        ConfirmDetails(pinnedWarning, warningScroll, modifier = Modifier.weight(1f, fill = false)) {
             ConfirmAmount(amount, rate, fiatCode, unknown)
             Spacer(modifier = Modifier.height(20.dp))
             Menu {
@@ -195,45 +194,80 @@ internal fun SendConfirmSheet(
                 )
                 ConfirmNotes(notes)
             }
-            // Its gap scrolls with the details, so a short window spends no height on it.
-            if (pinnedWarning != null) Spacer(modifier = Modifier.height(10.dp))
         }
-        // Its own Column, whose weighted warning is measured after the buttons: they keep their height.
-        Column(modifier = Modifier.fillMaxWidth()) {
-            pinnedWarning?.let {
-                ConfirmNoteMessage(
-                    note = it,
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .verticalScroll(warningScroll)
-                        .padding(horizontal = 20.dp)
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp),
-                horizontalArrangement = Arrangement.spacedBy(20.dp)
-            ) {
-                DashButton(
-                    modifier = Modifier.weight(1f),
-                    text = stringResource(R.string.button_cancel),
-                    style = Style.TintedGray,
-                    size = Size.Large,
-                    onClick = onDismiss
-                )
-                DashButton(
-                    modifier = Modifier.weight(1f),
-                    text = stringResource(R.string.button_confirm),
-                    style = Style.FilledBlue,
-                    size = Size.Large,
-                    isEnabled = confirmEnabled && warningShown,
-                    onClick = onConfirm
-                )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            DashButton(
+                modifier = Modifier.weight(1f),
+                text = stringResource(R.string.button_cancel),
+                style = Style.TintedGray,
+                size = Size.Large,
+                onClick = onDismiss
+            )
+            DashButton(
+                modifier = Modifier.weight(1f),
+                text = stringResource(R.string.button_confirm),
+                style = Style.FilledBlue,
+                size = Size.Large,
+                isEnabled = confirmEnabled && warningShown,
+                onClick = onConfirm
+            )
+        }
+    }
+}
+
+/**
+ * The confirm sheet's scrolling [details], with [pinnedWarning] (if any) below them.
+ *
+ * The warning stays in full view below the details, which scroll in the height it leaves. When
+ * that is less than [MIN_DETAILS_HEIGHT] (and than the details need), the details take their whole
+ * height instead and scroll together with the warning, so both can always be reached.
+ * [warningScroll] scrolls only in that case, and its end is the warning's end.
+ */
+@Composable
+private fun ConfirmDetails(
+    pinnedWarning: ConfirmNote?,
+    warningScroll: ScrollState,
+    modifier: Modifier = Modifier,
+    details: @Composable ColumnScope.() -> Unit
+) {
+    val detailsScroll = rememberScrollState()
+    if (pinnedWarning == null) {
+        Column(modifier = modifier.fillMaxWidth().verticalScroll(detailsScroll), content = details)
+        return
+    }
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val available = constraints.maxHeight
+        Layout(
+            content = {
+                Column(modifier = Modifier.fillMaxWidth().verticalScroll(detailsScroll)) {
+                    details()
+                    // Its gap scrolls with the details, so a short window spends no height on it.
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+                ConfirmNoteMessage(note = pinnedWarning, modifier = Modifier.padding(horizontal = 20.dp))
+            },
+            modifier = Modifier.verticalScroll(warningScroll)
+        ) { (detailsColumn, warningNote), constraints ->
+            val warning = warningNote.measure(constraints.copy(minHeight = 0))
+            val wholeDetails = detailsColumn.maxIntrinsicHeight(constraints.maxWidth)
+            val left = available - warning.height
+            val detailsHeight = if (left >= minOf(wholeDetails, MIN_DETAILS_HEIGHT.roundToPx())) left else wholeDetails
+            val shown = detailsColumn.measure(constraints.copy(minHeight = 0, maxHeight = detailsHeight))
+            layout(constraints.maxWidth, shown.height + warning.height) {
+                shown.place(0, 0)
+                warning.place(0, shown.height)
             }
         }
     }
 }
+
+/** The least height the confirm sheet's details scroll in on their own: one row with the largest text. */
+private val MIN_DETAILS_HEIGHT = 60.dp
 
 /** A confirm row whose value is a Dash amount: the Dash symbol before it, or [unknown] alone. */
 @Composable

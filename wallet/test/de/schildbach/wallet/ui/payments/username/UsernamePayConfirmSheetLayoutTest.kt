@@ -76,8 +76,8 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * The username payment's confirm sheet, laid out with real text measurement: its warning is
  * visible in full (not merely composed) whenever Confirm is enabled, or scrolled to its end where
- * the window is too short for it. Read from Compose's own semantics tree, so it needs no Compose
- * test library.
+ * the window is too short for it, and the payment's details can always be scrolled to. Read from
+ * Compose's own semantics tree, so it needs no Compose test library.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -210,6 +210,12 @@ class UsernamePayConfirmSheetLayoutTest {
                     confirm = confirm(ready(change))
                     val text = if (change == changed) changedText else maybePaidText
                     idle(warning = text)
+                    if (width == 640 && fontScale == 2f) {
+                        // Beside the warning not even one row would show: they scroll together.
+                        assertFalse("$what: not read yet", confirmEnabled)
+                        assertButtonsVisible(what)
+                        scrollWarning(text, 10_000f)
+                    }
                     val warning = textNode(text)!!
                     assertTrue("$what: ${warning.boundsInRoot} of ${warning.size}", warning.isWhollyVisible())
                     assertTrue("$what: enabled", confirmEnabled)
@@ -250,6 +256,51 @@ class UsernamePayConfirmSheetLayoutTest {
         assertFalse("scrolled back up", confirmEnabled)
     }
 
+    /** Scrolls every scrolling parent of the text by [dy] px, the nearest one first. */
+    private fun scrollTo(text: String, dy: Float) {
+        generateSequence(textNode(text)) { it.parent }
+            .mapNotNull { it.config.getOrNull(SemanticsActions.ScrollBy)?.action }
+            .toList()
+            .forEach { it(0f, dy) }
+        idle()
+    }
+
+    /** Whether some scroll position shows [text] in full. */
+    private fun canBeScrolledIntoView(text: String): Boolean {
+        scrollTo(text, -10_000f)
+        repeat(200) {
+            if (textNode(text)!!.isWhollyVisible()) return true
+            scrollTo(text, 10f)
+        }
+        return false
+    }
+
+    @Test
+    fun everyDetail_canBeScrolledIntoView_whereverConfirmCanBeEnabled() {
+        for ((width, height) in listOf(360 to 280) + smallScreens) {
+            for (fontScale in listOf(1f, 2f)) {
+                for (change in listOf(changed, maybePaid)) {
+                    val what = "${width}x$height at $fontScale, ${change.javaClass.simpleName}"
+                    confirm = confirm(ready(change))
+                    show(width, height, fontScale)
+                    for (detail in listOf(
+                        R.string.external_send_from,
+                        R.string.external_send_to,
+                        R.string.external_send_network_fee,
+                        R.string.external_send_total
+                    )) {
+                        assertTrue("$what: ${string(detail)}", canBeScrolledIntoView(string(detail)))
+                        assertButtonsVisible(what)
+                    }
+                    scrollWarning(if (change == changed) changedText else maybePaidText, 10_000f)
+                    assertTrue("$what: enabled at the warning's end", confirmEnabled)
+                    assertButtonsVisible(what)
+                    activity.close()
+                }
+            }
+        }
+    }
+
     @Test
     fun anotherWarning_isNotReadYet_whenTheFirstWasScrolledToItsEnd() {
         confirm = confirm(ready(maybePaid))
@@ -261,8 +312,7 @@ class UsernamePayConfirmSheetLayoutTest {
         confirm = confirm(ready(changed))
         idle()
         assertFalse(confirmEnabled)
-        val warning = textNode(changedText)!!
-        assertEquals("from its first line", warning.positionInRoot.y, warning.boundsInRoot.top)
+        assertFalse("from the top, above the warning", textNode(changedText)!!.isWhollyVisible())
         scrollWarning(changedText, 10_000f)
         assertTrue(confirmEnabled)
     }

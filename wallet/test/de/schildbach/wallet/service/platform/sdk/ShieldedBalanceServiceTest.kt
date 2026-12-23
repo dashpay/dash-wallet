@@ -2135,6 +2135,47 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun aWipeDuringTheIdentityRead_stopsTheTip_thoughTheSameSeedIsRestored() = runBlocking {
+        val lock = de.schildbach.wallet.payments.FundingSelectionLock()
+        val source = readySource()
+        val reading = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        var slow = false
+        val service = service(
+            source,
+            ownIdentityId = {
+                flow {
+                    if (slow) {
+                        reading.complete(Unit)
+                        answer.await()
+                    }
+                    emit(ownIdentityBase58)
+                }
+            },
+            fundingSelection = lock
+        )
+        assertTrue(service.ensureShieldedReady())
+        val request = tipRequest(service, ShieldedPaySource.IDENTITY_SHIELDED)
+        slow = true
+        val send = async(Dispatchers.Default) { service.sendShieldedTip(request) }
+        withTimeout(5_000) { reading.await() }
+
+        // A whole Reset Wallet; the fake then stands for the same seed restored: the same wallet
+        // id is ready and bound, and only the wipe itself tells this payment is the old wallet's.
+        lock.raiseWipeBarrier()
+        withTimeout(5_000) { lock.awaitWipeDrained() }
+        lock.lowerWipeBarrier()
+        answer.complete(Unit)
+
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC),
+            withTimeout(5_000) { send.await() }
+        )
+        assertTrue(source.sentTips.isEmpty())
+        assertFalse(service.shieldedSpendReconciling.value)
+    }
+
+    @Test
     fun aWipe_waitsForATipInTheSdk_andItsOutcomeStaysUnknown() = runBlocking {
         val lock = de.schildbach.wallet.payments.FundingSelectionLock()
         val source = readySource()
