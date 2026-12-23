@@ -109,9 +109,8 @@ internal fun usernamePayResultContentOf(
 
 /**
  * The System messages under the confirm sheet's rows, in order: that the recipient won't see
- * the sender (Needs design), a warning when the name now pays another address than last time or
- * an earlier payment to it may already have gone through (Needs design), and the review's state
- * while Confirm is disabled.
+ * the sender (Needs design), and the review's state while Confirm is disabled. What the user must
+ * see before an enabled Confirm is not among them: [usernamePayConfirmWarning].
  */
 internal fun usernamePayConfirmNotes(confirm: UsernamePayConfirm): List<ConfirmNote> {
     val username = confirm.recipientLabel.username
@@ -120,16 +119,25 @@ internal fun usernamePayConfirmNotes(confirm: UsernamePayConfirm): List<ConfirmN
     )
     when (val review = confirm.review) {
         UsernamePayReview.Checking -> notes += ConfirmNote.notInstant(R.string.username_pay_confirm_checking)
-        is UsernamePayReview.Ready -> when (review.warning) {
-            null -> Unit
-            UsernamePayReviewWarning.RECIPIENT_CHANGED ->
-                notes += warning(R.string.username_pay_confirm_recipient_changed, listOf(username))
-            UsernamePayReviewWarning.MAYBE_PAID -> notes += warning(R.string.username_pay_confirm_maybe_paid)
-        }
+        is UsernamePayReview.Ready -> Unit
         is UsernamePayReview.Blocked -> notes += warning(blockedMessageOf(review.reason))
     }
     return notes
 }
+
+/**
+ * The warning pinned above the confirm sheet's buttons ([UsernamePayReview.Ready.warning]): the
+ * name now pays another address than last time, or an earlier payment to it may already have gone
+ * through (Needs design); null when there is none. It comes from the same review that lets
+ * Confirm be enabled, so it is never added after Confirm is.
+ */
+internal fun usernamePayConfirmWarning(confirm: UsernamePayConfirm): ConfirmNote? =
+    when ((confirm.review as? UsernamePayReview.Ready)?.warning) {
+        null -> null
+        UsernamePayReviewWarning.RECIPIENT_CHANGED ->
+            warning(R.string.username_pay_confirm_recipient_changed, listOf(confirm.recipientLabel.username))
+        UsernamePayReviewWarning.MAYBE_PAID -> warning(R.string.username_pay_confirm_maybe_paid)
+    }
 
 private fun warning(@StringRes text: Int, args: List<String> = emptyList()) =
     ConfirmNote(text, org.dash.wallet.common.R.drawable.ic_toast_info_warning, args)
@@ -137,8 +145,10 @@ private fun warning(@StringRes text: Int, args: List<String> = emptyList()) =
 /**
  * The External Send's confirm sheet for [confirm]: the plan's amount (all 8 decimals) with its
  * fiat at the amount screen's rate, From (the source), To (the recipient's name and username),
- * the plan's exact fee and total, and [usernamePayConfirmNotes]. Confirm is enabled only once
- * the recipient was reviewed payable ([UsernamePayConfirm.canConfirm]).
+ * the plan's exact fee and total, [usernamePayConfirmNotes], and [usernamePayConfirmWarning]
+ * pinned above the buttons. Confirm is enabled only once the recipient was reviewed payable
+ * ([UsernamePayConfirm.canConfirm]) and that warning, if any, is shown in full or, in a window
+ * too short for it, scrolled to its end.
  */
 @Composable
 internal fun UsernamePayConfirmSheet(confirm: UsernamePayConfirm, onDismiss: () -> Unit, onConfirm: () -> Unit) {
@@ -163,6 +173,7 @@ internal fun UsernamePayConfirmSheet(confirm: UsernamePayConfirm, onDismiss: () 
         notes = usernamePayConfirmNotes(confirm),
         onDismiss = onDismiss,
         onConfirm = onConfirm,
-        confirmEnabled = confirm.canConfirm
+        confirmEnabled = confirm.canConfirm,
+        pinnedWarning = usernamePayConfirmWarning(confirm)
     )
 }

@@ -45,6 +45,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -133,6 +134,9 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param notes the System messages under the rows, in order.
  * @param confirmEnabled false while what Confirm would send is not known yet (a Core → Core
  *   Max's fee): Confirm is shown disabled.
+ * @param pinnedWarning what the user must see before Confirm: outside the scrolling details, right
+ *   above the buttons. The details shrink for it, so it normally shows in full. In a window too
+ *   short even so it scrolls, and Confirm is enabled only while it is scrolled to its end.
  */
 @Composable
 internal fun SendConfirmSheet(
@@ -148,9 +152,14 @@ internal fun SendConfirmSheet(
     notes: List<ConfirmNote>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
-    confirmEnabled: Boolean = true
+    confirmEnabled: Boolean = true,
+    pinnedWarning: ConfirmNote? = null
 ) {
     val unknown = stringResource(R.string.external_send_value_unknown)
+    // Keyed, so another warning starts unread. It can scroll forward until it is measured, then
+    // while its end is out of sight.
+    val warningScroll = key(pinnedWarning) { rememberScrollState() }
+    val warningShown = pinnedWarning == null || !warningScroll.canScrollForward
     SheetOverlay(onDismiss = onDismiss) {
         TopNavBase(
             leadingPart = false,
@@ -186,28 +195,42 @@ internal fun SendConfirmSheet(
                 )
                 ConfirmNotes(notes)
             }
+            // Its gap scrolls with the details, so a short window spends no height on it.
+            if (pinnedWarning != null) Spacer(modifier = Modifier.height(10.dp))
         }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp)
-        ) {
-            DashButton(
-                modifier = Modifier.weight(1f),
-                text = stringResource(R.string.button_cancel),
-                style = Style.TintedGray,
-                size = Size.Large,
-                onClick = onDismiss
-            )
-            DashButton(
-                modifier = Modifier.weight(1f),
-                text = stringResource(R.string.button_confirm),
-                style = Style.FilledBlue,
-                size = Size.Large,
-                isEnabled = confirmEnabled,
-                onClick = onConfirm
-            )
+        // Its own Column, whose weighted warning is measured after the buttons: they keep their height.
+        Column(modifier = Modifier.fillMaxWidth()) {
+            pinnedWarning?.let {
+                ConfirmNoteMessage(
+                    note = it,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(warningScroll)
+                        .padding(horizontal = 20.dp)
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                DashButton(
+                    modifier = Modifier.weight(1f),
+                    text = stringResource(R.string.button_cancel),
+                    style = Style.TintedGray,
+                    size = Size.Large,
+                    onClick = onDismiss
+                )
+                DashButton(
+                    modifier = Modifier.weight(1f),
+                    text = stringResource(R.string.button_confirm),
+                    style = Style.FilledBlue,
+                    size = Size.Large,
+                    isEnabled = confirmEnabled && warningShown,
+                    onClick = onConfirm
+                )
+            }
         }
     }
 }
@@ -288,15 +311,19 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
             .padding(start = 10.dp, end = 10.dp, top = 18.dp, bottom = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        notes.forEach { note ->
-            SystemMessage(
-                description = stringResource(note.text, *note.args.toTypedArray()),
-                // At the icon's own Figma size, centred in the 30dp leading slot: `iconRes`
-                // would draw every icon at 18dp.
-                icon = { Image(painter = painterResource(note.icon), contentDescription = null) }
-            )
-        }
+        notes.forEach { note -> ConfirmNoteMessage(note) }
     }
+}
+
+@Composable
+private fun ConfirmNoteMessage(note: ConfirmNote, modifier: Modifier = Modifier) {
+    SystemMessage(
+        modifier = modifier,
+        description = stringResource(note.text, *note.args.toTypedArray()),
+        // At the icon's own Figma size, centred in the 30dp leading slot: `iconRes`
+        // would draw every icon at 18dp.
+        icon = { Image(painter = painterResource(note.icon), contentDescription = null) }
+    )
 }
 
 /**

@@ -932,14 +932,13 @@ class UsernamePayAmountViewModelTest {
         val confirm = vm.state.confirm!!
         assertEquals(UsernamePayReviewWarning.RECIPIENT_CHANGED, (confirm.review as UsernamePayReview.Ready).warning)
         assertTrue(confirm.canConfirm)
-        val notes = usernamePayConfirmNotes(confirm).map { it.text }
         assertEquals(
-            listOf(
-                de.schildbach.wallet_test.R.string.username_pay_confirm_private_sender,
-                de.schildbach.wallet_test.R.string.username_pay_confirm_recipient_changed
-            ),
-            notes
+            listOf(de.schildbach.wallet_test.R.string.username_pay_confirm_private_sender),
+            usernamePayConfirmNotes(confirm).map { it.text }
         )
+        val warning = usernamePayConfirmWarning(confirm)
+        assertEquals(de.schildbach.wallet_test.R.string.username_pay_confirm_recipient_changed, warning?.text)
+        assertEquals(listOf("bob"), warning?.args)
     }
 
     @Test
@@ -951,12 +950,10 @@ class UsernamePayAmountViewModelTest {
         assertEquals(UsernamePayReviewWarning.MAYBE_PAID, (confirm.review as UsernamePayReview.Ready).warning)
         assertTrue(confirm.canConfirm)
         assertEquals(
-            listOf(
-                de.schildbach.wallet_test.R.string.username_pay_confirm_private_sender,
-                de.schildbach.wallet_test.R.string.username_pay_confirm_maybe_paid
-            ),
+            listOf(de.schildbach.wallet_test.R.string.username_pay_confirm_private_sender),
             usernamePayConfirmNotes(confirm).map { it.text }
         )
+        assertEquals(de.schildbach.wallet_test.R.string.username_pay_confirm_maybe_paid, usernamePayConfirmWarning(confirm)?.text)
         // Nothing is sent until the user confirms with the warning on show.
         assertTrue(sends.isEmpty())
     }

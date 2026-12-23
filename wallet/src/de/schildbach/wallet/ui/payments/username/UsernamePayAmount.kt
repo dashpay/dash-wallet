@@ -287,8 +287,10 @@ sealed interface UsernamePayReview {
     /** Payable: [review] is the recipient Confirm sends to. */
     data class Ready(val review: ContactTipReview) : UsernamePayReview {
         /**
-         * What the user must see on the sheet before Confirm (their Confirm, with the warning on
-         * show, is the acknowledgement); null when there is nothing to warn about.
+         * What the user must see on the sheet before Confirm; null when there is nothing to warn
+         * about. The sheet pins it above its buttons ([usernamePayConfirmWarning]) and enables
+         * Confirm only while it shows in full or, in a window too short for it, is scrolled to
+         * its end, so their Confirm is the acknowledgement.
          */
         val warning: UsernamePayReviewWarning?
             get() = usernamePayReviewWarningOf(review.review.change)
