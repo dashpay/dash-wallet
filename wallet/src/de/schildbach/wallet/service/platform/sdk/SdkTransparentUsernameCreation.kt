@@ -85,7 +85,7 @@ internal suspend fun identityOwnsOrContendsFor(
     return repo.getOwnedUsernamesOrThrow(identityIdBase58).any { DpnsNames.normalizeLabel(it) == normalized } ||
         (
             DpnsNames.isUsernameContestable(label) &&
-                repo.getVoteContendersOrThrow(label).map.keys.any { it == Identifier.from(identityIdBase58) }
+                repo.recoveryContenders(label).map.keys.any { it == Identifier.from(identityIdBase58) }
             )
 }
 

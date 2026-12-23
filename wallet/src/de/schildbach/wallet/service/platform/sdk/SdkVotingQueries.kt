@@ -22,14 +22,10 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.util.Converters
 import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.ContenderWithSerializedDocument
-import org.dashj.platform.dpp.voting.Contenders
 import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
 import org.dashj.platform.dpp.voting.Epoch
 import org.slf4j.LoggerFactory
@@ -39,6 +35,45 @@ import javax.inject.Singleton
 
 // Both SDK voting queries return a single page without a continuation cursor.
 private const val RECOVERY_PAGE_LIMIT = 100
+
+/**
+ * One contender for a contested name, as the Kotlin SDK reports it.
+ *
+ * [label] and [createdAt] come from the contender's own domain document, which the SDK decodes:
+ * the label as the contender typed it, and when the request was made (`$createdAt`, in
+ * milliseconds). [label] is null when Platform holds no document for the contender, which is the
+ * case once a poll has finished and only its stored result remains. [createdAt] is null with it,
+ * or when the document carries no creation time.
+ */
+data class VoteContender(
+    val identityId: Identifier,
+    val votes: Int,
+    val label: String?,
+    val createdAt: Long?
+)
+
+/**
+ * The vote state of one contested name: who asked for it, the tallies, and the winner once the
+ * poll has finished ([winner] is empty while masternodes are still voting). An uncontested name
+ * has no contenders and no winner.
+ */
+class VoteContenders(
+    val winner: Optional<kotlin.Pair<ContestedDocumentVotePollWinnerInfo, BlockInfo>>,
+    val map: Map<Identifier, VoteContender>,
+    val abstainVoteTally: Int,
+    val lockVoteTally: Int
+) {
+    fun isEmpty() = map.isEmpty()
+
+    /**
+     * When the first request for this name was created, which is when its voting period began. It
+     * may be another identity's request. Null when no contender's request carries a usable time.
+     */
+    fun earliestRequestTime(): Long? = map.values
+        .mapNotNull { contender -> contender.createdAt }
+        .filter { createdAt -> createdAt > 0 }
+        .minOrNull()
+}
 
 /**
  * Seam over the Kotlin SDK's native contested-resource vote-state query
@@ -98,9 +133,8 @@ internal class DashSdkVotingSource(private val service: DashSdkService) : SdkVot
 }
 
 /**
- * Pure JSON → dashj-model mapping for the Kotlin SDK's contested-resource
- * vote-state result — the Phase 3d translation layer
- * (`docs/kotlin-sdk-migration-plan.md`).
+ * Pure JSON → wallet-model mapping for the Kotlin SDK's contested-resource
+ * vote-state result.
  *
  * The FFI (`rs-sdk-ffi/src/contested_resource/queries/vote_state.rs`) emits:
  * ```
@@ -110,16 +144,16 @@ internal class DashSdkVotingSource(private val service: DashSdkService) : SdkVot
  *                | {"type":"WonByIdentity","identity_id":"<base58>"},  // only when decided
  *   "block_info": {"height":H,"core_height":C,"timestamp":T},          // with winner_info
  *   "contenders": [                                          // resultType has documents
- *     {"identity_id":"<base58>","vote_count":N,"document":"<hex>"|null}, …
+ *     {"identity_id":"<base58>","vote_count":N,"document":"<hex>"|null,
+ *      "label":"<as typed>","created_at":<ms>}, …
  *   ]
  * }
  * ```
- * `document` is the contender's DPP bincode-serialized domain document —
- * byte-identical to what dashj's own `getVoteContenders` carries in
- * `ContenderWithSerializedDocument.serializedDocument`, because both stacks
- * surface rs-sdk's `ContenderWithSerializedDocument::serialized_document()`.
- * The routed callers keep deserializing it with dashj
- * (`platform.names.deserialize`), so no document synthesis is needed here.
+ * With result type 2 each contender carries `document` (its DPP bincode-serialized domain
+ * document, hex) and, decoded from it by the SDK, `label` and `created_at` (the document's
+ * `$createdAt` in milliseconds). The wallet reads the two decoded fields and never decodes the
+ * bytes itself, which would need the legacy library. A finished poll's stored record can have
+ * contenders without a document, and then without `label` and `created_at`.
  *
  * Everything here is pure JVM (dashj-platform model classes + Gson): no
  * native calls, no Android, so it is covered by host unit tests.
@@ -127,19 +161,24 @@ internal class DashSdkVotingSource(private val service: DashSdkService) : SdkVot
 object SdkVotingMapping {
 
     /**
-     * Map a vote-state payload to dashj [Contenders], or null if the JSON is
+     * Map a vote-state payload to [VoteContenders], or null if the JSON is
      * malformed. Ordinary reads skip invalid entries. Recovery requires a
      * complete, untruncated list before it can conclude an identity is absent.
+     *
+     * A contender whose document the SDK sent but did not decode (`document`
+     * without `label`) makes the whole result null: its request cannot be
+     * read, and the callers take a contender without a label for one whose
+     * poll has finished.
      *
      * The winner pair's [BlockInfo] is filled from `block_info` when present;
      * the epoch (not reported by the FFI) is a zero placeholder — no wallet
      * caller reads it (they read only the winner info: `isLocked`,
      * `isWinner`, `noWinner`).
      */
-    fun contendersFromVoteStateJson(json: String, requireComplete: Boolean = false): Contenders? {
+    fun contendersFromVoteStateJson(json: String, requireComplete: Boolean = false): VoteContenders? {
         val root = parseOrNull(json)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
 
-        val map = LinkedHashMap<Identifier, ContenderWithSerializedDocument>()
+        val map = LinkedHashMap<Identifier, VoteContender>()
         val contendersElement = root.get("contenders")
         if (contendersElement != null && !contendersElement.isJsonArray) return null
         contendersElement?.asJsonArray?.forEach { element ->
@@ -151,14 +190,9 @@ object SdkVotingMapping {
                 return@forEach
             }
             val votes = obj.intOrNull("vote_count") ?: 0
-            val serializedDocument = obj.stringOrNull("document")?.let { hex ->
-                try {
-                    Converters.fromHex(hex)
-                } catch (e: Exception) {
-                    null
-                }
-            }
-            map[identifier] = ContenderWithSerializedDocument(identifier, serializedDocument, votes)
+            val label = obj.stringOrNull("label")
+            if (label == null && obj.stringOrNull("document") != null) return null
+            map[identifier] = VoteContender(identifier, votes, label, obj.longOrNull("created_at"))
         }
 
         val winner = winnerFromJson(root) ?: return null
@@ -169,7 +203,7 @@ object SdkVotingMapping {
             if (!winner.isPresent && rows >= RECOVERY_PAGE_LIMIT) return null
         }
 
-        return Contenders(
+        return VoteContenders(
             winner,
             map,
             root.intOrNull("abstain_vote_tally") ?: 0,
@@ -177,14 +211,14 @@ object SdkVotingMapping {
         )
     }
 
-    /** dashj's "no contest / query failed" value; also the SDK's empty result. */
-    fun emptyContenders(): Contenders = Contenders(Optional.empty(), mapOf(), 0, 0)
+    /** A name nobody contests: the SDK's answer when Platform has no contenders on record. */
+    fun emptyContenders(): VoteContenders = VoteContenders(Optional.empty(), mapOf(), 0, 0)
 
     /**
-     * `winner_info` → dashj winner pair. Absent = contest still in voting
-     * (Optional.empty). Returns null (outer null = malformed → dashj
-     * fallback) when present but unrecognizable, so a decided contest is
-     * never misreported as undecided.
+     * `winner_info` → winner pair. Absent = contest still in voting
+     * (Optional.empty). Returns null (outer null = malformed, so unknown)
+     * when present but unrecognizable, so a decided contest is never
+     * misreported as undecided.
      */
     private fun winnerFromJson(
         root: JsonObject
@@ -252,73 +286,75 @@ object SdkVotingMapping {
 }
 
 /**
- * Phase 3d facade: routes the wallet's contested-username vote-state reads
- * to the Dash Platform Kotlin SDK behind the SAME runtime flag as the Phase
- * 3c DPNS reads, [DashPayConfig.USE_KOTLIN_SDK_DPNS_READS] (default OFF).
+ * The wallet's contested-username vote-state reads, through the Dash Platform
+ * Kotlin SDK. There is no other route: the legacy dashj-platform read is gone,
+ * and these reads do not consult `DashPayConfig.USE_KOTLIN_SDK_DPNS_READS`.
  *
- * ## Contract (identical to [SdkUsernameQueries])
+ * ## Contract (the same as [SdkUsernameQueries])
  *
- * - Returns **null when the SDK path must not be used** — flag off, SDK
- *   bootstrap failure, native query failure, or malformed payload — and the
- *   call site runs its existing dashj-platform code unchanged.
- * - Flag off (the default) leaves the dashj path byte-for-byte intact.
- * - The flag is re-read per lookup; toggles take effect on the next call.
+ * - [getVoteContendersOrNull] returns **null when the answer is unknown**: the
+ *   SDK failed to start, the native query failed or ran past [timeoutMs], or
+ *   the payload was malformed. Null is never "nobody contests this name"; that
+ *   is [SdkVotingMapping.emptyContenders].
+ * - Each SDK round trip runs under [boundedSdkPlatformQuery] with [timeoutMs]
+ *   ([SDK_VOTE_STATE_READ_TIMEOUT_MS]), which covers the SDK's own failover to
+ *   another node.
  *
- * Routed call site: [de.schildbach.wallet.ui.dashpay.PlatformRepo.getVoteContenders]
- * — which serves `RequestUserNameViewModel.checkUsername`,
+ * Call site: [de.schildbach.wallet.ui.dashpay.PlatformRepo.getVoteContendersOrThrow]
+ * and its siblings, which serve `RequestUserNameViewModel.checkUsername`,
  * `PlatformSyncService.updateUsernameRequest(s)WithVotes` /
  * `checkUsernameVotingStatus`, `CreateIdentityService`, and
  * `RestoreIdentityWorker`.
  *
- * Query parity with dashj `Names.getVoteContenders(normalizedLabel)`: DPNS
- * contract, document type `domain`, index `parentNameAndLabel`, index values
- * `["dash", <normalizedLabel>]`, documents+tally, locked/abstaining included.
+ * The query: DPNS contract, document type `domain`, index
+ * `parentNameAndLabel`, index values `["dash", <normalizedLabel>]`,
+ * documents+tally, locked/abstaining included.
  */
 @Singleton
 class SdkVotingQueries internal constructor(
     private val source: SdkVotingSource,
-    private val dashPayConfig: DashPayConfig,
-    private val dpnsContractId: () -> Identifier?
+    private val dpnsContractId: () -> Identifier?,
+    private val timeoutMs: Long = SDK_VOTE_STATE_READ_TIMEOUT_MS
 ) {
     @Inject
     constructor(
         sdkService: DashSdkService,
-        dashPayConfig: DashPayConfig,
         systemContractIds: SystemContractIds
     ) : this(
         source = DashSdkVotingSource(sdkService),
-        dashPayConfig = dashPayConfig,
         dpnsContractId = { systemContractIds.contractId(SystemContractIds.DPNS) }
     )
 
     /**
-     * SDK-path replacement for `platform.names.getVoteContenders(normalized)`
-     * — the exact value shape of `PlatformRepo.getVoteContenders`.
+     * The vote state of [username].
      *
-     * @return mapped [Contenders]; [SdkVotingMapping.emptyContenders] when
-     *   the SDK definitively reported no contenders (dashj parity: an
-     *   uncontested name yields an empty contender map); or **null** when
-     *   the caller must fall back to dashj.
+     * @return the mapped [VoteContenders]; [SdkVotingMapping.emptyContenders]
+     *   when the SDK definitively reported no contenders (an uncontested name);
+     *   or **null** when the answer is unknown.
      *
      * Blocking by design: the caller is a non-suspend repository method
-     * already invoked on background threads, where the dashj path performs
-     * blocking network I/O of its own.
+     * already invoked on background threads.
      */
-    fun getVoteContendersOrNull(username: String): Contenders? = try {
-        runBlocking { if (isEnabled()) voteContenders(username) else null }
+    fun getVoteContendersOrNull(username: String): VoteContenders? = try {
+        runBlocking { voteContenders(username) }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
-        log.warn("SDK vote-state query failed; falling back to dashj for getVoteContenders", t)
+        log.warn("SDK vote-state query failed; the vote state of the name is unknown", t)
         null
     }
 
-    internal suspend fun recoveryContenders(username: String): Contenders =
-        checkNotNull(voteContenders(username, requireComplete = true)) { "Devnet vote state unavailable" }
+    /**
+     * The vote state of [username] for a decision about whether an identity is one of its
+     * contenders. Throws when it cannot be read, and when the page Platform returned for an open
+     * poll is full and so may not hold every contender: this call cannot ask for the rest.
+     */
+    internal suspend fun recoveryContenders(username: String): VoteContenders =
+        checkNotNull(voteContenders(username, requireComplete = true)) { "Vote state unavailable or incomplete" }
 
     /** The FFI returns NoData for a proved empty index and currently exposes no page cursor. */
     internal suspend fun recoveryContestedNames(): List<String> {
         val contract = checkNotNull(dpnsContractId()).toString()
-        val response = checkNotNull(boundedSdkPlatformQuery("voting.contestedResources") {
+        val response = checkNotNull(boundedSdkPlatformQuery("voting.contestedResources", timeoutMs) {
             source.contestedNames(contract, RECOVERY_PAGE_LIMIT)
         }) { "Devnet contested-name lookup timed out" }
         val json = response.orElse(null) ?: return emptyList()
@@ -331,18 +367,16 @@ class SdkVotingQueries internal constructor(
         }
     }
 
-    private suspend fun voteContenders(username: String, requireComplete: Boolean = false): Contenders? {
+    private suspend fun voteContenders(username: String, requireComplete: Boolean = false): VoteContenders? {
         val contractId = dpnsContractId()
         if (contractId == null) {
-            log.warn("DPNS contract id unavailable; falling back to dashj")
+            log.warn("DPNS contract id unavailable")
             return null
         }
         val normalized = DpnsNames.normalizeLabel(username)
-        // Bounded: a DAPI node with an expired TLS cert makes this round trip
-        // cost ~1.8 min before the dashj fallback below can answer in ~0.5 s.
-        // A timeout returns null here, which is the SAME "fall back to dashj"
-        // signal every other failure in this class produces.
-        val payload = boundedSdkPlatformQuery("voting.contestedResourceVoteState") {
+        // Bounded, so a hung native call cannot stall the caller without limit. A
+        // timeout returns null here: unknown, like every other failure in this class.
+        val payload = boundedSdkPlatformQuery("voting.contestedResourceVoteState", timeoutMs) {
             source.contestedResourceVoteState(
                 contractId = contractId.toString(),
                 documentTypeName = DOCUMENT_TYPE,
@@ -353,21 +387,13 @@ class SdkVotingQueries internal constructor(
                 count = if (requireComplete) RECOVERY_PAGE_LIMIT else 0
             )
         } ?: return null
-        // The SDK's own null still means "definitively no contenders" (dashj
-        // parity), untouched by the budget.
+        // The SDK's own null means "definitively no contenders", untouched by the budget.
         val json = payload.orElse(null) ?: return SdkVotingMapping.emptyContenders()
         val contenders = SdkVotingMapping.contendersFromVoteStateJson(json, requireComplete)
         if (contenders == null) {
             log.warn("SDK vote-state response is malformed or incomplete")
         }
         return contenders
-    }
-
-    private suspend fun isEnabled(): Boolean = try {
-        dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) == true
-    } catch (e: Exception) {
-        log.warn("failed to read USE_KOTLIN_SDK_DPNS_READS; keeping dashj path", e)
-        false
     }
 
     companion object {

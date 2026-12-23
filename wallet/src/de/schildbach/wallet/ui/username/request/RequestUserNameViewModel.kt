@@ -91,10 +91,8 @@ import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
-import kotlin.math.max
 
 /** What one tap on the request button submits, captured at the tap. */
 internal data class UsernameSubmission(val username: String?, val secondary: String?, val link: String?)
@@ -1484,18 +1482,10 @@ class RequestUserNameViewModel @Inject constructor(
                         finishedVote == null -> {
                             // no vote, or a vote that is still in progress
                             usernameContested = contenders.map.isNotEmpty()
-                            var maxApprovalVotes = 0
-                            firstCreatedAt = try {
-                                contenders.map.values.minOf { contender ->
-                                    val document = contender.serializedDocument?.let {
-                                        DomainDocument(platformRepo.platform.names.deserialize(it))
-                                    }
-                                    maxApprovalVotes = max(contender.votes, maxApprovalVotes)
-                                    document?.createdAt ?: -1
-                                }
-                            } catch (e: NoSuchElementException) {
-                                -1L
-                            }
+                            val maxApprovalVotes = contenders.map.values.maxOfOrNull { it.votes } ?: 0
+                            // The first request among all contenders, as creation and restore
+                            // count it; -1 when no contender's request carries a usable time.
+                            firstCreatedAt = contenders.earliestRequestTime() ?: -1L
 
                             // is the name blocked
                             firstCreatedAt == -1L && contenders.lockVoteTally > maxApprovalVotes

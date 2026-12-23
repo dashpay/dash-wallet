@@ -17,13 +17,10 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import io.mockk.coEvery
-import io.mockk.mockk
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -31,20 +28,22 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Optional
 
 /**
- * Host-JVM tests for the Phase 3d vote-state read facade: the SDK-JSON →
- * dashj [org.dashj.platform.dpp.voting.Contenders] mapping and the
- * flag/fallback orchestration. No native calls — the native query surface is
- * faked via [SdkVotingSource].
+ * Host-JVM tests for the vote-state read facade: the SDK-JSON →
+ * [VoteContenders] mapping and the facade's known / empty / unknown answers.
+ * The facade has no flag and no legacy route. No native calls — the native
+ * query surface is faked via [SdkVotingSource].
  *
  * Fixture JSON mirrors the shape produced by the SDK's FFI layer
  * (`rs-sdk-ffi/src/contested_resource/queries/vote_state.rs`):
  * `abstain_vote_tally`/`lock_vote_tally` numbers, `winner_info` as
  * `"NoWinner"`/`"Locked"`/`{"type":"WonByIdentity","identity_id":…}` with a
  * `block_info` object, and `contenders` entries of
- * `{"identity_id","vote_count","document"(hex)|null}`. An empty contest is
- * a null payload (FFI NoData), not empty JSON.
+ * `{"identity_id","vote_count","document"(hex)|null}` plus, decoded from the
+ * document by the SDK, `"label"` and `"created_at"`. An empty contest is a
+ * null payload (FFI NoData), not empty JSON.
  */
 class SdkVotingQueriesTest {
 
@@ -61,7 +60,8 @@ class SdkVotingQueriesTest {
               "abstain_vote_tally": 3,
               "lock_vote_tally": 5,
               "contenders": [
-                {"identity_id":"$identityId","vote_count":7,"document":"00ff10"},
+                {"identity_id":"$identityId","vote_count":7,"document":"00ff10",
+                 "label":"Alice","created_at":1760140800000},
                 {"identity_id":"$otherIdentityId","vote_count":2,"document":null}
               ]
             }
@@ -77,11 +77,15 @@ class SdkVotingQueriesTest {
 
         val first = contenders.map[Identifier.from(identityId)]!!
         assertEquals(7, first.votes)
-        assertArrayEquals(byteArrayOf(0x00, 0xff.toByte(), 0x10), first.serializedDocument)
+        // The label as the contender typed it and when the request was made, as the SDK decoded them.
+        assertEquals("Alice", first.label)
+        assertEquals(1760140800000L, first.createdAt)
 
         val second = contenders.map[Identifier.from(otherIdentityId)]!!
         assertEquals(2, second.votes)
-        assertNull(second.serializedDocument)
+        // No document on record for this contender: no label and no creation time.
+        assertNull(second.label)
+        assertNull(second.createdAt)
     }
 
     @Test
@@ -93,7 +97,7 @@ class SdkVotingQueriesTest {
               "winner_info": {"type":"WonByIdentity","identity_id":"$identityId"},
               "block_info": {"height":12345,"core_height":678,"timestamp":1700000000000},
               "contenders": [
-                {"identity_id":"$identityId","vote_count":9,"document":"aa"}
+                {"identity_id":"$identityId","vote_count":9,"document":"aa","label":"alice","created_at":1760140800000}
               ]
             }
         """.trimIndent()
@@ -120,7 +124,7 @@ class SdkVotingQueriesTest {
               "winner_info": "Locked",
               "block_info": {"height":1,"core_height":1,"timestamp":1},
               "contenders": [
-                {"identity_id":"$identityId","vote_count":4,"document":"bb"}
+                {"identity_id":"$identityId","vote_count":4,"document":"bb","label":"alice","created_at":1760140800000}
               ]
             }
         """.trimIndent()
@@ -165,8 +169,8 @@ class SdkVotingQueriesTest {
               "abstain_vote_tally": 0,
               "lock_vote_tally": 0,
               "contenders": [
-                {"identity_id":"$identityId","vote_count":1,"document":"cc"},
-                {"vote_count":9,"document":"dd"},
+                {"identity_id":"$identityId","vote_count":1,"document":"cc","label":"alice","created_at":1760140800000},
+                {"vote_count":9,"document":"dd","label":"alice","created_at":1760140800000},
                 {"identity_id":"not-a-valid-identifier###","vote_count":9},
                 "not-an-object"
               ]
@@ -248,9 +252,9 @@ class SdkVotingQueriesTest {
     }
 
     @Test
-    fun recoveryRequiresVerifiedIndexAndVoteStateEvenWithFlagOff() = runBlocking {
+    fun recoveryRequiresVerifiedIndexAndVoteState() = runBlocking {
         val source = FakeSource { """[{"id":"\\0xf0rd"}]""" }
-        val reads = queries(source, enabled = false)
+        val reads = queries(source)
         assertEquals(listOf("0xf0rd"), reads.recoveryContestedNames())
         source.result = { null }
         assertTrue(reads.recoveryContestedNames().isEmpty())
@@ -319,25 +323,59 @@ class SdkVotingQueriesTest {
         }
     }
 
-    private fun config(enabled: Boolean): DashPayConfig = mockk {
-        coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) } returns enabled
-    }
-
     private fun queries(
-        source: FakeSource,
-        enabled: Boolean = true,
-        contractId: Identifier? = Identifier.from(dpnsContractId)
-    ) = SdkVotingQueries(source, config(enabled), { contractId })
+        source: SdkVotingSource,
+        contractId: Identifier? = Identifier.from(dpnsContractId),
+        timeoutMs: Long = SDK_VOTE_STATE_READ_TIMEOUT_MS
+    ) = SdkVotingQueries(source, { contractId }, timeoutMs)
 
     @Test
-    fun flagOff_returnsNull_andNeverTouchesSdk() {
-        val source = FakeSource()
-        assertNull(queries(source, enabled = false).getVoteContendersOrNull("alice"))
-        assertEquals(0, source.calls)
+    fun aDocumentTheSdkDidNotDecode_makesTheVoteStateUnknown() {
+        // The contender's request is on record but its label could not be read. Mapping it as
+        // "no label" would make the callers treat the contender's poll as finished.
+        val undecoded = """{"contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee"}]}"""
+        assertNull(SdkVotingMapping.contendersFromVoteStateJson(undecoded))
+        assertNull(queries(FakeSource(result = { undecoded })).getVoteContendersOrNull("alice"))
     }
 
     @Test
-    fun missingContractId_returnsNull_forDashjFallback() {
+    fun aDocumentWithoutACreationTime_keepsItsLabel() {
+        val json = """{"contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee","label":"Alice"}]}"""
+        val contender = SdkVotingMapping.contendersFromVoteStateJson(json)!!.map[Identifier.from(identityId)]!!
+        assertEquals("Alice", contender.label)
+        assertNull(contender.createdAt)
+    }
+
+    @Test
+    fun aReadThatRunsPastItsBound_isUnknown_notUncontested() {
+        val hanging = object : SdkVotingSource {
+            override suspend fun contestedNames(contractId: String, count: Int): String? = awaitCancellation()
+            override suspend fun contestedResourceVoteState(
+                contractId: String,
+                documentTypeName: String,
+                indexName: String,
+                indexValuesJson: String,
+                resultType: Int,
+                allowIncludeLockedAndAbstaining: Boolean,
+                count: Int
+            ): String? = awaitCancellation()
+        }
+        val reads = queries(hanging, timeoutMs = 50)
+
+        // Null, never the empty result that means "nobody contests this name".
+        assertNull(reads.getVoteContendersOrNull("alice"))
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice") } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContestedNames() } }
+    }
+
+    @Test
+    fun theDefaultBound_isTheNoFallbackOne() {
+        assertEquals(SDK_IDENTITY_READ_TIMEOUT_MS, SDK_VOTE_STATE_READ_TIMEOUT_MS)
+        assertTrue(SDK_VOTE_STATE_READ_TIMEOUT_MS > SDK_PLATFORM_QUERY_TIMEOUT_MS)
+    }
+
+    @Test
+    fun missingContractId_returnsNull_asUnknown() {
         val source = FakeSource(result = { """{"contenders":[]}""" })
         assertNull(queries(source, contractId = null).getVoteContendersOrNull("alice"))
         assertEquals(0, source.calls)
@@ -348,7 +386,7 @@ class SdkVotingQueriesTest {
         val source = FakeSource(
             result = {
                 """{"abstain_vote_tally":0,"lock_vote_tally":2,
-                    "contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee"}]}"""
+                    "contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee","label":"alice","created_at":1760140800000}]}"""
             }
         )
 
@@ -383,11 +421,40 @@ class SdkVotingQueriesTest {
     }
 
     @Test
-    fun sdkFailure_returnsNull_forDashjFallback() {
+    fun sdkFailure_returnsNull_asUnknown() {
         val failing = FakeSource(result = { throw DashSdkError.NetworkError("no quorum") })
         assertNull(queries(failing).getVoteContendersOrNull("alice"))
 
         val malformed = FakeSource(result = { "garbage{" })
         assertNull(queries(malformed).getVoteContendersOrNull("alice"))
+    }
+
+    @Test
+    fun earliestRequestTime_isTheFirstRequestAmongAllContenders() {
+        fun contender(index: Int, createdAt: Long?) =
+            contenderId(index) to VoteContender(contenderId(index), votes = 0, label = "alice", createdAt = createdAt)
+
+        // The poll started with the first request, whoever made it: a later joiner's own
+        // request time is not when voting began.
+        val poll = VoteContenders(
+            Optional.empty(),
+            mapOf(contender(1, 2_000L), contender(2, 1_000L), contender(3, 3_000L)),
+            0,
+            0
+        )
+        assertEquals(1_000L, poll.earliestRequestTime())
+
+        // A missing or non-positive time never wins: it would read as the Unix epoch.
+        val partlyUnreadable = VoteContenders(
+            Optional.empty(),
+            mapOf(contender(1, null), contender(2, 0L), contender(3, 3_000L)),
+            0,
+            0
+        )
+        assertEquals(3_000L, partlyUnreadable.earliestRequestTime())
+
+        val noUsableTime = VoteContenders(Optional.empty(), mapOf(contender(1, null), contender(2, 0L)), 0, 0)
+        assertNull(noUsableTime.earliestRequestTime())
+        assertNull(SdkVotingMapping.emptyContenders().earliestRequestTime())
     }
 }

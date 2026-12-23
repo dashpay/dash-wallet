@@ -20,7 +20,6 @@ import android.os.HandlerThread
 import android.os.Process
 import android.text.format.DateUtils
 import com.google.common.base.Preconditions
-import com.google.common.base.Stopwatch
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
@@ -47,7 +46,9 @@ import de.schildbach.wallet.service.platform.PlatformService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.service.platform.sdk.SdkVotingMapping
 import de.schildbach.wallet.service.platform.sdk.SdkVotingQueries
+import de.schildbach.wallet.service.platform.sdk.VoteContenders
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.grpc.StatusRuntimeException
 import kotlinx.coroutines.*
@@ -79,7 +80,6 @@ import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.errors.concensus.basic.identity.InvalidInstantAssetLockProofException
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
-import org.dashj.platform.dpp.voting.Contenders
 import org.dashj.platform.sdk.platform.DomainDocument
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -215,44 +215,37 @@ class PlatformRepo @Inject constructor(
         if (identity.params is DevNetParams) sdkVotingQueries.recoveryContestedNames()
         else platform.names.getAllContestedNames()
 
-    internal suspend fun recoveryContenders(identity: BlockchainIdentity, name: String): Contenders =
-        if (identity.params is DevNetParams) sdkVotingQueries.recoveryContenders(name)
-        else getVoteContenders(name)
-
-    fun getVoteContenders(username: String): Contenders {
-        return getVoteContendersOrNull(username) ?: Contenders(Optional.empty(), mapOf(), 0, 0)
-    }
+    /**
+     * The vote state of [name] for a decision about whether an identity is one of its contenders:
+     * the recovery walks, and the ownership check before a name is registered. Throws when it
+     * cannot be read or may be incomplete, on every network. Taking either for "not a contender"
+     * would send the owner of a paid, pending request to pick another name, or pay for it again.
+     */
+    internal suspend fun recoveryContenders(name: String): VoteContenders =
+        sdkVotingQueries.recoveryContenders(name)
 
     /**
-     * Like [getVoteContenders], but returns null when the ballot could not be read instead of an
-     * empty result, which is indistinguishable from a name that has no vote at all.
+     * The vote state of [username], with a failed read collapsed into "no contenders". Only for a
+     * caller that does nothing on an empty result: one that would act on "nobody contests this
+     * name" must use [getVoteContendersOrNull] or [getVoteContendersOrThrow].
      */
-    fun getVoteContendersOrNull(username: String): Contenders? {
-        return try {
-            getVoteContendersOrThrow(username)
-        } catch (e: Exception) {
-            log.warn("getVoteContenders failed for {}", username, e)
-            null
-        }
-    }
+    fun getVoteContenders(username: String): VoteContenders =
+        getVoteContendersOrNull(username) ?: SdkVotingMapping.emptyContenders()
 
     /**
-     * [getVoteContenders] with failures PROPAGATED instead of collapsed
-     * into "no contenders" — for the availability check, which must fail
-     * CLOSED (an empty result and a failed read mean different things
-     * there: the latter must never enable the request button).
+     * The vote state of [username] through the Kotlin SDK, or null when it could not be read. Null
+     * is unknown: it is not an empty result, which is a name that has no vote at all.
      */
-    fun getVoteContendersOrThrow(username: String): Contenders {
-        // Phase 3d (docs/kotlin-sdk-migration-plan.md): Kotlin-SDK read path
-        // behind USE_KOTLIN_SDK_DPNS_READS (default off). Returns null when
-        // the flag is off or on ANY SDK-path failure, falling through to the
-        // unchanged dashj-platform path below.
-        sdkVotingQueries.getVoteContendersOrNull(username)?.let { return it }
-        val watch = Stopwatch.createStarted()
-        val contenders = platform.names.getVoteContenders(DpnsNames.normalizeLabel(username))
-        log.info("getVoteContenders took {}", watch)
-        return contenders
-    }
+    fun getVoteContendersOrNull(username: String): VoteContenders? =
+        sdkVotingQueries.getVoteContendersOrNull(username)
+
+    /**
+     * [getVoteContendersOrNull] with unknown THROWN, for the availability check and the
+     * re-registration guards, which must fail CLOSED: an empty result and a failed read mean
+     * different things there, and the latter must never enable the request.
+     */
+    fun getVoteContendersOrThrow(username: String): VoteContenders =
+        checkNotNull(getVoteContendersOrNull(username)) { "Vote state unavailable for $username" }
 
     /**
      * The DPNS labels [userId] owns, through the same Kotlin SDK lookup the profile refresh uses.

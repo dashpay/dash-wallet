@@ -75,7 +75,6 @@ import org.dashj.platform.dpp.errors.concensus.ConcensusException
 import org.dashj.platform.dpp.errors.concensus.basic.identity.IdentityAssetLockTransactionOutPointAlreadyExistsException
 import org.dashj.platform.dpp.errors.concensus.basic.identity.InvalidInstantAssetLockProofSignatureException
 import org.dashj.platform.dpp.identity.Identity
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
@@ -1429,16 +1428,16 @@ class CreateIdentityService : LifecycleService() {
                 val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier]
                     ?: error("${blockchainIdentityData.username} does not have ${blockchainIdentity.uniqueIdentifier} as a contender")
 
-                val document = DomainDocument(
-                    platformRepo.platform.names.deserialize(documentWithVotes.serializedDocument!!)
-                )
+                val requestCreatedAt = checkNotNull(documentWithVotes.createdAt) {
+                    "${blockchainIdentityData.username} has no readable request for ${blockchainIdentity.uniqueIdentifier}"
+                }
 
                 usernameRequestDao.insert(
                     UsernameRequest(
                         UsernameRequest.getRequestId(blockchainIdentity.uniqueIdString, blockchainIdentityData.username!!),
                         blockchainIdentityData.username!!,
                         DpnsNames.normalizeLabel(blockchainIdentityData.username!!),
-                        document.createdAt!!,
+                        requestCreatedAt,
                         blockchainIdentity.uniqueIdString,
                         blockchainIdentityData.verificationLink,
                         documentWithVotes.votes,
@@ -1449,11 +1448,9 @@ class CreateIdentityService : LifecycleService() {
 
                 val usernameInfo = blockchainIdentity.usernameStatuses[blockchainIdentity.currentUsername!!]!!
 
-                // determine when voting started by finding the minimum timestamp
-                val earliestCreatedAt = contenders.map.values.minOf {
-                    val document = platformRepo.platform.names.deserialize(documentWithVotes.serializedDocument!!)
-                    document.createdAt ?: 0
-                }
+                // The voting period began with the first request for the name, which may be
+                // another identity's: joining a poll late does not move when it ends.
+                val earliestCreatedAt = contenders.earliestRequestTime() ?: requestCreatedAt
 
                 usernameInfo.votingStartedAt = earliestCreatedAt
                 usernameInfo.requestStatus = LegacyUsernameRequestStatus.VOTING
@@ -1885,7 +1882,7 @@ class CreateIdentityService : LifecycleService() {
                         )
                         break
                     }
-                    val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
+                    val voteContenders = platformRepo.recoveryContenders(name)
                     val winner = voteContenders.winner
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -1916,12 +1913,14 @@ class CreateIdentityService : LifecycleService() {
                             var votingStartedAt = -1L
                             var label = name
                             if (winner.isEmpty) {
-                                val contestedDocument = DomainDocument(
-                                    platformRepo.platform.names.deserialize(documentWithVotes.serializedDocument!!)
-                                )
-                                blockchainIdentity.currentUsername = contestedDocument.label
-                                votingStartedAt = contestedDocument.createdAt!!
-                                label = contestedDocument.label
+                                val contestedLabel = checkNotNull(documentWithVotes.label) {
+                                    "$name is in voting but $identifier's request could not be read"
+                                }
+                                blockchainIdentity.currentUsername = contestedLabel
+                                votingStartedAt = checkNotNull(documentWithVotes.createdAt) {
+                                    "$name is in voting but $identifier's request has no creation time"
+                                }
+                                label = contestedLabel
                             }
                             // Devnets have no identity-verify contract in SystemContractIds.
                             val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
@@ -1957,11 +1956,9 @@ class CreateIdentityService : LifecycleService() {
                                 blockchainIdentity.usernameStatuses[blockchainIdentity.currentUsername!!] = usernameInfo
                             }
 
-                            // determine when voting started by finding the minimum timestamp
-                            val earliestCreatedAt = voteContenders.map.values.minOf {
-                                val document = documentWithVotes.serializedDocument?.let { platformRepo.platform.names.deserialize(it) }
-                                document?.createdAt ?: 0
-                            }
+                            // The voting period began with the first request for the name, which
+                            // may be another identity's.
+                            val earliestCreatedAt = voteContenders.earliestRequestTime() ?: 0
 
                             usernameInfo.votingStartedAt = earliestCreatedAt
                             usernameInfo.requestStatus = usernameRequestStatus

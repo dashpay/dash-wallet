@@ -31,6 +31,7 @@ import de.schildbach.wallet.service.platform.sdk.DashSdkService
 import de.schildbach.wallet.service.platform.sdk.SdkAssetLockFundingPreflight
 import de.schildbach.wallet.service.platform.sdk.SdkShieldedUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
+import de.schildbach.wallet.service.platform.sdk.SdkVotingMapping
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.service.platform.sdk.ShieldedUsernameCreationOutcome
@@ -40,12 +41,12 @@ import de.schildbach.wallet.livedata.Resource
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.ContenderWithSerializedDocument
-import org.dashj.platform.dpp.voting.Contenders
 import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
 import java.util.Optional
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import de.schildbach.wallet.service.platform.sdk.VoteContender
+import de.schildbach.wallet.service.platform.sdk.VoteContenders
 import de.schildbach.wallet.ui.dashpay.CreateIdentityService
 import de.schildbach.wallet.ui.dashpay.IdentityCreationStatusHolder
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
@@ -1330,12 +1331,7 @@ class RequestUserNameViewModelTest {
         val platformRepo = mockk<PlatformRepo>(relaxed = true) {
             every { getUsername("alice") } returns
                 Resource.error("DAPI timeout", null) andThen Resource.success(null)
-            every { getVoteContendersOrThrow("alice") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("alice") } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
 
@@ -1367,19 +1363,9 @@ class RequestUserNameViewModelTest {
                 aliceInFlight.await()
                 Resource.success(null)
             }
-            every { getVoteContendersOrThrow("alice") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("alice") } returns SdkVotingMapping.emptyContenders()
             every { getUsername("bob") } returns Resource.success(mockk<Document>())
-            every { getVoteContendersOrThrow("bob") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("bob") } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
 
@@ -1409,12 +1395,7 @@ class RequestUserNameViewModelTest {
                 inFlight.await()
                 Resource.success(null)
             }
-            every { getVoteContendersOrThrow("alice") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("alice") } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
 
@@ -1444,12 +1425,7 @@ class RequestUserNameViewModelTest {
                 Resource.error("DAPI timeout", null)
             }
             every { getUsername("bob") } returns Resource.success(null)
-            every { getVoteContendersOrThrow("bob") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("bob") } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
 
@@ -1494,19 +1470,9 @@ class RequestUserNameViewModelTest {
                     Resource.success(null)                // current: "free"
                 }
             }
-            every { getVoteContendersOrThrow("alice") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("alice") } returns SdkVotingMapping.emptyContenders()
             every { getUsername("bob") } returns Resource.success(null)
-            every { getVoteContendersOrThrow("bob") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("bob") } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
 
@@ -1557,12 +1523,7 @@ class RequestUserNameViewModelTest {
                 inFlight.await()
                 Resource.success(null)
             }
-            every { getVoteContendersOrThrow("alice") } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow("alice") } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
 
@@ -1599,12 +1560,7 @@ class RequestUserNameViewModelTest {
                 inFlight.await()
                 Resource.success(null)
             }
-            every { getVoteContendersOrThrow(any()) } returns mockk {
-                every { map } returns emptyMap()
-                every { lockVoteTally } returns 0
-                // no finished vote: the check reads the winner before the in-progress rule
-                every { winner } returns Optional.empty()
-            }
+            every { getVoteContendersOrThrow(any()) } returns SdkVotingMapping.emptyContenders()
         }
         val viewModel = viewModel(platformRepo)
 
@@ -2027,12 +1983,36 @@ class RequestUserNameViewModelTest {
         verify(exactly = 1, timeout = 5_000) { shieldedUsernameCreation.submit("alice2", null) }
     }
 
+    @Test
+    fun checkUsername_countsTheVotingPeriodFromTheFirstRequestWithAUsableTime() = runVmTest {
+        fun request(index: Int, createdAt: Long?): Pair<Identifier, VoteContender> {
+            val id = Identifier.from(ByteArray(32) { index.toByte() })
+            return id to VoteContender(id, votes = 0, label = CHECKED_NAME, createdAt = createdAt)
+        }
+
+        // One contender's request time is missing. It must not reset the period to "now":
+        // creation and restore count from the earliest request that has a time.
+        val partlyUnreadable = checkUsernameWith(
+            document = null,
+            contenders = contenders(map = mapOf(request(1, null), request(2, 5_000L), request(3, 4_000L)))
+        )
+        assertTrue(partlyUnreadable.usernameCheckSuccess)
+        assertEquals(4_000L, partlyUnreadable.votingPeriodStart)
+
+        // A zero time is not a time: it would show a result date in 1970.
+        val zeroTime = checkUsernameWith(
+            document = null,
+            contenders = contenders(map = mapOf(request(1, 0L), request(2, 5_000L)))
+        )
+        assertEquals(5_000L, zeroTime.votingPeriodStart)
+    }
+
     private companion object {
         const val CHECKED_NAME = "dashuser"
         val OTHER_IDENTITY: Identifier = Identifier.from(ByteArray(32) { 1 })
     }
 
-    private fun viewModelCheckingWith(document: Document?, contenders: Contenders): RequestUserNameViewModel {
+    private fun viewModelCheckingWith(document: Document?, contenders: VoteContenders): RequestUserNameViewModel {
         val platformRepo = mockk<PlatformRepo>(relaxed = true) {
             every { getUsername(CHECKED_NAME) } returns Resource.success(document)
             every { getVoteContendersOrThrow(CHECKED_NAME) } returns contenders
@@ -2040,7 +2020,7 @@ class RequestUserNameViewModelTest {
         return viewModel(platformRepo)
     }
 
-    private suspend fun checkUsernameWith(document: Document?, contenders: Contenders): RequestUserNameUIState {
+    private suspend fun checkUsernameWith(document: Document?, contenders: VoteContenders): RequestUserNameUIState {
         val viewModel = viewModelCheckingWith(document, contenders)
         viewModel.checkUsername(CHECKED_NAME)
         return viewModel.uiState.first { it.usernameCheckSuccess || it.usernameCheckFailed }
@@ -2048,20 +2028,17 @@ class RequestUserNameViewModelTest {
 
     private fun contenders(
         winner: ContestedDocumentVotePollWinnerInfo? = null,
-        map: Map<Identifier, ContenderWithSerializedDocument> = mapOf(),
+        map: Map<Identifier, VoteContender> = mapOf(),
         lockVoteTally: Int = 0
-    ): Contenders = Contenders(
+    ): VoteContenders = VoteContenders(
         Optional.ofNullable(winner?.let { Pair(it, mockk<BlockInfo>()) }),
         map,
         0,
         lockVoteTally
     )
 
-    private fun contender(votes: Int): ContenderWithSerializedDocument = mockk {
-        every { this@mockk.votes } returns votes
-        // no document, so the voting period start stays unknown and no deserializing is needed
-        every { serializedDocument } returns null
-    }
+    // no request document on record, so the voting period start stays unknown
+    private fun contender(votes: Int) = VoteContender(OTHER_IDENTITY, votes, label = null, createdAt = null)
 
     private fun finishedVote(isLocked: Boolean, noWinner: Boolean = false): ContestedDocumentVotePollWinnerInfo =
         mockk {

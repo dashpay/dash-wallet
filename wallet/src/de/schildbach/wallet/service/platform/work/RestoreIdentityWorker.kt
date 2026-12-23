@@ -51,7 +51,6 @@ import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
@@ -301,11 +300,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                 var voteStateFailure: Exception? = null
                 val contenderVerdict = if (contestedReregistrationCheckApplies(requestedLabel)) {
                     try {
-                        val contenders = if (blockchainIdentity.params is DevNetParams) {
-                            platformRepo.recoveryContenders(blockchainIdentity, requestedLabel!!)
-                        } else {
-                            platformRepo.getVoteContendersOrThrow(requestedLabel!!)
-                        }
+                        val contenders = platformRepo.recoveryContenders(requestedLabel!!)
                         isOwnIdentityAContender(contenders.map.keys, blockchainIdentity.uniqueIdentifier)
                     } catch (e: CancellationException) {
                         throw e
@@ -495,7 +490,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                         )
                         break
                     }
-                    val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
+                    val voteContenders = platformRepo.recoveryContenders(name)
                     val winner = voteContenders.winner
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -538,14 +533,11 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             // as the USERNAME pref, and leaving it normalized is what
                             // put the normalized form on the More-screen tile
                             // (observed live).
-                            documentWithVotes.serializedDocument?.let { serialized ->
-                                val contestedDocument = DomainDocument(
-                                    platformRepo.platform.names.deserialize(serialized)
-                                )
-                                label = contestedDocument.label
+                            documentWithVotes.label?.let { contestedLabel ->
+                                label = contestedLabel
                                 blockchainIdentity.currentUsername = label
                                 blockchainIdentity.primaryUsername = label
-                                votingStartedAt = contestedDocument.createdAt ?: -1L
+                                votingStartedAt = documentWithVotes.createdAt ?: -1L
                             }
                             // Devnets have no identity-verify contract in SystemContractIds.
                             val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
@@ -586,15 +578,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             // entry). Non-positive/missing timestamps must never win:
                             // a 0 here was persisted as votingPeriodStart and rendered
                             // as "Results on Dec 31, 1969" (observed live).
-                            val earliestCreatedAt = voteContenders.map.values
-                                .mapNotNull { contender ->
-                                    contender.serializedDocument
-                                        ?.let { platformRepo.platform.names.deserialize(it) }
-                                        ?.createdAt
-                                }
-                                .filter { createdAt -> createdAt > 0 }
-                                .minOrNull()
-                                ?: votingStartedAt
+                            val earliestCreatedAt = voteContenders.earliestRequestTime() ?: votingStartedAt
 
                             if (earliestCreatedAt > 0) {
                                 usernameInfo.votingStartedAt = earliestCreatedAt
@@ -660,7 +644,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             )
                             break
                         }
-                        val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
+                        val voteContenders = platformRepo.recoveryContenders(name)
                         val winner = voteContenders.winner
                         voteContenders.map.forEach { (identifier, documentWithVotes) ->
                             if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -699,14 +683,11 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                 // loop above: the index name is normalized; the user's
                                 // own document carries the typed display label, and
                                 // primaryUsername is what gets persisted as USERNAME.
-                                documentWithVotes.serializedDocument?.let { serialized ->
-                                    val contestedDocument = DomainDocument(
-                                        platformRepo.platform.names.deserialize(serialized)
-                                    )
-                                    label = contestedDocument.label
+                                documentWithVotes.label?.let { contestedLabel ->
+                                    label = contestedLabel
                                     blockchainIdentity.currentUsername = label
                                     blockchainIdentity.primaryUsername = label
-                                    votingStartedAt = contestedDocument.createdAt ?: -1L
+                                    votingStartedAt = documentWithVotes.createdAt ?: -1L
                                 }
                                 // Devnets have no identity-verify contract in SystemContractIds.
                                 val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
@@ -748,15 +729,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                 // non-positive/missing timestamps must never win — a 0
                                 // here was persisted as votingPeriodStart and rendered
                                 // as the Unix epoch.
-                                val earliestCreatedAt = voteContenders.map.values
-                                    .mapNotNull { contender ->
-                                        contender.serializedDocument
-                                            ?.let { platformRepo.platform.names.deserialize(it) }
-                                            ?.createdAt
-                                    }
-                                    .filter { createdAt -> createdAt > 0 }
-                                    .minOrNull()
-                                    ?: votingStartedAt
+                                val earliestCreatedAt = voteContenders.earliestRequestTime() ?: votingStartedAt
 
                                 if (earliestCreatedAt > 0) {
                                     usernameInfo.votingStartedAt = earliestCreatedAt
@@ -826,14 +799,13 @@ class RestoreIdentityWorker @AssistedInject constructor(
             // username" path (a genuine device restore of a name-less identity).
             if (blockchainIdentity.identity != null && blockchainIdentity.currentUsername == null) {
                 // ...unless the guard above already SAW this identity's contender document.
-                // Then the name exists and has been paid for, and the walks' failure to find
-                // it is a failed read: they call getVoteContenders, which collapses an
-                // exception into an empty map (PlatformRepo.kt:207), so a contender read that
-                // errors is indistinguishable there from a name with no contenders. Parking
-                // the identity on that evidence clears `restoring`, shows the name as
-                // unavailable and sends the user off to choose another one — discarding a
-                // contested name whose 0.2 DASH prefund is already spent. Defer instead, the
-                // way the registration paths do.
+                // Then the name exists and has been paid for, and the walks not finding it
+                // cannot mean it is absent: a vote state they cannot read throws, so they
+                // came up empty because the lists that drive them did not hold the name or a
+                // broad scan ran out of its time budget. Parking the identity on that
+                // evidence clears `restoring`, shows the name as unavailable and sends the
+                // user off to choose another one — discarding a contested name whose 0.2 DASH
+                // prefund is already spent. Defer instead, the way the registration paths do.
                 when (missingNameOutcome(confirmedOwnContender)) {
                     MissingNameOutcome.DEFER_CONFIRMED_CONTENDER ->
                         throw IllegalStateException(
@@ -1072,10 +1044,9 @@ internal enum class MissingNameOutcome {
  *
  * [confirmedOwnContender] is true once the re-registration guard has positively read this
  * identity's own contender document. After that, the recovery walks failing to find the name
- * cannot mean it is absent — they call `getVoteContenders`, which collapses an exception into
- * an empty map (`PlatformRepo.kt:207`), so a contender read that errors looks exactly like a
- * name with no contenders. The only honest reading is "could not read it back", which is
- * retryable.
+ * cannot mean it is absent. A vote state they cannot read throws, so they came up empty because
+ * the lists that drive them did not hold the name or a broad scan ran out of its time budget.
+ * The only honest reading is "could not read it back", which is retryable.
  *
  * Pure — host-testable.
  */
@@ -1089,7 +1060,7 @@ internal fun missingNameOutcome(confirmedOwnContender: Boolean): MissingNameOutc
 /**
  * The three-way guard decision, split out from the I/O so it is host-testable.
  *
- * [ownIdentityIsContender] is the answer from `getVoteContendersOrThrow`, or **null** when
+ * [ownIdentityIsContender] is the answer from `recoveryContenders`, or **null** when
  * that read failed. Null is the case that matters: the first version of this guard folded it
  * into `true` (skip), reasoning that a duplicate costs 0.2 DASH while deferring costs one
  * worker trigger. That is right about the duplicate and wrong about the deferral — skipping

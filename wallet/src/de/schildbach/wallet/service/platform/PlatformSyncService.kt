@@ -2681,6 +2681,7 @@ class PlatformSynchronizationService @Inject constructor(
             // val myIdentifier = platformRepo.blockchainIdentity.uniqueIdentifier
             val currentRequestList = usernameRequestDao.getAll().toMutableList()
             val currentUsernames = arrayListOf<String>()
+            val unreadablePolls = hashSetOf<String>()
             for (votePoll in votePolls) {
                 try {
                     val name :String? = when (votePoll) {
@@ -2691,19 +2692,26 @@ class PlatformSynchronizationService @Inject constructor(
                     }
 
                     name?.let { normalizedLabel ->
-                        val voteContender = platformRepo.getVoteContenders(normalizedLabel)
+                        // The poll is listed as open. That alone keeps the votes recorded for it
+                        // out of the pruning below: no read that fails further down, of the vote
+                        // state or of a contender's verification link, makes the poll over.
+                        currentUsernames.add(normalizedLabel)
+                        val voteContender = platformRepo.getVoteContendersOrNull(normalizedLabel)
+                        if (voteContender == null) {
+                            // The vote state could not be read. Unknown is not "this poll is
+                            // over": leave its stored requests as they are.
+                            unreadablePolls.add(normalizedLabel)
+                            return@let
+                        }
                         val votes = usernameVoteDao.getVotes(name)
 
                         voteContender.map.forEach { (identifier, contender) ->
 
                             if (voteContender.winner.isEmpty) {
-                                val contestedDocument = contender.serializedDocument?.let { serialized ->
-                                    DomainDocument(
-                                        platform.platform.names.deserialize(serialized)
-                                    )
-                                }
+                                // The label as the contender typed it; null when Platform holds no request document.
+                                val contestedLabel = contender.label
 
-                                if (contestedDocument != null) {
+                                if (contestedLabel != null) {
                                     // dashpay/platform#4088 (light way): the contender's
                                     // verification link via the Kotlin SDK's generic
                                     // document search behind USE_KOTLIN_SDK_DPNS_READS
@@ -2722,9 +2730,9 @@ class PlatformSynchronizationService @Inject constructor(
                                     val lastVote = votes.lastOrNull()
                                     val usernameRequest = UsernameRequest(
                                         requestId = requestId,
-                                        username = contestedDocument.label,
+                                        username = contestedLabel,
                                         normalizedLabel = name,
-                                        createdAt = contestedDocument.createdAt ?: -1L,
+                                        createdAt = contender.createdAt ?: -1L,
                                         identity = identifier.toString(),
                                         link = verificationUrl,
                                         votes = contender.votes,
@@ -2733,14 +2741,15 @@ class PlatformSynchronizationService @Inject constructor(
                                     )
                                     usernameRequestDao.insert(usernameRequest)
                                     currentRequestList.remove(usernameRequest)
-                                    currentUsernames.add(usernameRequest.normalizedLabel)
                                 } else {
-                                    // voting is complete
-                                    usernameRequestDao.remove(
-                                        UsernameRequest.getRequestId(identifier.toString(), name)
+                                    // No winner and no request document for this contender. A
+                                    // finished poll carries a winner, so this is not one: leave
+                                    // the stored request and the recorded votes as they are, as
+                                    // updateUsernameRequestWithVotes does.
+                                    log.warn(
+                                        "updateUsernameRequestsWithVotes: {} has a contender without a request and no winner",
+                                        normalizedLabel
                                     )
-                                    // remove related votes
-                                    usernameVoteDao.remove(name)
                                 }
                             } else {
                                 // there is a winner
@@ -2757,16 +2766,21 @@ class PlatformSynchronizationService @Inject constructor(
                 }
             }
 
-            // check the remaining items to ensure voting has ended
-            currentRequestList.forEach { request ->
-                val voteContender = platformRepo.getVoteContenders(request.normalizedLabel)
-                if (voteContender.winner.isPresent) {
-                    // remove request
-                    usernameRequestDao.remove(request.requestId)
-                    // remove related votes
-                    usernameVoteDao.remove(request.normalizedLabel)
+            // check the remaining items to ensure voting has ended. The vote state is read once
+            // per name, not once per stored request, and a name whose vote state could not be
+            // read above is not asked again in this pass: each failed read can take the full
+            // read timeout.
+            currentRequestList
+                .filterNot { request -> request.normalizedLabel in unreadablePolls }
+                .groupBy { request -> request.normalizedLabel }
+                .forEach { (normalizedLabel, requests) ->
+                    val voteContender = platformRepo.getVoteContenders(normalizedLabel)
+                    if (voteContender.winner.isPresent) {
+                        requests.forEach { request -> usernameRequestDao.remove(request.requestId) }
+                        // remove related votes
+                        usernameVoteDao.remove(normalizedLabel)
+                    }
                 }
-            }
             // check votes and remove those from previous vote polls
             usernameVoteDao.getAllVotes().forEach { vote ->
                 if (!currentUsernames.contains(vote.username)) {
@@ -2788,15 +2802,12 @@ class PlatformSynchronizationService @Inject constructor(
             val voteContender = platformRepo.getVoteContenders(name)
 
             voteContender.map.forEach { (identifier, contender) ->
-                val contestedDocument = contender.serializedDocument?.let { serialized ->
-                    DomainDocument(
-                        platform.platform.names.deserialize(serialized)
-                    )
-                }
+                // The label as the contender typed it; null when Platform holds no request document.
+                val contestedLabel = contender.label
                 val hasWinner = voteContender.winner.isPresent
 
                 if (!hasWinner) {
-                    if (contestedDocument != null) {
+                    if (contestedLabel != null) {
                         // dashpay/platform#4088 (light way): same routing as
                         // updateUsernameRequestsWithVotes above — SDK first
                         // behind USE_KOTLIN_SDK_DPNS_READS, dashj fallback
@@ -2814,9 +2825,9 @@ class PlatformSynchronizationService @Inject constructor(
 
                         val usernameRequest = UsernameRequest(
                             requestId = requestId,
-                            username = contestedDocument.label,
+                            username = contestedLabel,
                             normalizedLabel = name,
-                            createdAt = contestedDocument.createdAt ?: -1L,
+                            createdAt = contender.createdAt ?: -1L,
                             identity = identifier.toString(),
                             link = verificationUrl,
                             votes = contender.votes,
