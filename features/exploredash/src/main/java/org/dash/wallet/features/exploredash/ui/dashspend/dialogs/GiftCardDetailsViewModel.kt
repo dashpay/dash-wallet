@@ -188,6 +188,7 @@ class GiftCardDetailsViewModel @Inject constructor(
         metadataProvider.observeTransactionMetadata(transactionId)
             .filterNotNull()
             .onEach { metadata ->
+                val providerFound = uiState.value.serviceName == null && metadata.service != null
                 _uiState.update { currentState ->
                     currentState.copy(
                         date = LocalDateTime.ofInstant(
@@ -198,8 +199,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                         serviceName = metadata.service
                     )
                 }
-                // a restored card can arrive before its provider is known: once it is, check again
-                startPollingIfNeeded(uiState.value.giftCards, metadata.service)
+                // a restored card can arrive before its provider is known: once it is, check again. Only
+                // then: another change to the transaction's metadata must not restart polling that stopped
+                if (providerFound) {
+                    startPollingIfNeeded(uiState.value.giftCards, metadata.service)
+                }
             }
             .launchIn(viewModelScope)
 
@@ -774,8 +778,16 @@ class GiftCardDetailsViewModel @Inject constructor(
                         CardsRelayOrderLookupError.TEMPORARY -> {
                             log.warn("CardsRelay order lookup failed for now: {}", ex.message)
                             // kept, if nothing else is, so the sheet can say it is taking longer (and offer
-                            // support) when CardsRelay has not answered once in 30 seconds
-                            _uiState.update { if (it.error == null) it.copy(error = ex) else it }
+                            // support) when CardsRelay has not answered once in 30 seconds. A sign-in was read
+                            // for this lookup, so an account notice from an earlier poll, and its error, no
+                            // longer hold
+                            _uiState.update {
+                                it.copy(
+                                    error = if (it.accountRequired) ex else it.error ?: ex,
+                                    accountRequired = false,
+                                    notice = if (it.accountRequired) null else it.notice
+                                )
+                            }
                             return@withContext
                         }
                         // found by its transaction: CardsRelay answers 404 until it has recorded the payment

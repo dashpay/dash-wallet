@@ -46,6 +46,7 @@ import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.showsTimeoutErr
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -427,5 +428,71 @@ class GiftCardDetailsCardsRelayTest {
         assertEquals(null, state.status)
         assertFalse(state.pollingStopped)
         assertTrue(showsError(state, 60))
+    }
+
+    @Test
+    fun aLookupThatFailsForNow_afterTheSignInIsReadAgain_dropsTheOldSignInNotice() {
+        val unavailable = CTXSpendException(
+            "CardsRelay error 503 GET /gift-cards",
+            ServiceName.CardsRelay,
+            503,
+            """{"code":"SERVICE_UNAVAILABLE","message":"x"}"""
+        )
+        val cardsRelay = mock<CardsRelayRepository> {
+            // signed out on the first reads, then signed in while CardsRelay is down
+            onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
+            onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { getGiftCard(orderId) } doAnswer { throw unavailable }
+        }
+        val viewModel = viewModel(cardsRelay)
+        viewModel.init(txId)
+
+        viewModel.awaitState { it.accountRequired }
+        val state = viewModel.awaitState { !it.accountRequired }
+
+        assertEquals(null, state.notice)
+        assertSame(unavailable, state.error)
+        assertFalse(state.pollingStopped)
+        // so the sheet can say it is taking longer, and offer support
+        assertTrue(showsTimeoutError(state.copy(isTakingLonger = true), 60))
+    }
+
+    @Test
+    fun pollingStoppedForAnotherAccount_isNotRestartedByAMetadataChange() {
+        val notFound = CTXSpendException(
+            "CardsRelay error 404 GET /gift-cards/order-1",
+            ServiceName.CardsRelay,
+            404,
+            """{"code":"NOT_FOUND","message":"Order not found"}"""
+        )
+        var lookups = 0
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCard(orderId) } doAnswer {
+                lookups++
+                throw notFound
+            }
+        }
+        val metadata = MutableStateFlow<TransactionMetadata?>(mock { on { service } doReturn ServiceName.CardsRelay })
+        val viewModel = viewModel(cardsRelay, lateMetadata = metadata)
+        viewModel.init(txId)
+
+        // the order id is not this email's: polling stops
+        val stopped = viewModel.awaitState { it.accountRequired && it.pollingStopped }
+        assertEquals(R.string.gift_card_order_other_account, stopped.notice?.resourceId)
+        val lookupsWhenStopped = lookups
+
+        // the transaction's metadata changes (a new icon, say), with the provider it had
+        metadata.value = mock {
+            on { service } doReturn ServiceName.CardsRelay
+            on { timestamp } doReturn 1L
+        }
+        repeat(10) {
+            scheduler.advanceTimeBy(500.milliseconds)
+            scheduler.runCurrent()
+            Thread.sleep(10)
+        }
+
+        assertEquals(lookupsWhenStopped, lookups)
+        assertTrue(viewModel.uiState.value.pollingStopped)
     }
 }
