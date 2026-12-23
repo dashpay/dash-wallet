@@ -35,12 +35,18 @@ interface MerchantDao : BaseDao<Merchant> {
     // CardsRelay filter. Every CTX and PiggyCards entry in the explore data is active. With every
     // provider, a denomination type matches the merchant's own type or any active entry's, so
     // selecting more providers never hides a merchant.
+    // A merchant's discount (shown in the list and used to sort by discount) is its best active
+    // offer, so an inactive offer, which can't be bought, doesn't raise it. A merchant with no active
+    // offer keeps its best offer, as before. Every CTX and PiggyCards entry is active. Sorting by
+    // discount uses the same value, so a Dash merchant (no offers) ranks by its own discount, or 0.
+    // The list queries leave :excludeProvider (a provider that isn't available in the user's country, or
+    // empty) out of that discount, as the details do. The map and locations queries show no discount.
     // Sorting by distance is approximate - it's done using "flat-earth" Pythagorean formula.
     // It's good enough for our purposes, but if there is a need to display the distance
     // in UI it should be done using map APIs.
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type
         FROM merchant
         WHERE (:merchantId = '' OR merchantId = :merchantId)
             AND (:source = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE source = :source COLLATE NOCASE))
@@ -52,7 +58,7 @@ interface MerchantDao : BaseDao<Merchant> {
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
         LIMIT :limit
     """
     )
@@ -67,13 +73,14 @@ interface MerchantDao : BaseDao<Merchant> {
         sortOption: Int,
         anchorLat: Double,
         anchorLng: Double,
-        limit: Int
+        limit: Int,
+        excludeProvider: String = ""
     ): List<Merchant>
 
     @Transaction
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
         FROM merchant 
         WHERE type IN (:types)
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
@@ -88,7 +95,7 @@ interface MerchantDao : BaseDao<Merchant> {
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingGetByCoordinates(
@@ -102,7 +109,8 @@ interface MerchantDao : BaseDao<Merchant> {
         westLng: Double,
         sortOption: Int,
         anchorLat: Double,
-        anchorLng: Double
+        anchorLng: Double,
+        excludeProvider: String = ""
     ): PagingSource<Int, MerchantInfo>
 
     @Query(
@@ -133,7 +141,7 @@ interface MerchantDao : BaseDao<Merchant> {
     @Transaction
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
         FROM merchant
         JOIN merchant_fts ON merchant.id = merchant_fts.docid
         WHERE merchant_fts MATCH :query
@@ -150,7 +158,7 @@ interface MerchantDao : BaseDao<Merchant> {
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingSearchByCoordinates(
@@ -165,7 +173,8 @@ interface MerchantDao : BaseDao<Merchant> {
         westLng: Double,
         sortOption: Int,
         anchorLat: Double,
-        anchorLng: Double
+        anchorLng: Double,
+        excludeProvider: String = ""
     ): PagingSource<Int, MerchantInfo>
 
     @Query(
@@ -199,7 +208,7 @@ interface MerchantDao : BaseDao<Merchant> {
     @Transaction
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
         FROM merchant 
         WHERE (:territoryFilter = '' OR territory = :territoryFilter)
             AND (:paymentMethod = '' OR paymentMethod = :paymentMethod)
@@ -216,7 +225,7 @@ interface MerchantDao : BaseDao<Merchant> {
             END,
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingGetByTerritory(
@@ -229,7 +238,8 @@ interface MerchantDao : BaseDao<Merchant> {
         anchorLat: Double,
         anchorLng: Double,
         onlineOrder: Int,
-        physicalOrder: Int
+        physicalOrder: Int,
+        excludeProvider: String = ""
     ): PagingSource<Int, MerchantInfo>
 
     @Query(
@@ -254,7 +264,7 @@ interface MerchantDao : BaseDao<Merchant> {
     @Transaction
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
         FROM merchant
         JOIN merchant_fts ON merchant.id = merchant_fts.docid
         WHERE merchant_fts MATCH :query
@@ -273,7 +283,7 @@ interface MerchantDao : BaseDao<Merchant> {
             END,
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
-            CASE WHEN :sortOption = 2 THEN (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId) END DESC
+            CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingSearchByTerritory(
@@ -287,7 +297,8 @@ interface MerchantDao : BaseDao<Merchant> {
         anchorLat: Double,
         anchorLng: Double,
         onlineOrder: Int,
-        physicalOrder: Int
+        physicalOrder: Int,
+        excludeProvider: String = ""
     ): PagingSource<Int, MerchantInfo>
 
     @Query(
@@ -315,7 +326,7 @@ interface MerchantDao : BaseDao<Merchant> {
     @Transaction
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
         FROM merchant
         WHERE (:paymentMethod = '' OR paymentMethod = :paymentMethod)
             AND (:denomType = '' OR paymentMethod = 'dash' OR (:provider != '' AND merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND gift_card_providers.active = 1 AND denominationsType = :denomType)) OR (:provider = '' AND (denominationsType = :denomType OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE gift_card_providers.active = 1 AND gift_card_providers.denominationsType = :denomType))))
@@ -325,7 +336,7 @@ interface MerchantDao : BaseDao<Merchant> {
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY
             CASE WHEN :sortByDiscount = 0 THEN name END COLLATE NOCASE ASC,
-            CASE WHEN :sortByDiscount = 1 THEN (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId) END DESC
+            CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingGetGrouped(
@@ -335,7 +346,8 @@ interface MerchantDao : BaseDao<Merchant> {
         provider: String,
         sortByDiscount: Boolean,
         anchorLat: Double,
-        anchorLng: Double
+        anchorLng: Double,
+        excludeProvider: String = ""
     ): PagingSource<Int, MerchantInfo>
 
     @Query(
@@ -358,7 +370,7 @@ interface MerchantDao : BaseDao<Merchant> {
     @Transaction
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type, COUNT(*) AS physical_amount
         FROM merchant
         JOIN merchant_fts ON merchant.id = merchant_fts.docid
         WHERE merchant_fts MATCH :query
@@ -370,7 +382,7 @@ interface MerchantDao : BaseDao<Merchant> {
         HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY
             CASE WHEN :sortByDiscount = 0 THEN merchant.name END COLLATE NOCASE ASC,
-            CASE WHEN :sortByDiscount = 1 THEN (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId) END DESC
+            CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
     )
     fun pagingSearchGrouped(
@@ -381,7 +393,8 @@ interface MerchantDao : BaseDao<Merchant> {
         provider: String,
         sortByDiscount: Boolean,
         anchorLat: Double,
-        anchorLng: Double
+        anchorLng: Double,
+        excludeProvider: String = ""
     ): PagingSource<Int, MerchantInfo>
 
     @Query(
@@ -437,7 +450,7 @@ interface MerchantDao : BaseDao<Merchant> {
 
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type
         FROM merchant
         JOIN merchant_fts ON merchant.id = merchant_fts.docid
         WHERE merchant_fts MATCH :query
@@ -465,7 +478,7 @@ interface MerchantDao : BaseDao<Merchant> {
 
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type 
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type 
         FROM merchant 
         WHERE (:merchantId = '' OR merchantId = :merchantId)
             AND (:source = '' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE source = :source COLLATE NOCASE))
@@ -490,7 +503,7 @@ interface MerchantDao : BaseDao<Merchant> {
 
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type
         FROM merchant
         JOIN merchant_fts ON merchant.id = merchant_fts.docid
         WHERE merchant_fts MATCH :query
@@ -524,7 +537,7 @@ interface MerchantDao : BaseDao<Merchant> {
 
     @Query(
         """
-        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type FROM merchant where merchantId = :merchantId
+        SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type FROM merchant where merchantId = :merchantId
         """
     )
     suspend fun getMerchantById(merchantId: String): Merchant?

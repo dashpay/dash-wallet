@@ -29,8 +29,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.addCallback
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.animation.doOnEnd
@@ -158,9 +156,6 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
 
     private var lastSyncProgress: Resource<Double> = Resource.success(100.0)
 
-    // State variables for ItemDetails compose content
-    private var selectedProvider: GiftCardProviderType by mutableStateOf(GiftCardProviderType.CTX)
-
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
@@ -205,7 +200,9 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
             }
         }
 
-        dashSpendViewModel.observeDashSpendState(selectedProvider)
+        viewModel.selectedProvider.observe(viewLifecycleOwner) { provider ->
+            dashSpendViewModel.observeDashSpendState(provider)
+        }
 
         viewModel.isLocationEnabled.observe(viewLifecycleOwner) {
             val item = viewModel.selectedItem.value
@@ -467,8 +464,8 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
         )
     }
 
-    private fun openPurchaseGiftCardFragment() {
-        when (selectedProvider) {
+    private fun openPurchaseGiftCardFragment(provider: GiftCardProviderType) {
+        when (provider) {
             GiftCardProviderType.CTX -> safeNavigate(SearchFragmentDirections.searchToPurchaseGiftCardFragment())
             GiftCardProviderType.PiggyCards, GiftCardProviderType.CardsRelay -> safeNavigate(
                 SearchFragmentDirections.searchToPurchaseGiftCardFragmentV2()
@@ -570,8 +567,8 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
                 binding.toolbarTitle.text = item.name
 
                 if (item is Merchant && item.giftCardProviders.isNotEmpty()) {
-                    selectedProvider = GiftCardProviderType.fromProviderName(item.giftCardProviders.first().provider)
-                    dashSpendViewModel.observeDashSpendState(selectedProvider)
+                    // the sign-in state may have changed with the refresh
+                    dashSpendViewModel.observeDashSpendState(viewModel.selectedProvider.value)
                 }
             } else {
                 binding.toolbarTitle.text = getToolbarTitle()
@@ -1007,6 +1004,7 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
     private fun ItemDetailsComposable(item: SearchResult) {
         val state by dashSpendViewModel.dashSpendState.collectAsStateWithLifecycle()
         val currentItem by viewModel.selectedItem.collectAsStateWithLifecycle()
+        val selectedProvider by viewModel.selectedProvider.collectAsStateWithLifecycle()
 
         currentItem?.let {
             ItemDetails(
@@ -1015,8 +1013,7 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
                 userEmail = state.email,
                 selectedProvider = selectedProvider,
                 onProviderSelected = { provider ->
-                    selectedProvider = GiftCardProviderType.fromProviderName(provider.provider)
-                    dashSpendViewModel.observeDashSpendState(selectedProvider)
+                    viewModel.selectProvider(GiftCardProviderType.fromProviderName(provider.provider))
                 },
                 onSendDashClicked = { isPayingWithDash ->
                     if (isPayingWithDash) {
@@ -1056,11 +1053,18 @@ class SearchFragment : Fragment(R.layout.fragment_search) {
                     // View-scoped: isUserSignedInService() can hit the network to refresh an
                     // expired token, and showLoginDialog() then needs requireActivity().
                     viewLifecycleOwner.lifecycleScope.launch {
-                        dashSpendViewModel.selectedProvider = selectedProvider
-                        if (!dashSpendViewModel.isUserSignedInService(selectedProvider)) {
-                            showLoginDialog(selectedProvider)
+                        val merchantId = (viewModel.selectedItem.value as? Merchant)?.merchantId
+                        val provider = viewModel.selectedProvider.value
+                        val isSignedIn = dashSpendViewModel.isUserSignedInService(provider)
+                        // A refresh can replace the provider meanwhile: don't buy from one that is no
+                        // longer the one shown.
+                        if (!viewModel.isSelected(merchantId, provider)) return@launch
+
+                        dashSpendViewModel.selectedProvider = provider
+                        if (!isSignedIn) {
+                            showLoginDialog(provider)
                         } else {
-                            openPurchaseGiftCardFragment() // TODO: service
+                            openPurchaseGiftCardFragment(provider) // TODO: service
                         }
                     }
                 },
