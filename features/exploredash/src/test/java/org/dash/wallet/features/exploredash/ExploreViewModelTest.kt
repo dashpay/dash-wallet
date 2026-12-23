@@ -1192,6 +1192,23 @@ class ExploreViewModelTest {
     }
 
     @Test
+    fun pendingBuy_isNoLongerSelected_whenARefreshLeavesNoActiveProvider() = runBlocking {
+        val viewModel = viewModelIn(
+            "US",
+            mockDataSource { onBlocking { getGiftCardProvidersFor(any()) } doReturn listOf(cardsRelayOffer) }
+        )
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+        assertEquals(true, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
+
+        // the only offer goes inactive: the selection stays on it, but it cannot be bought from
+        val opened = viewModel.selectedItem.value as Merchant
+        viewModel.updateSelectedItem(opened.deepCopy(giftCardProviders = listOf(cardsRelayOffer.copy(active = false))))
+
+        assertEquals(GiftCardProviderType.CardsRelay, viewModel.selectedProvider.value)
+        assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
+    }
+
+    @Test
     fun pendingBuy_isNoLongerSelected_onceTheUserLeftTheDetails() = runBlocking {
         val viewModel = detailsViewModel()
         viewModel.openMerchantDetails(Merchant(merchantId = "m"))
