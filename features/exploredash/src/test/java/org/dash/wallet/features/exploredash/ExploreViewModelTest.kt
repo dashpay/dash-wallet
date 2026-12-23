@@ -1163,4 +1163,17 @@ class ExploreViewModelTest {
         viewModel.openSearchResults()
         assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
     }
+
+    @Test
+    fun pendingBuy_isNoLongerSelected_onceTheUserLeftTheDetails() = runBlocking {
+        val viewModel = detailsViewModel()
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+        assertEquals(true, viewModel.isSelected("m", GiftCardProviderType.CTX))
+
+        // back to the merchant's locations: the merchant and the provider stay selected
+        viewModel.backFromMerchantLocation()
+
+        assertEquals(ScreenState.MerchantLocations, viewModel.screenState.value)
+        assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CTX))
+    }
 }

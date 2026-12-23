@@ -734,9 +734,10 @@ class ExploreViewModel @Inject constructor(
         _selectedProvider.value = provider
     }
 
-    /** Whether the details still show [merchantId] with [provider] selected. */
+    /** Whether the details are open and still show [merchantId] with [provider] selected. */
     fun isSelected(merchantId: String?, provider: GiftCardProviderType): Boolean {
-        return (_selectedItem.value as? Merchant)?.merchantId == merchantId && _selectedProvider.value == provider
+        return (screenState.value == ScreenState.Details || screenState.value == ScreenState.DetailsGrouped) &&
+            (_selectedItem.value as? Merchant)?.merchantId == merchantId && _selectedProvider.value == provider
     }
 
     private fun applyProvider(provider: GiftCardProvider?) {
