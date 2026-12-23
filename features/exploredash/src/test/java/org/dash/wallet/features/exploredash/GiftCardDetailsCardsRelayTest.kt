@@ -24,6 +24,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.resetMain
@@ -75,8 +76,7 @@ class GiftCardDetailsCardsRelayTest {
 
     @After
     fun tearDown() {
-        viewModels.forEach { it.viewModelScope.cancel() }
-        Thread.sleep(100)
+        cancelAndAwait(viewModels.map { it.viewModelScope.coroutineContext.job }, scheduler)
         Dispatchers.resetMain()
     }
 
