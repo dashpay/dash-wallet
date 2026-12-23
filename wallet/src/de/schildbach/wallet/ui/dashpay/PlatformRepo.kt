@@ -48,6 +48,8 @@ import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkVotingMapping
 import de.schildbach.wallet.service.platform.sdk.SdkVotingQueries
+import de.schildbach.wallet.service.platform.sdk.VOTE_STATE_UNAVAILABLE
+import de.schildbach.wallet.service.platform.sdk.VoteContender
 import de.schildbach.wallet.service.platform.sdk.VoteContenders
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.grpc.StatusRuntimeException
@@ -88,6 +90,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
+
+/** One identity's [request] for a contested name, and the vote state ([contenders]) it is part of. */
+class OwnContestedRequest(val contenders: VoteContenders, val request: VoteContender)
 
 @Singleton
 class PlatformRepo @Inject constructor(
@@ -216,13 +221,14 @@ class PlatformRepo @Inject constructor(
         else platform.names.getAllContestedNames()
 
     /**
-     * The vote state of [name] for a decision about whether an identity is one of its contenders:
-     * the recovery walks, and the ownership check before a name is registered. Throws when it
-     * cannot be read or may be incomplete, on every network. Taking either for "not a contender"
-     * would send the owner of a paid, pending request to pick another name, or pay for it again.
+     * The vote state of [name] for deciding whether [identityId] is one of its contenders: the
+     * recovery walks, and the ownership check before a name is registered. Throws when that
+     * cannot be decided, on every network: the read failed, or it may be incomplete and does not
+     * hold [identityId]. Taking either for "not a contender" would send the owner of a paid,
+     * pending request to pick another name, or pay for it again.
      */
-    internal suspend fun recoveryContenders(name: String): VoteContenders =
-        sdkVotingQueries.recoveryContenders(name)
+    internal suspend fun recoveryContenders(name: String, identityId: Identifier): VoteContenders =
+        sdkVotingQueries.recoveryContenders(name, identityId)
 
     /**
      * The vote state of [username], with a failed read collapsed into "no contenders". Only for a
@@ -245,7 +251,28 @@ class PlatformRepo @Inject constructor(
      * different things there, and the latter must never enable the request.
      */
     fun getVoteContendersOrThrow(username: String): VoteContenders =
-        checkNotNull(getVoteContendersOrNull(username)) { "Vote state unavailable for $username" }
+        checkNotNull(getVoteContendersOrNull(username)) { "$VOTE_STATE_UNAVAILABLE for $username" }
+
+    /**
+     * The request [identityId] made for the contested [username], with the vote state it was read
+     * from, for recording a request right after it was registered. Whether the identity is one of
+     * the contenders is decided here, so this is the read made for that ([recoveryContenders]):
+     * it throws when the vote state cannot be read, and when the page Platform returned for an
+     * open poll is full, may not hold every contender and does not hold [identityId].
+     *
+     * The three failures must stay apart, because the retry screens read the message: the vote
+     * state is unknown (it starts with [VOTE_STATE_UNAVAILABLE], and the step is retried), the
+     * name has no contenders, or [identityId] is not one of them (for which the user is sent to
+     * pick another name).
+     */
+    suspend fun ownContestedRequestOrThrow(username: String, identityId: Identifier): OwnContestedRequest {
+        val contenders = recoveryContenders(username, identityId)
+        if (contenders.isEmpty()) {
+            error("$username not found because there are no contenders")
+        }
+        val request = contenders.map[identityId] ?: error("$username does not have $identityId as a contender")
+        return OwnContestedRequest(contenders, request)
+    }
 
     /**
      * The DPNS labels [userId] owns, through the same Kotlin SDK lookup the profile refresh uses.

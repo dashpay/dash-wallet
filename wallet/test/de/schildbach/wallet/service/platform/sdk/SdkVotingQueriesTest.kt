@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -258,16 +259,19 @@ class SdkVotingQueriesTest {
         assertEquals(listOf("0xf0rd"), reads.recoveryContestedNames())
         source.result = { null }
         assertTrue(reads.recoveryContestedNames().isEmpty())
-        assertTrue(reads.recoveryContenders("oxford").map.isEmpty())
+        assertTrue(reads.recoveryContenders("oxford", asker).map.isEmpty())
         assertEquals("""["dash","\\0xf0rd"]""", source.indexValuesJson)
         source.result = { """{"contenders":[{}]}""" }
-        assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
+        assertTrue(runCatching { reads.recoveryContenders("oxford", asker) }.isFailure)
         source.result = { error("unknown quorum") }
         assertTrue(runCatching { reads.recoveryContestedNames() }.isFailure)
-        assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
+        assertTrue(runCatching { reads.recoveryContenders("oxford", asker) }.isFailure)
     }
 
     private fun contenderId(index: Int) = Identifier.from(ByteArray(32) { index.toByte() })
+
+    /** The identity a recovery read asks about; none of the fixtures' contenders. */
+    private val asker = Identifier.from(ByteArray(32) { 0x7f })
 
     private fun voteState(size: Int, winnerJson: String? = null): String {
         val rows = (1..size).joinToString(",") { index ->
@@ -281,15 +285,65 @@ class SdkVotingQueriesTest {
     fun recoveryRejectsAFullActivePageEvenWhenEveryContenderIsValid() {
         val source = FakeSource { voteState(99) }
         val reads = queries(source)
-        assertEquals(99, runBlocking { reads.recoveryContenders("alice") }.map.size)
+        assertEquals(99, runBlocking { reads.recoveryContenders("alice", asker) }.map.size)
         assertEquals(100, source.count)
 
         source.result = { voteState(100) }
-        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice") } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice", asker) } }
         assertEquals(100, source.count)
         // The display path can still show the same 100 distinct, valid rows.
         assertEquals(100, reads.getVoteContendersOrNull("alice")!!.map.size)
         assertEquals(0, source.count)
+    }
+
+    /**
+     * A full page may be cut short, so it cannot say an identity is NOT a contender. It can say
+     * one IS: the identity is right there. Rejecting the page anyway kept an identity that
+     * contends for a name with a hundred or more requests from ever being recognised as a
+     * contender, so its name retry and its verification link could not complete.
+     */
+    @Test
+    fun aFullActivePage_answersForAnIdentityItHolds_andStaysUnknownForOneItDoesNot() {
+        val source = FakeSource { voteState(100) }
+        val reads = queries(source)
+
+        val held = contenderId(42)
+        val found = runBlocking { reads.recoveryContenders("alice", held) }
+        assertEquals(100, found.map.size)
+        assertTrue(found.map.containsKey(held))
+
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { reads.recoveryContenders("alice", contenderId(101)) }
+        }
+        assertTrue(failure.message.orEmpty().startsWith(VOTE_STATE_UNAVAILABLE))
+    }
+
+    /**
+     * The retry screens recognise an unreadable vote state by how its error begins. An SDK error
+     * that escaped with its own message ("NetworkError…") was not recognised, and the home tile
+     * asked the owner of a registered request for another name.
+     */
+    @Test
+    fun aRecoveryReadTheSdkFails_isReportedAsUnavailable_withTheCauseKept() {
+        val reads = queries(FakeSource { throw RuntimeException("NetworkError: unknown quorum") })
+
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { reads.recoveryContenders("alice", asker) }
+        }
+
+        assertTrue(failure.message, failure.message.orEmpty().startsWith(VOTE_STATE_UNAVAILABLE))
+        // The coroutine machinery may hand back a copy of the exception, so compare what it says.
+        assertTrue(failure.cause is RuntimeException)
+        assertEquals("NetworkError: unknown quorum", failure.cause?.message)
+    }
+
+    @Test
+    fun aCancelledRecoveryRead_staysACancellation() {
+        val reads = queries(FakeSource { throw CancellationException("stopped") })
+
+        assertThrows(CancellationException::class.java) {
+            runBlocking { reads.recoveryContenders("alice", asker) }
+        }
     }
 
     @Test
@@ -297,19 +351,19 @@ class SdkVotingQueriesTest {
         val winner = contenderId(101)
         val source = FakeSource { voteState(101, """{"type":"WonByIdentity","identity_id":"$winner"}""") }
         val reads = queries(source)
-        val completed = reads.recoveryContenders("alice")
+        val completed = reads.recoveryContenders("alice", asker)
         assertEquals(100, source.count)
         assertEquals(101, completed.map.size)
         assertTrue(completed.map.containsKey(winner))
         assertTrue(completed.winner.get().first.isWinner(winner))
 
         source.result = { voteState(100, "\"Locked\"") }
-        val locked = reads.recoveryContenders("alice")
+        val locked = reads.recoveryContenders("alice", asker)
         assertEquals(100, locked.map.size)
         assertTrue(locked.winner.get().first.isLocked)
 
         source.result = { voteState(100, "\"NoWinner\"") }
-        assertTrue(reads.recoveryContenders("alice").winner.get().first.noWinner)
+        assertTrue(reads.recoveryContenders("alice", asker).winner.get().first.noWinner)
     }
 
     @Test
@@ -318,7 +372,7 @@ class SdkVotingQueriesTest {
         for (extra in listOf("{}", row)) {
             val source = FakeSource { """{"winner_info":"Locked","contenders":[$row,$extra]}""" }
             assertThrows(IllegalStateException::class.java) {
-                runBlocking { queries(source).recoveryContenders("alice") }
+                runBlocking { queries(source).recoveryContenders("alice", asker) }
             }
         }
     }
@@ -364,7 +418,7 @@ class SdkVotingQueriesTest {
 
         // Null, never the empty result that means "nobody contests this name".
         assertNull(reads.getVoteContendersOrNull("alice"))
-        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice") } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice", asker) } }
         assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContestedNames() } }
     }
 

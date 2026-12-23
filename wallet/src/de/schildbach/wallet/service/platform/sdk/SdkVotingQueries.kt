@@ -37,6 +37,13 @@ import javax.inject.Singleton
 private const val RECOVERY_PAGE_LIMIT = 100
 
 /**
+ * How every error for a vote state that could not be read begins. The retry screens look for it
+ * in the stored error: nothing was learned about the name, so they retry and never ask the user
+ * for a different one.
+ */
+internal const val VOTE_STATE_UNAVAILABLE = "Vote state unavailable"
+
+/**
  * One contender for a contested name, as the Kotlin SDK reports it.
  *
  * [label] and [createdAt] come from the contender's own domain document, which the SDK decodes:
@@ -163,7 +170,10 @@ object SdkVotingMapping {
     /**
      * Map a vote-state payload to [VoteContenders], or null if the JSON is
      * malformed. Ordinary reads skip invalid entries. Recovery requires a
-     * complete, untruncated list before it can conclude an identity is absent.
+     * complete, untruncated list before it can conclude an identity is absent:
+     * with [requireComplete], a full page of an open poll is null, unless it
+     * holds [sufficientMember]. Finding that identity in the page answers the
+     * question the complete list was wanted for.
      *
      * A contender whose document the SDK sent but did not decode (`document`
      * without `label`) makes the whole result null: its request cannot be
@@ -175,7 +185,11 @@ object SdkVotingMapping {
      * caller reads it (they read only the winner info: `isLocked`,
      * `isWinner`, `noWinner`).
      */
-    fun contendersFromVoteStateJson(json: String, requireComplete: Boolean = false): VoteContenders? {
+    fun contendersFromVoteStateJson(
+        json: String,
+        requireComplete: Boolean = false,
+        sufficientMember: Identifier? = null
+    ): VoteContenders? {
         val root = parseOrNull(json)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
 
         val map = LinkedHashMap<Identifier, VoteContender>()
@@ -200,7 +214,10 @@ object SdkVotingMapping {
             val rows = contendersElement?.asJsonArray?.size() ?: return null
             if (rows != map.size) return null
             // The SDK pages active contests but returns a finalized poll's entire stored record.
-            if (!winner.isPresent && rows >= RECOVERY_PAGE_LIMIT) return null
+            // A full page may be cut short, which leaves "is not a contender" unknown. It
+            // cannot make "is a contender" wrong.
+            val mayBeCutShort = !winner.isPresent && rows >= RECOVERY_PAGE_LIMIT
+            if (mayBeCutShort && (sufficientMember == null || sufficientMember !in map)) return null
         }
 
         return VoteContenders(
@@ -344,12 +361,26 @@ class SdkVotingQueries internal constructor(
     }
 
     /**
-     * The vote state of [username] for a decision about whether an identity is one of its
-     * contenders. Throws when it cannot be read, and when the page Platform returned for an open
-     * poll is full and so may not hold every contender: this call cannot ask for the rest.
+     * The vote state of [username] for deciding whether [identityId] is one of its contenders.
+     *
+     * Throws an error that begins with [VOTE_STATE_UNAVAILABLE] whenever that cannot be decided:
+     * the read failed in any way (an SDK error is wrapped, so every caller and every retry screen
+     * sees the same kind of failure), or the page Platform returned for an open poll is full, may
+     * not hold every contender and does not hold [identityId]. This call cannot ask for the rest.
+     *
+     * A full page that does hold [identityId] is returned: the answer is yes. Its other
+     * contenders, and so its earliest request time, may then be partial.
      */
-    internal suspend fun recoveryContenders(username: String): VoteContenders =
-        checkNotNull(voteContenders(username, requireComplete = true)) { "Vote state unavailable or incomplete" }
+    internal suspend fun recoveryContenders(username: String, identityId: Identifier): VoteContenders {
+        val contenders = try {
+            voteContenders(username, requireComplete = true, sufficientMember = identityId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException("$VOTE_STATE_UNAVAILABLE: ${e.message}", e)
+        }
+        return checkNotNull(contenders) { "$VOTE_STATE_UNAVAILABLE or incomplete" }
+    }
 
     /** The FFI returns NoData for a proved empty index and currently exposes no page cursor. */
     internal suspend fun recoveryContestedNames(): List<String> {
@@ -367,7 +398,11 @@ class SdkVotingQueries internal constructor(
         }
     }
 
-    private suspend fun voteContenders(username: String, requireComplete: Boolean = false): VoteContenders? {
+    private suspend fun voteContenders(
+        username: String,
+        requireComplete: Boolean = false,
+        sufficientMember: Identifier? = null
+    ): VoteContenders? {
         val contractId = dpnsContractId()
         if (contractId == null) {
             log.warn("DPNS contract id unavailable")
@@ -389,7 +424,7 @@ class SdkVotingQueries internal constructor(
         } ?: return null
         // The SDK's own null means "definitively no contenders", untouched by the budget.
         val json = payload.orElse(null) ?: return SdkVotingMapping.emptyContenders()
-        val contenders = SdkVotingMapping.contendersFromVoteStateJson(json, requireComplete)
+        val contenders = SdkVotingMapping.contendersFromVoteStateJson(json, requireComplete, sufficientMember)
         if (contenders == null) {
             log.warn("SDK vote-state response is malformed or incomplete")
         }
