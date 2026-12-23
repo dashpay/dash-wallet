@@ -208,16 +208,14 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         // Held by the view model, so a dialog rebuilt after activity recreation starts out
         // knowing a purchase is outstanding instead of offering Confirm again.
         viewLifecycleOwner.lifecycleScope.launch {
-            var previousState: GiftCardSubmissionState? = null
             viewModel.submissionState.collect { state ->
-                val paymentEnded = previousState != null && previousState != GiftCardSubmissionState.IDLE &&
-                    state == GiftCardSubmissionState.IDLE
-                previousState = state
-                // A payment kept this confirmation open while the purchase screen could not read CardsRelay's
-                // details again, then failed: its amounts are from before that read, and purchaseGiftCard()
-                // would refuse Confirm. Close it, saying why, as the purchase screen does when the read fails.
-                if (paymentEnded && !viewModel.canOrderFromHeldDetails()) {
-                    log.warn("CardsRelay live details are not loaded after the payment ended: closing")
+                // Confirm would be offered, but purchaseGiftCard() would refuse it: CardsRelay's live details
+                // for this merchant are not loaded. A payment kept this confirmation open while the purchase
+                // screen could not read them again, then failed, possibly before this view (rebuilt with the
+                // activity) was watching, and that screen has closed since. Close it, saying why, as the
+                // purchase screen does when the read fails.
+                if (state == GiftCardSubmissionState.IDLE && !viewModel.canOrderFromHeldDetails()) {
+                    log.warn("CardsRelay live details are not loaded for this confirmation: closing")
                     Toast.makeText(
                         requireContext(),
                         getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
