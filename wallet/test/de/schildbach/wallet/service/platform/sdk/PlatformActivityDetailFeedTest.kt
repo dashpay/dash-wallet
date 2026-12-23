@@ -68,6 +68,7 @@ class PlatformActivityDetailFeedTest {
         every { it.observeShieldedActivityOrNotReady() } returns feed
         coEvery { it.counterpartyOwnership(any(), any()) } answers { ownership() }
         coEvery { it.ownShieldedDefaultAddress(any()) } returns ByteArray(43) { 9 }
+        coEvery { it.ownIdentityShieldedAddresses(any()) } returns emptyMap()
     }
 
     private fun PlatformActivityDetailState.statusRes() = (this as PlatformActivityDetailState.Shown).detail.statusRes
@@ -188,6 +189,30 @@ class PlatformActivityDetailFeedTest {
         }
         runCurrent()
         assertEquals(listOf<PlatformActivityDetailState>(PlatformActivityDetailState.Unavailable), receiptStates)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aPendingMoveIntoIdentityShielded_showsAsHistoryDoes_aFailedAddressReadRetries() = runTest {
+        val address = ByteArray(43) { 4 }
+        val send = entry(ShieldedActivityStatus.PENDING, kindTag = ShieldedActivityKindTag.SENT)
+            .copy(counterparty = address, spentNullifiers = ByteArray(32) { 8 }, memo = "savings")
+        val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot(walletA, listOf(send)))
+        var read: () -> Map<Int, ByteArray> = { throw ShieldedStoreReadException(IllegalStateException("busy")) }
+        val svc = service(feed).also { coEvery { it.ownIdentityShieldedAddresses(walletA) } answers { read() } }
+
+        val states = mutableListOf<PlatformActivityDetailState>()
+        launch { platformActivityDetailFeed(svc, rowId, readRetryDelayMs = 1_000L).collect { states += it } }
+        runCurrent()
+        assertTrue(states.isEmpty())
+        read = { mapOf(ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE to address) }
+        advanceTimeBy(1_001L)
+        runCurrent()
+        val detail = (states.last() as PlatformActivityDetailState.Shown).detail
+        assertEquals(R.string.transaction_row_internal_transfer, detail.titleRes)
+        assertEquals(R.string.transaction_row_status_pending, detail.statusRes)
+        assertEquals(R.string.username_pay_source_identity_shielded, detail.toBalanceRes)
+        assertEquals("savings", detail.memo)
         coroutineContext.cancelChildren()
     }
 

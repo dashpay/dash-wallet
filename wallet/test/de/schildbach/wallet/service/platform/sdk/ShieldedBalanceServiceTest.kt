@@ -516,6 +516,12 @@ class ShieldedBalanceServiceTest {
         /** The default address of each bound non-zero account, as the running SDK answers it. */
         val accountAddresses = java.util.concurrent.ConcurrentHashMap<Int, ByteArray>()
 
+        /** The identity accounts whose viewing key the SDK has stored; throws for a failed read. */
+        @Volatile
+        var storedIdentityAccounts: () -> List<Int> = { emptyList() }
+
+        override suspend fun storedIdentityShieldedAccounts(walletId: ByteArray): List<Int> = storedIdentityAccounts()
+
         /** When set, reading an account's default address throws it. */
         @Volatile
         var accountAddressFailure: Throwable? = null
@@ -2964,15 +2970,89 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
-    fun ownRegisteredIdentity_needsARegisteredIdentityOnly() {
-        val registered = de.schildbach.wallet.database.entity.IdentityCreationState.DONE.name
-        val justRegistered = de.schildbach.wallet.database.entity.IdentityCreationState.IDENTITY_REGISTERED.name
-        val registering = de.schildbach.wallet.database.entity.IdentityCreationState.IDENTITY_REGISTERING.name
-        assertEquals("id", ownRegisteredIdentity("id", registered))
-        assertEquals("id", ownRegisteredIdentity("id", justRegistered))
-        assertNull(ownRegisteredIdentity("id", registering))
-        assertNull(ownRegisteredIdentity(null, registered))
-        assertNull(ownRegisteredIdentity(" ", registered))
+    fun ownIdentityShieldedAddresses_areEveryStoredAccounts_oneNotReadableYetIsNoAnswer() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+        // No identity account: an answer, nothing to wait for.
+        assertTrue(service.ownIdentityShieldedAddresses(walletIdHex).isEmpty())
+
+        val first = ByteArray(43) { 7 }
+        val second = ByteArray(43) { 8 }
+        source.storedIdentityAccounts = { listOf(IDENTITY_ACCOUNT, IDENTITY_ACCOUNT + 3) }
+        source.accountAddresses[IDENTITY_ACCOUNT] = first
+        suspend fun failure() = runCatching { service.ownIdentityShieldedAddresses(walletIdHex) }.exceptionOrNull()
+        // One stored account is not bound yet: no answer, never "only the first is own".
+        assertTrue("${failure()}", failure() is ShieldedStoreReadException)
+
+        source.accountAddresses[IDENTITY_ACCOUNT + 3] = second
+        // Neither identity was proved in this session.
+        assertEquals(0, source.prepareAttempts.get())
+        val read = service.ownIdentityShieldedAddresses(walletIdHex)
+        assertEquals(setOf(IDENTITY_ACCOUNT, IDENTITY_ACCOUNT + 3), read.keys)
+        assertArrayEquals(first, read[IDENTITY_ACCOUNT])
+        assertArrayEquals(second, read[IDENTITY_ACCOUNT + 3])
+
+        source.accountAddressFailure = DashSdkError.PlatformWallet.ShieldedBalanceBusy("busy")
+        assertTrue("${failure()}", failure() is ShieldedStoreReadException)
+        source.accountAddressFailure = null
+        source.sdkRunning = false
+        assertTrue("${failure()}", failure() is ShieldedStoreReadException)
+        source.sdkRunning = true
+        source.storedIdentityAccounts = { throw java.io.IOException("disk") }
+        assertTrue("${failure()}", failure() is ShieldedStoreReadException)
+    }
+
+    /**
+     * A new session over what an earlier one stored: the identity's viewing key and a move into
+     * Identity Shielded, the identity not proved yet ([ShieldedIdentityBalance.Unverified]).
+     */
+    @Test
+    fun aMoveIntoIdentityShielded_staysAnInternalTransfer_inANewSession_beforeTheIdentityIsProved() = runBlocking {
+        val address = ByteArray(43) { 0x55 }
+        val source = readySource()
+        source.storedIdentityAccounts = { listOf(IDENTITY_ACCOUNT) }
+        source.accountAddresses[IDENTITY_ACCOUNT] = address
+        fun send(id: Int, status: Int, to: ByteArray) =
+            activity(
+                id, direction = 1, status = status, createdAtMs = 1_000L, spentNullifiers = ByteArray(32) { 8 },
+                counterparty = to
+            )
+        source.activityFlow.value = listOf(
+            send(1, 0, address),
+            send(2, 2, address),
+            send(3, 0, ByteArray(43) { 6 })
+        )
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        // Before the bind there is no snapshot: History writes nothing, so its rows stay.
+        assertNull(service.observeShieldedActivityOrNotReady().first())
+        assertTrue(service.ensureShieldedReady())
+        assertEquals(0, source.prepareAttempts.get())
+
+        // The sheet, over the real service.
+        suspend fun sheet(id: Int): PlatformActivityDetail {
+            val rowId = shieldedHistoryRowId(0, "%02x".format(id) + "00".repeat(31))
+            return (platformActivityDetailFeed(service, rowId).first() as PlatformActivityDetailState.Shown).detail
+        }
+        val internal = de.schildbach.wallet_test.R.string.transaction_row_internal_transfer
+        assertEquals(internal, sheet(1).titleRes)
+        assertEquals(de.schildbach.wallet_test.R.string.transaction_row_status_pending, sheet(1).statusRes)
+        assertEquals(internal, sheet(2).titleRes)
+        assertEquals(de.schildbach.wallet_test.R.string.transaction_row_status_failed, sheet(2).statusRes)
+        assertEquals(de.schildbach.wallet_test.R.string.transaction_details_amount_sent, sheet(3).titleRes)
+
+        // The History row sync, over the same service.
+        val written = io.mockk.slot<List<de.schildbach.wallet.database.entity.TxDisplayCacheEntry>>()
+        val dao = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao>()
+        coEvery { dao.replaceShieldedRows(capture(written), any(), any()) } returns true
+        val sync = ShieldedHistoryRowSync(
+            service, dao, de.schildbach.wallet.service.DisplayCacheRefreshBus(), { "res:$it" }, this,
+            kotlinx.coroutines.Dispatchers.IO, retryDelayMs = 10L
+        )
+        assertTrue(sync.applySnapshot(service.observeShieldedActivityOrNotReady().first()))
+        val sent = de.schildbach.wallet_test.R.string.transaction_row_status_sent
+        val titles = written.captured.sortedBy { it.rowId }.map { it.title }
+        assertEquals(listOf(internal, internal, sent).map { "res:$it" }, titles)
     }
 
     /**
@@ -7930,7 +8010,8 @@ class ShieldedBalanceServiceTest {
         kindTag: Int = 3,
         fee: Long = 0L,
         hasFee: Boolean = false,
-        accountIndex: Int = 0
+        accountIndex: Int = 0,
+        counterparty: ByteArray = ByteArray(0)
     ) = ShieldedActivityEntity(
         walletId = walletIdBytes,
         accountIndex = accountIndex,
@@ -7946,7 +8027,8 @@ class ShieldedBalanceServiceTest {
         createdAtMs = createdAtMs,
         memo = memo,
         noteCmxs = noteCmxs,
-        spentNullifiers = spentNullifiers
+        spentNullifiers = spentNullifiers,
+        counterparty = counterparty
     )
 
     private fun outgoing(cmx: ByteArray) = ShieldedOutgoingNoteEntity(

@@ -1100,6 +1100,14 @@ interface ShieldedSource {
         throw UnsupportedOperationException("account default addresses not supported by this source")
 
     /**
+     * The identity shielded accounts of [walletId] whose viewing key the SDK has stored
+     * (`shieldedDao().getViewingKeysByWallet`), proved in this session or not. Default throws, as
+     * [runningShieldedDefaultAddress].
+     */
+    suspend fun storedIdentityShieldedAccounts(walletId: ByteArray): List<Int> =
+        throw UnsupportedOperationException("stored identity accounts not supported by this source")
+
+    /**
      * Prove the shielded account of the wallet identity [identityId] for this session
      * (`prepareShieldedIdentityAddress`; idempotent, publishes nothing, moves no funds) and
      * return the account's raw 43-byte default address. Until it has run,
@@ -1471,6 +1479,11 @@ internal class DashSdkShieldedSource(
 
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
+
+    override suspend fun storedIdentityShieldedAccounts(walletId: ByteArray): List<Int> =
+        database().shieldedDao().getViewingKeysByWallet(walletId)
+            .map { it.accountIndex }
+            .filter(::isIdentityShieldedAccount)
 
     override suspend fun runningShieldedDefaultAddress(walletId: ByteArray, account: Int): ByteArray? =
         service.walletManagerOrNull()?.shieldedDefaultAddress(walletId, account)
@@ -4110,6 +4123,23 @@ class ShieldedBalanceServiceImpl internal constructor(
         }
         // A ready wallet has a bound address: unbound is not an answer either.
         return raw ?: throw ShieldedStoreReadException(IllegalStateException("shielded address unbound"))
+    }
+
+    override suspend fun ownIdentityShieldedAddresses(walletIdHex: String): Map<Int, ByteArray> {
+        val walletId = walletIdFromHex(walletIdHex) ?: return emptyMap()
+        return try {
+            withContext(Dispatchers.IO) {
+                source.storedIdentityShieldedAccounts(walletId).associateWith { account ->
+                    // The bind takes in every stored account, so unbound means not yet: no answer.
+                    checkNotNull(source.runningShieldedDefaultAddress(walletId, account)) {
+                        "identity shielded address unbound"
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw ShieldedStoreReadException(t)
+        }
     }
 
     override suspend fun shieldedReceiveAddress(): String? {

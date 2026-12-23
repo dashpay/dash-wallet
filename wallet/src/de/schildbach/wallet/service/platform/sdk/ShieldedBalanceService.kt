@@ -610,6 +610,20 @@ interface ShieldedBalanceService {
     suspend fun ownShieldedDefaultAddress(walletIdHex: String): ByteArray? = null
 
     /**
+     * The raw 43-byte default Orchard address of every identity shielded account (Identity
+     * Shielded) of [walletIdHex] whose viewing key the SDK has stored, by account index: the
+     * evidence that a send went to one ([ownShieldedAccountTransfers]). The SDK stores such a key
+     * only for an account it derived from this wallet's own seed, so each is the wallet's own
+     * whichever identity it belongs to, proved in this session or not: the answer does not change
+     * with a restart. Empty when the wallet has none. Address data: never log it. Reads off the
+     * main thread.
+     *
+     * @throws ShieldedStoreReadException when the read fails or a stored account's address is not
+     * readable yet — transient, never "not own".
+     */
+    suspend fun ownIdentityShieldedAddresses(walletIdHex: String): Map<Int, ByteArray> = emptyMap()
+
+    /**
      * Live [ShieldedSyncStatus] for the shielded runtime. Starts at
      * [ShieldedSyncStatus.NOT_READY] and stays there while the flag is off
      * (inert). After a successful [ensureShieldedReady] it reflects whether a

@@ -275,7 +275,10 @@ class SdkShieldedSpendPlanner internal constructor(
      * A withdrawal to Core. The SDK plans its gross amount, which the asset unlock's Core fee comes
      * out of, so an exact amount for the recipient is planned with that fee on top. A protocol
      * version that takes no Core fee would deliver the gross: the plan is then made again for the
-     * amount less what was over. Throws when the Core fee rate is unreadable: the plan is unknown.
+     * amount less what was over. There, a source that covers the amount but not the fee on top is
+     * refused too, before any plan says that no fee is taken: the amount alone is then planned
+     * once, and used only when it delivers exactly the amount; otherwise the shortfall stands.
+     * Throws when the Core fee rate is unreadable: the plan is unknown.
      */
     private suspend fun planWithdrawal(source: ShieldedPaySource, amount: ShieldedSpendAmount): PlannedShieldedSpend? {
         val coreFeePerByte = WithdrawalCoreFeeRate.duffsPerByte()
@@ -285,7 +288,19 @@ class SdkShieldedSpendPlanner internal constructor(
 
         if (amount !is ShieldedSpendAmount.Exact) return planGross(sdkAmountOf(amount))
         val gross = Math.addExact(amount.credits, withdrawalCoreFeeCredits())
-        val planned = planGross(SdkShieldedSpendAmount.Exact(gross)) ?: return null
+        val planned = try {
+            planGross(SdkShieldedSpendAmount.Exact(gross))
+        } catch (shortfall: Exception) {
+            if (shieldedSpendPlanFailureOf(shortfall) != ShieldedSpendPlan.InsufficientFunds) throw shortfall
+            val bare = try {
+                planGross(sdkAmountOf(amount))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw shortfall
+            }
+            return bare?.takeIf { it.plan.recipientAmount == amount.credits } ?: throw shortfall
+        } ?: return null
         val over = planned.plan.recipientAmount - amount.credits
         return if (over > 0 && over < gross) planGross(SdkShieldedSpendAmount.Exact(gross - over)) else planned
     }

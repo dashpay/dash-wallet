@@ -20,7 +20,6 @@ package de.schildbach.wallet.service.platform.sdk
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.data.WalletData
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
-import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.payments.FundingSelectionLock
 import org.dash.wallet.common.services.SendEngineNotSyncedException
 import de.schildbach.wallet.payments.SendNotSdkRoutableException
@@ -507,28 +506,11 @@ internal fun coreTypedPaymentFeeDuffs(allCoinsFeeDuffs: Long?): Long? =
 internal const val CORE_PAYMENT_DUST_LIMIT_DUFFS: Long = 546L
 
 /**
- * The user's registered identity id from the identity record ([id] and its creation [state]),
- * null when there is none yet; an unknown creation state throws (unknown, not "none").
- */
-internal fun ownRegisteredIdentity(id: String?, state: String?): String? {
-    val creation = IdentityCreationState.valueOf(state ?: IdentityCreationState.NONE.name)
-    return id?.takeIf { it.isNotBlank() && creation >= IdentityCreationState.IDENTITY_REGISTERED }
-}
-
-/**
- * [ownRegisteredIdentity] of the stored identity record, error-preserving: throws when it is
- * unreadable. The External Send's; the internal transfer uses [observeOwnRegisteredIdentityId].
- */
-internal suspend fun BlockchainIdentityConfig.ownIdentityIdOrThrow(): String? = ownRegisteredIdentity(
-    getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
-    getPreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
-)
-
-/**
  * The id of the user's registered identity from the stored identity record, live and
  * error-preserving: null when none is stored, and the flow throws while the record is unreadable
- * (unknown, not "no identity"). The identity a payment to the user's username pays (the Identity
- * Shielded balance, MO-1242).
+ * (unknown, not "no identity"). The one rule for whether the user has an identity: the External
+ * Send's and the internal transfer's Identity balance and submissions, and the identity a payment
+ * to the user's username pays (the Identity Shielded balance, MO-1242).
  *
  * The stored id alone decides, because it is only ever stored for an identity Platform returned
  * or confirmed. The creation state is a workflow position that is rewound after registration (a
@@ -637,7 +619,10 @@ internal interface ExternalSendSource {
     /** `USE_KOTLIN_SDK_SHIELDED`, error-preserving: throws when unreadable. */
     suspend fun shieldedEnabledOrThrow(): Boolean
 
-    /** The user's registered identity (base58), null when there is none; throws when unreadable. */
+    /**
+     * The user's registered identity (base58, [observeOwnRegisteredIdentityId]), null when there
+     * is none; throws when unreadable.
+     */
     suspend fun ownIdentityIdOrThrow(): String?
 
     /**
@@ -871,13 +856,11 @@ internal class DashSdkExternalSendSource(
 
     override suspend fun shieldedEnabledOrThrow(): Boolean = dashPayConfig.shieldedEnabledOrThrow()
 
-    override suspend fun ownIdentityIdOrThrow(): String? = identityConfig.ownIdentityIdOrThrow()
+    override suspend fun ownIdentityIdOrThrow(): String? = identityConfig.observeOwnRegisteredIdentityId().first()
 
     override fun observeOwnIdentityId(): Flow<Result<String?>> =
-        combine(
-            identityConfig.observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID),
-            identityConfig.observePreservingErrors(BlockchainIdentityConfig.CREATION_STATE)
-        ) { id, state -> Result.success(ownRegisteredIdentity(id, state)) }
+        identityConfig.observeOwnRegisteredIdentityId()
+            .map { Result.success(it) }
             .retryReadErrors(
                 Result.failure(IllegalStateException("identity record unreadable")),
                 onError = logReadRetry("identity record")

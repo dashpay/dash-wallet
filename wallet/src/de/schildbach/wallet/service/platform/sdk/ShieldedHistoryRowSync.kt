@@ -375,9 +375,16 @@ class ShieldedHistoryRowSync internal constructor(
         } else {
             null
         }
+        // Its identity accounts', when a send of Shielded's may pay one: a move into Identity
+        // Shielded is known by it until its receipt is recorded, and for good when it failed.
+        val identityShieldedAddresses = if (snapshot.entries.any(::mayPayIdentityShielded)) {
+            shieldedBalanceService.ownIdentityShieldedAddresses(snapshot.walletIdHex)
+        } else {
+            emptyMap()
+        }
         // The receiving half of a move between the wallet's own shielded accounts is no
         // restored own shield: it never consumes a lock another receipt may be the duplicate of.
-        val ownTransfers = ownShieldedAccountTransfers(snapshot.entries, ownShieldedAddress)
+        val ownTransfers = ownShieldedAccountTransfers(snapshot.entries, ownShieldedAddress, identityShieldedAddresses)
         val ownShieldDuplicates = ownShieldReceivedDuplicates(
             snapshot.entries.filter { ownTransfers[shieldedHistoryRowId(it.accountIndex, it.id)] == null },
             ownShieldNoteCredits,
@@ -393,7 +400,8 @@ class ShieldedHistoryRowSync internal constructor(
             noteValues,
             ownShieldedAddress,
             { entry -> firstSeen.datesByRowId[shieldedHistoryRowId(entry.accountIndex, entry.id)] },
-            { entry -> tipRecipientFor(entry, recipientsByAddress) }
+            { entry -> tipRecipientFor(entry, recipientsByAddress) },
+            identityShieldedAddresses
         )
         if (plan.skipped.isNotEmpty()) {
             // Counts only — never ids, amounts or memos.

@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -71,14 +72,16 @@ class DashSdkInternalTransferSourceTest {
         }
     }
     private val external = mockk<ExternalSendService> {
-        // The External Send's own predicate, which follows the creation workflow.
-        every { observeHasIdentity() } answers { flow { emit(ownRegisteredIdentity(config) != null) } }
+        every { observeHasIdentity() } answers { externalSource().observeOwnIdentityId().map { it.getOrThrow() != null } }
     }
     private val config by lazy {
         BlockchainIdentityConfig(ApplicationProvider.getApplicationContext(), mockk(relaxed = true), mockk(relaxed = true))
     }
 
-    private suspend fun ownRegisteredIdentity(config: BlockchainIdentityConfig) = config.ownIdentityIdOrThrow()
+    /** The External Send's production source, over the same identity record. */
+    private fun externalSource() = DashSdkExternalSendSource(
+        mockk(), mockk(), mockk(), mockk(), mockk(), mockk(), mockk(), mockk(), config, mockk(), mockk()
+    )
 
     private fun source() = DashSdkInternalTransferSource(mockk(), mockk(), shielded, mockk(), config, mockk())
 
@@ -134,7 +137,23 @@ class DashSdkInternalTransferSourceTest {
             config.updateCreationState(state, null)
             assertEquals("$state", true, service().observeHasIdentity().first())
             assertEquals("$state", identityId, source().ownIdentityIdOrThrow())
+            // The External Send, which the Identity balance and Identity -> Core / Platform go
+            // through, means the same identity: never offered and then unknown or refused.
+            assertEquals("$state", identityId, externalSource().ownIdentityIdOrThrow())
+            assertEquals("$state", Result.success(identityId), externalSource().observeOwnIdentityId().first())
         }
+    }
+
+    @Test
+    fun anUnreadableIdentityRecord_isUnknownToTheExternalSend_neverNoIdentity() = runBlocking {
+        val unreadable = mockk<BlockchainIdentityConfig> {
+            every { observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) } returns flow { throw IOException("disk") }
+        }
+        val external = DashSdkExternalSendSource(
+            mockk(), mockk(), mockk(), mockk(), mockk(), mockk(), mockk(), mockk(), unreadable, mockk(), mockk()
+        )
+        assertTrue(runCatching { external.ownIdentityIdOrThrow() }.exceptionOrNull() is IOException)
+        assertTrue(external.observeOwnIdentityId().first().isFailure)
     }
 
     @Test

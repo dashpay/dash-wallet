@@ -241,6 +241,69 @@ class SdkShieldedSpendPlannerTest {
         assertEquals(2_000L, plan.costCredits)
     }
 
+    /** As [plansEverything], but only what [balanceCredits] covers, as the SDK plans. */
+    private fun plansWhatItCanPay(balanceCredits: Long, takesCoreFee: Boolean) {
+        coEvery { service.planShieldedSpend(any(), any(), any(), any()) } coAnswers {
+            val gross = secondArg<SdkShieldedSpendAmount.Exact>().credits
+            val coreFee = if (takesCoreFee) withdrawalCoreFeeCredits() else 0L
+            if (gross + 2_000 > balanceCredits) {
+                throw DashSdkError.PlatformWallet.WalletOperation(
+                    "Insufficient shielded balance: available $balanceCredits, required ${gross + 2_000}"
+                )
+            }
+            if (gross <= coreFee) throw DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange("out of range")
+            PlannedShieldedSpend(
+                FIXTURE_WALLET_ID_HEX,
+                0,
+                sdkTransferPlan(
+                    feeCredits = 2_000, recipientCredits = gross - coreFee, totalDebitedCredits = gross + 2_000,
+                    kind = ShieldedSpendKind.Withdrawal, amount = gross, coreFeePerByte = arg<Int?>(3) ?: 0
+                )
+            )
+        }
+    }
+
+    private suspend fun planWithdrawal(credits: Long) =
+        planner.plan(ShieldedPaySource.SHIELDED, ShieldedSpendAmount.Exact(credits), ShieldedSpendKind.Withdrawal)
+
+    @Test
+    fun `without a Core fee, a balance that only covers the amount and the pool fee is enough`() = runBlocking {
+        useSdkWithdrawalCoreFeeRate()
+        plansWhatItCanPay(balanceCredits = 5_002_000, takesCoreFee = false)
+        val plan = planWithdrawal(5_000_000) as ShieldedSpendPlan.Planned
+        assertEquals(5_000_000L, plan.recipientCredits)
+        assertEquals(5_002_000L, plan.totalDebitedCredits)
+        // One credit more is a real shortfall.
+        assertEquals(ShieldedSpendPlan.InsufficientFunds, planWithdrawal(5_000_001))
+        // With room for the fee on top, still planned for exactly the amount.
+        plansWhatItCanPay(balanceCredits = 5_002_000 + withdrawalCoreFeeCredits(), takesCoreFee = false)
+        assertEquals(5_000_000L, (planWithdrawal(5_000_000) as ShieldedSpendPlan.Planned).totalDebitedCredits - 2_000)
+    }
+
+    @Test
+    fun `with a Core fee, a balance that does not cover it is insufficient, never a smaller payment`() = runBlocking {
+        useSdkWithdrawalCoreFeeRate()
+        val coreFee = withdrawalCoreFeeCredits()
+        val amount = coreFee * 2
+        for (balance in listOf(amount + 2_000, amount + coreFee + 1_999)) {
+            plansWhatItCanPay(balance, takesCoreFee = true)
+            assertEquals("$balance", ShieldedSpendPlan.InsufficientFunds, planWithdrawal(amount))
+        }
+        // The amount alone is refused for another reason: the shortfall is still the answer.
+        plansWhatItCanPay(balanceCredits = coreFee + 2_000, takesCoreFee = true)
+        assertEquals(ShieldedSpendPlan.InsufficientFunds, planWithdrawal(coreFee))
+        plansWhatItCanPay(amount + coreFee + 2_000, takesCoreFee = true)
+        assertEquals(amount, (planWithdrawal(amount) as ShieldedSpendPlan.Planned).recipientCredits)
+    }
+
+    @Test
+    fun `a withdrawal refused for another reason is not planned a second time`() = runBlocking {
+        useSdkWithdrawalCoreFeeRate()
+        refuses(DashSdkError.PlatformWallet.ShieldedBalanceBusy("busy"))
+        assertEquals(ShieldedSpendPlan.Failed, planWithdrawal(5_000_000))
+        coVerify(exactly = 1) { service.planShieldedSpend(any(), any(), any(), any()) }
+    }
+
     @Test
     fun `a withdrawal with the Core fee rate unreadable is a failure, never planned without it`() = runBlocking {
         plansEverything(feeCredits = 2_000, sweepCredits = 100_000_000)
