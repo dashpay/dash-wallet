@@ -84,6 +84,7 @@ import org.dash.wallet.common.util.Constants
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
+import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayOrderError
 import org.dash.wallet.features.exploredash.ui.dashspend.DashSpendViewModel
@@ -175,6 +176,67 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             return
         }
 
+        val order = orderTexts(merchant)
+        val breakdown = order.breakdownText
+
+        val breakdownLines = breakdown?.lineSequence()?.count() ?: 0
+        // Expand when there are multiple breakdown lines, or when the available height is too
+        // small to show everything without clipping the bottom action buttons. The effective
+        // content height grows with the user's font scale (and narrow screens wrap text taller),
+        // so the threshold is scaled by fontScale rather than compared to a fixed dp value.
+        val config = resources.configuration
+        val requiredHeightDp = SMALL_SCREEN_HEIGHT_DP * config.fontScale
+        val isShortScreen = config.screenHeightDp < requiredHeightDp
+        needsExpand = breakdownLines >= 2 || isShortScreen
+        if (needsExpand) {
+            view.updateLayoutParams { height = ViewGroup.LayoutParams.MATCH_PARENT }
+        }
+
+        _uiState.value = order.copy(
+            isLoading = false,
+            useExpandedLayout = needsExpand,
+            isNetworkAvailable = true
+        )
+
+        viewModel.isNetworkAvailable.observe(viewLifecycleOwner) { isNetworkAvailable ->
+            _uiState.update {
+                it.copy(isNetworkAvailable = isNetworkAvailable)
+            }
+        }
+
+        // Held by the view model, so a dialog rebuilt after activity recreation starts out
+        // knowing a purchase is outstanding instead of offering Confirm again.
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewModel.submissionState.collect { state ->
+                // Confirm is offered again: show the amounts as priced now. A dialog kept open
+                // through a payment that then failed would otherwise show the price from before
+                // the merchant's details were read again, while checkout prices the cart anew.
+                val order = viewModel.giftCardMerchant.value
+                    ?.takeIf { state == GiftCardSubmissionState.IDLE }
+                    ?.let { orderTexts(it) }
+                _uiState.update {
+                    it.copy(
+                        purchaseValueText = order?.purchaseValueText ?: it.purchaseValueText,
+                        giftCardTotalText = order?.giftCardTotalText ?: it.giftCardTotalText,
+                        discountText = order?.discountText ?: it.discountText,
+                        youPayText = order?.youPayText ?: it.youPayText,
+                        breakdownText = if (order != null) order.breakdownText else it.breakdownText,
+                        isLoading = state == GiftCardSubmissionState.IN_PROGRESS,
+                        submissionBlocked = state != GiftCardSubmissionState.IDLE
+                    )
+                }
+                // The restrictions showLoading() applies, for a dialog rebuilt while a purchase is
+                // under way too (review 4307041834): its own flow, which would lift them, ended
+                // with the previous view, so they follow the purchase state here.
+                val purchasing = state == GiftCardSubmissionState.IN_PROGRESS
+                dialog?.setCancelable(!purchasing)
+                dialog?.setCanceledOnTouchOutside(!purchasing)
+            }
+        }
+    }
+
+    /** The order's amounts as the cart and the merchant's details price them now. */
+    private fun orderTexts(merchant: Merchant): PurchaseConfirmUIState {
         val orderEntries = viewModel.giftCardOrderInfo.value.entries
         val orderTotalAmount = orderEntries.sumOf { it.key * it.value }
         // Compute a weighted savings fraction: sum each (denom * qty * (1 - per-denom discount))
@@ -217,20 +279,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
         // The price checkout checks against the ceiling, so the two never differ by a cent.
         val youPayText = currencyFormat.format(viewModel.cartPrice())
 
-        val breakdownLines = breakdown?.lineSequence()?.count() ?: 0
-        // Expand when there are multiple breakdown lines, or when the available height is too
-        // small to show everything without clipping the bottom action buttons. The effective
-        // content height grows with the user's font scale (and narrow screens wrap text taller),
-        // so the threshold is scaled by fontScale rather than compared to a fixed dp value.
-        val config = resources.configuration
-        val requiredHeightDp = SMALL_SCREEN_HEIGHT_DP * config.fontScale
-        val isShortScreen = config.screenHeightDp < requiredHeightDp
-        needsExpand = breakdownLines >= 2 || isShortScreen
-        if (needsExpand) {
-            view.updateLayoutParams { height = ViewGroup.LayoutParams.MATCH_PARENT }
-        }
-
-        _uiState.value = PurchaseConfirmUIState(
+        return PurchaseConfirmUIState(
             merchantName = merchant.name ?: "",
             merchantLogoUrl = merchant.logoLocation,
             purchaseValueText = currencyFormatNoSymbol.format(orderTotalAmount.toBigDecimal().toDouble()),
@@ -243,36 +292,8 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                 discountPrefix = ""
             ),
             youPayText = youPayText,
-            breakdownText = breakdown,
-            isLoading = false,
-            useExpandedLayout = needsExpand,
-            isNetworkAvailable = true
+            breakdownText = breakdown
         )
-
-        viewModel.isNetworkAvailable.observe(viewLifecycleOwner) { isNetworkAvailable ->
-            _uiState.update {
-                it.copy(isNetworkAvailable = isNetworkAvailable)
-            }
-        }
-
-        // Held by the view model, so a dialog rebuilt after activity recreation starts out
-        // knowing a purchase is outstanding instead of offering Confirm again.
-        viewLifecycleOwner.lifecycleScope.launch {
-            viewModel.submissionState.collect { state ->
-                _uiState.update {
-                    it.copy(
-                        isLoading = state == GiftCardSubmissionState.IN_PROGRESS,
-                        submissionBlocked = state != GiftCardSubmissionState.IDLE
-                    )
-                }
-                // The restrictions showLoading() applies, for a dialog rebuilt while a purchase is
-                // under way too (review 4307041834): its own flow, which would lift them, ended
-                // with the previous view, so they follow the purchase state here.
-                val purchasing = state == GiftCardSubmissionState.IN_PROGRESS
-                dialog?.setCancelable(!purchasing)
-                dialog?.setCanceledOnTouchOutside(!purchasing)
-            }
-        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -405,7 +426,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.isOutOfStock -> {
-                            val serviceName = if (ex.serviceName == ServiceName.CTXSpend) "CTX" else "PiggyCards"
+                            val serviceName = giftCardProviderName(ex.serviceName)
                             if (isAdded) {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
@@ -431,11 +452,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                             }
                         }
                         ex.errorCode == 500 -> {
-                            val serviceName = when (ex.serviceName) {
-                                ServiceName.CTXSpend -> "CTX"
-                                ServiceName.CardsRelay -> "CardsRelay"
-                                else -> "PiggyCards"
-                            }
+                            val serviceName = giftCardProviderName(ex.serviceName)
                             viewModel.logError(ex, "${ex.serviceName} returned error: Error 500")
                             if (isAdded) {
                                 AdaptiveDialog.create(
@@ -1090,4 +1107,11 @@ private fun PurchaseGiftCardConfirmExpandedPreview() {
             youPayText = "$247.00"
         )
     )
+}
+
+/** The provider's name as the purchase-failure dialogs and support emails show it. */
+internal fun giftCardProviderName(serviceName: String?): String = when (serviceName) {
+    ServiceName.CTXSpend -> "CTX"
+    ServiceName.CardsRelay -> "CardsRelay"
+    else -> "PiggyCards"
 }

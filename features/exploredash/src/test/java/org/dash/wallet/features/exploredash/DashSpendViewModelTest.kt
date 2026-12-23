@@ -49,6 +49,7 @@ import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.data.explore.MerchantDao
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendApi
+import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepositoryFactory
@@ -98,6 +99,12 @@ class DashSpendViewModelTest {
         sourceId = "piggycards-source"
     )
 
+    private val cachedCardsRelayRow = cachedCtxRow.copy(
+        id = 3,
+        provider = GiftCardProviderType.CardsRelay.name,
+        sourceId = "cardsrelay-source"
+    )
+
     // ...while PiggyCards' API currently sells a $3 to $2,000 range
     private val liveRangeCard = UpdatedMerchantDetails(
         id = "piggycards-source",
@@ -139,6 +146,9 @@ class DashSpendViewModelTest {
             onBlocking {
                 getProviderByMerchantId(eq(merchantId), eq(GiftCardProviderType.PiggyCards.name))
             } doReturn cachedPiggyCardsRow
+            onBlocking {
+                getProviderByMerchantId(eq(merchantId), eq(GiftCardProviderType.CardsRelay.name))
+            } doReturn cachedCardsRelayRow
             onBlocking { getProvidersByMerchantId(eq(merchantId)) } doReturn providers
         }
         // Mockito answers null for an unstubbed Flow; a test that does not follow the engine's
@@ -316,6 +326,92 @@ class DashSpendViewModelTest {
 
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "25"), 3)
         assertEquals(java.math.BigDecimal("72.90"), viewModel.cartPrice())
+    }
+
+    @Test
+    fun aCardsRelayPrice_followsTheAmountsOwnSaving_premiumIncluded() {
+        // Mock Premium: a $10 card at -920 bps costs $10.92; Mock Range Card: $5 in the 71 bps
+        // band costs $4.96, to the nearest cent as CardsRelay quotes it
+        val cardsRelayRow = cachedCtxRow.copy(
+            id = 3,
+            provider = GiftCardProviderType.CardsRelay.name,
+            savingsPercentage = -920,
+            sourceId = "cardsrelay-source"
+        )
+        val cardsRelay = mock<DashSpendRepository> {
+            on { getGiftCardDiscount(eq("cardsrelay-source"), eq(10.0)) } doReturn -0.092
+            on { getGiftCardDiscount(eq("cardsrelay-source"), eq(5.0)) } doReturn 0.0071
+        }
+        val viewModel = viewModel(mock(), cardsRelayRepository = cardsRelay)
+        viewModel.selectedProvider = GiftCardProviderType.CardsRelay
+        viewModel.setGiftCardMerchant(merchant().apply { giftCardProviders = listOf(cachedCtxRow, cardsRelayRow) })
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertEquals(java.math.BigDecimal("10.92"), viewModel.cartPrice())
+
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "5"), 1)
+        assertEquals(java.math.BigDecimal("4.96"), viewModel.cartPrice())
+    }
+
+    @Test
+    fun aCardsRelayOrder_waitsForThisMerchantsLiveDetails(): Unit = runBlocking {
+        var live: UpdatedMerchantDetails? = UpdatedMerchantDetails(
+            id = "cardsrelay-source",
+            denominations = listOf(10.0, 25.0),
+            denominationsType = "fixed",
+            savingsPercentage = 70,
+            redeemType = "number",
+            enabled = true,
+            quantity = mapOf(10.0 to 3, 25.0 to 2)
+        )
+        val cardsRelay = mock<DashSpendRepository> {
+            onBlocking { getMerchant(eq("cardsrelay-source")) } doAnswer {
+                live ?: throw RuntimeException("offline")
+            }
+            onBlocking { orderGiftcard(any(), any(), any(), any()) } doReturn emptyList()
+        }
+        val viewModel = viewModel(mock(), cardsRelayRepository = cardsRelay)
+        viewModel.selectedProvider = GiftCardProviderType.CardsRelay
+        val merchant = merchant().apply { giftCardProviders = listOf(cachedCardsRelayRow) }
+        suspend fun refused() = runCatching { viewModel.purchaseGiftCard() }.exceptionOrNull() is CTXSpendException
+
+        // A confirmation restored after a rotation: the cart and the merchant are kept, while the
+        // screen's new read of the live details is still pending
+        viewModel.setGiftCardMerchant(merchant)
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertTrue(refused())
+
+        assertTrue(viewModel.refreshedMerchantDetails(merchant) != null)
+        viewModel.purchaseGiftCard()
+        verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
+
+        // a later read that fails, or finds the merchant disabled, takes it back
+        live = null
+        assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
+        assertTrue(refused())
+        live = UpdatedMerchantDetails(
+            id = "cardsrelay-source",
+            denominations = listOf(10.0),
+            denominationsType = "fixed",
+            enabled = false
+        )
+        viewModel.refreshedMerchantDetails(merchant)
+        assertTrue(refused())
+        verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
+    }
+
+    @Test
+    fun refreshedMerchantDetails_isNull_whenTheLiveDetailsCannotBeRead() = runBlocking {
+        // CardsRelay refuses to sell from cached data; the others keep the cached merchant
+        val piggyCards = mock<DashSpendRepository> {
+            onBlocking { getMerchant(any()) } doThrow RuntimeException("offline")
+        }
+        val viewModel = viewModel(piggyCards)
+        viewModel.selectedProvider = GiftCardProviderType.PiggyCards
+        val merchant = merchant()
+
+        assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
+        assertEquals(merchant, viewModel.updateMerchantDetails(merchant))
     }
 
     @Test

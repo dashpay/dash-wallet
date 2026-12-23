@@ -32,8 +32,11 @@ object CardsRelayConstants {
     const val TERMS_URL = "https://cardsrelay.com/terms"
     const val REPORT_EMAIL = "support@dash.org"
 
-    /** One card and one denomination per order, 1 to 3 units. */
-    const val MAX_QUANTITY = 3
+    /**
+     * One card per order at launch (MO-1186). The API takes up to 3 units of one denomination, but
+     * CardsRelay has not settled how to refund only some of the cards in an order: raise this once it has.
+     */
+    const val MAX_QUANTITY = 1
 
     const val MODE_FIXED = "fixed"
     const val MODE_RANGE = "range"

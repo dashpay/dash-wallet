@@ -39,6 +39,7 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.asFlow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
@@ -60,6 +61,7 @@ import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.PurchaseGiftCardConfirmDialog
 import org.dash.wallet.features.exploredash.ui.explore.ExploreViewModel
 import org.dash.wallet.features.exploredash.ui.explore.dialogs.ExploreDashInfoDialog
+import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants
 import org.dash.wallet.features.exploredash.utils.PiggyCardsTestMerchants
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
@@ -135,9 +137,14 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                     denominationQuantities.clear()
                 }
 
-                // Compute the purchase mode from ViewModel state
-                val mode = remember(isFixedDenomination, merchant, maxFiat, isMultiple) {
-                    buildPurchaseMode(isFixedDenomination, isMultiple, merchant)
+                val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
+                // CardsRelay takes one card per order at launch
+                val maxCardsPerOrder = if (isCardsRelay) CardsRelayConstants.MAX_QUANTITY else null
+
+                // Compute the purchase mode from ViewModel state. CardsRelay has no Multiple tab, so a
+                // Multiple choice left from another merchant must not put its range card in that mode.
+                val mode = remember(isFixedDenomination, merchant, maxFiat, isMultiple, isCardsRelay) {
+                    buildPurchaseMode(isFixedDenomination, isMultiple.takeUnless { isCardsRelay }, merchant)
                 }
 
                 // Balance text
@@ -171,17 +178,19 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
 
                     is GiftCardPurchaseMode.FlexibleMultiple,
                     is GiftCardPurchaseMode.Fixed -> {
-                        val exceedsInventory = denominationQuantities.entries.any { (denomination, quantity) ->
-                            merchant?.quantities[denomination]?.let { it < quantity } == true
-                        }
+                        val withinLimits = withinOrderLimits(
+                            denominationQuantities,
+                            merchant?.quantities.orEmpty(),
+                            maxCardsPerOrder
+                        )
                         val min = minFiat?.toBigDecimal()?.toDouble() ?: 0.00
                         denominationQuantities.isNotEmpty() &&
                             totalDouble > 0.0 &&
                             totalDouble >= min &&
                             totalDouble < fiatBalance.toBigDecimal().toDouble() &&
                             !isBlockchainReplaying &&
-                            totalDouble < 2500 &&
-                            !exceedsInventory
+                            totalDouble < MAX_ORDER_TOTAL_USD &&
+                            withinLimits
                     }
                 }
 
@@ -265,7 +274,8 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                     discountHintText = discountHintText,
                     allowedQuantities = merchant?.quantities ?: mapOf(),
                     // CardsRelay takes one card per order for a flexible amount
-                    showMultipleTab = viewModel.selectedProvider != GiftCardProviderType.CardsRelay
+                    showMultipleTab = !isCardsRelay,
+                    maxCardsPerOrder = maxCardsPerOrder
                 )
 
                 PurchaseGiftCardScreenV2(
@@ -382,11 +392,14 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         // several seconds). Prefer the active provider's cached type; fall back to the merchant
         // row's persisted denominationsType for deeplink-loaded merchants whose @Ignore
         // giftCardProviders list isn't populated.
+        // CardsRelay sells only what GET /merchants/{id} lists now (amounts, stock, savings), so
+        // its screen waits for that answer and is never drawn from the cached explore data.
+        val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
         val currentProviderName = viewModel.selectedProvider?.name
         val cachedDenominationType = currentProviderName?.let { name ->
             merchant.giftCardProviders.find { it.provider == name }?.denominationsType
         } ?: merchant.denominationsType
-        cachedDenominationType?.takeIf { it.isNotEmpty() }?.let { typeStr ->
+        cachedDenominationType?.takeIf { it.isNotEmpty() && !isCardsRelay }?.let { typeStr ->
             try {
                 val isFixed = DenominationType.fromString(typeStr) is DenominationType.Fixed
                 viewModel.setIsFixedDenomination(isFixed)
@@ -395,20 +408,60 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             }
         }
 
-        val updated = viewModel.updateMerchantDetails(merchant)
+        if (isCardsRelay) {
+            // the confirmation reads this flag too
+            viewModel.setIsFixedDenominationMultiple(null)
+            // A confirmation restored with the activity (after a rotation) shows the cart priced
+            // from the earlier read: close it, so the buyer confirms again from the details read
+            // now. Not while a payment is under way, which the dialog still has to report.
+            if (viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+                dismissRestoredConfirmation()
+            }
+        }
+        val updated = if (isCardsRelay) {
+            viewModel.refreshedMerchantDetails(merchant) ?: run {
+                // Once resumed: a pop after the state is saved (app in the background) is ignored,
+                // which would leave this screen blank with no way on.
+                viewLifecycleOwner.lifecycle.withResumed {
+                    // A confirmation restored with the activity (after a rotation) still holds the
+                    // cart: close it too, so nothing is ordered after this refresh failed. Not while
+                    // a payment is under way: it can still complete, and the confirmation reports it.
+                    if (viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+                        dismissRestoredConfirmation()
+                        Toast.makeText(
+                            requireContext(),
+                            getString(
+                                R.string.gift_card_amounts_unavailable,
+                                getString(R.string.cardsrelay_provider_name)
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    findNavController().popBackStack()
+                }
+                return
+            }
+        } else {
+            viewModel.updateMerchantDetails(merchant)
+        }
+        if (isCardsRelay && viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+            // The read succeeded. A payment kept a restored confirmation open above and has failed
+            // since: it shows the cart priced from before this read, so close it as at the start.
+            dismissRestoredConfirmation()
+        }
         if (updated.active != true) {
-            findNavController().popBackStack()
+            popWhenResumed()
             return
         }
         viewModel.setGiftCardMerchant(updated)
         val providerName = viewModel.selectedProvider?.name
         if (providerName == null) {
-            findNavController().popBackStack()
+            popWhenResumed()
             return
         }
         val provider = updated.giftCardProviders.find { it.provider == providerName }
         if (provider == null) {
-            findNavController().popBackStack()
+            popWhenResumed()
             return
         }
         // updateMerchantDetails refreshed this provider row's denominationsType from the
@@ -421,6 +474,20 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             null
         }
         viewModel.setIsFixedDenomination(denominationType is DenominationType.Fixed)
+    }
+
+    private fun dismissRestoredConfirmation() {
+        requireActivity().supportFragmentManager.fragments
+            .filterIsInstance<PurchaseGiftCardConfirmDialog>()
+            .forEach { it.dismissAllowingStateLoss() }
+    }
+
+    /**
+     * Leaves the screen once it is resumed. The live lookup can finish while the app is in the
+     * background, and a pop after the state is saved is ignored, leaving this screen blank.
+     */
+    private suspend fun popWhenResumed() {
+        viewLifecycleOwner.lifecycle.withResumed { findNavController().popBackStack() }
     }
 
     private fun buildPurchaseMode(
@@ -471,7 +538,10 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
     ): String {
         merchant ?: return ""
         if (isBlockchainReplaying) return ""
-        if (merchant.savingsFraction == 0.0) return ""
+        val isCardsRelay = viewModel.selectedProvider == GiftCardProviderType.CardsRelay
+        // A CardsRelay merchant's savingsPercentage is its lowest saving: an amount can save
+        // more (or cost more) than it, so the hint is decided by the amount's own saving below.
+        if (!isCardsRelay && merchant.savingsFraction == 0.0) return ""
         val amount = when (mode) {
             GiftCardPurchaseMode.FlexibleSingle -> {
                 try {
@@ -501,8 +571,21 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         }
         val price = viewModel.priceOf(cards)
         val face = amount.toBigDecimal()
-        val savingsFraction = BigDecimal.ONE.subtract(price.divide(face, 6, RoundingMode.HALF_UP)).toDouble()
+        // CardsRelay: the amount's own saving (its denomination or band), as the confirmation shows
+        // it; worked back from the rounded price, a 71 bps band would read 0.73% on $12.34
+        val cardsRelayCard = cards.keys.singleOrNull()?.takeIf { isCardsRelay }
+        val savingsFraction = cardsRelayCard?.let { viewModel.getGiftCardDiscount(it) }
+            ?: BigDecimal.ONE.subtract(price.divide(face, 6, RoundingMode.HALF_UP)).toDouble()
         if (savingsFraction == 0.0) return ""
+        if (isCardsRelay && savingsFraction < 0.0) {
+            // a premium card, priced above its face value: say it costs more, not "-9.2% discount"
+            return getString(
+                R.string.purchase_gift_card_premium_hint,
+                amount.toFormattedString(),
+                FiatValue.parseFiat(Constants.USD_CURRENCY, price.toPlainString()).toFormattedString(),
+                GenericUtils.formatPercent(-savingsFraction)
+            )
+        }
         return getString(
             R.string.purchase_gift_card_discount_hint,
             amount.toFormattedString(),
