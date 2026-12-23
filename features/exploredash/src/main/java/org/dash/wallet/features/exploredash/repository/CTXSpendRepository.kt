@@ -56,12 +56,12 @@ class CTXSpendException(
     var isRefund: Boolean = false
 
     /**
-     * The body as a map, parsed on first use. CardsRelay's code and typed fields come from
-     * [cardsRelayError] instead, so a CardsRelay refusal is parsed once.
+     * The body as a map, parsed on first use, for the CTX and PiggyCards shapes. Always empty for CardsRelay:
+     * its body has another shape and is read through [cardsRelayError] only, so it is parsed once.
      */
     private val errorMap: Map<String, Any> by lazy {
         try {
-            if (errorBody != null) {
+            if (errorBody != null && serviceName != ServiceName.CardsRelay) {
                 @Suppress("UNCHECKED_CAST")
                 Gson().fromJson(errorBody, Map::class.java) as? Map<String, Any> ?: emptyMap()
             } else {
@@ -103,9 +103,9 @@ class CTXSpendException(
     val errorKey: String?
         get() = errorMap["error"] as? String
 
-    /** CTX's English text for the error. For logs and support reports; the screen shows [errorKeyMessage]. */
+    /** The provider's English text for the error. For logs and support reports; the screen shows [errorKeyMessage]. */
     val errorKeyText: String?
-        get() = (errorMap["message"] as? String)?.takeIf { it.isNotBlank() }
+        get() = (cardsRelayError?.message ?: errorMap["message"] as? String)?.takeIf { it.isNotBlank() }
 
     /** The translated message for [errorKey], or null when the key is absent or has none. */
     @get:StringRes
