@@ -226,10 +226,12 @@ class UsernamePayAmountFragment : Fragment() {
     }
 
     /**
-     * Opens the transaction result screen for [success] (as a Core payment ends), acknowledges
-     * the outcome, which ends this flow at Home. Called on the main thread with [success] the
-     * current [UsernamePayAmountUIState.openSuccess]; acknowledging clears it before anything
-     * else can run, so it is opened once.
+     * Opens the transaction result screen for [success] (as a Core payment ends) and acknowledges
+     * the outcome. That ends this flow at Home, unless [success] is another recipient's payment:
+     * the result screen names whom it was to, and closing it comes back to this recipient's
+     * draft. Called on the main thread with [success] the current
+     * [UsernamePayAmountUIState.openSuccess]; acknowledging clears it before the next main-thread
+     * event, so it is opened once.
      */
     private fun showSuccess(success: ShieldedPaymentSuccess) {
         if (!isAdded) return

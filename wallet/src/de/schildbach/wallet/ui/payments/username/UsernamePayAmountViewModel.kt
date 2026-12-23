@@ -203,8 +203,9 @@ data class UsernamePayAmountUIState(
     /**
      * The SDK's confirmed Sent outcome, shown by the transaction result screen a Core payment
      * ends on (the fragment opens it once, then acknowledges) instead of the in-screen result
-     * (MO-1248). Null for every other outcome ("may have gone through" included: never success)
-     * and once acknowledged ([finished]).
+     * (MO-1248). It can be another recipient's payment ([otherRecipientUsername]): it carries the
+     * recipient of the payment itself, never this screen's. Null for every other outcome ("may
+     * have gone through" included: never success) and once acknowledged.
      */
     val openSuccess: ShieldedPaymentSuccess?
         get() = if (finished) null else usernamePaySuccessOf(status)
