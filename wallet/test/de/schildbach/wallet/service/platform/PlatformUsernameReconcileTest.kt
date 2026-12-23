@@ -28,6 +28,7 @@ import de.schildbach.wallet.database.entity.UsernameRequestStatus
 import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.database.entity.UsernameVote
 import de.schildbach.wallet.livedata.Resource
+import de.schildbach.wallet.service.platform.sdk.OpenVotePolls
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.VoteContender
 import de.schildbach.wallet.service.platform.sdk.VoteContenders
@@ -44,7 +45,6 @@ import kotlinx.coroutines.runBlocking
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
 import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -114,12 +114,11 @@ class PlatformUsernameReconcileTest {
         mockk<de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation>(relaxed = true)
 
     private fun service(
-        platform: PlatformService = mockk(relaxed = true),
         usernameVoteDao: UsernameVoteDao = mockk(relaxed = true),
         usernameRequestDao: UsernameRequestDao = mockk(relaxed = true),
         sdkIdentityVerifyQueries: SdkIdentityVerifyQueries = mockk(relaxed = true)
     ) = PlatformSynchronizationService(
-        platform = platform,
+        platform = mockk(relaxed = true),
         platformRepo = platformRepo,
         analytics = mockk(relaxed = true),
         config = mockk(relaxed = true),
@@ -433,25 +432,19 @@ class PlatformUsernameReconcileTest {
         assertEquals(0, store.writes.get())
     }
 
+    private fun recordedVotes(vararg names: String) = mockk<UsernameVoteDao>(relaxed = true) {
+        coEvery { getAllVotes() } returns names.map { UsernameVote(it, myUserId, UsernameVote.APPROVE) }
+    }
+
     @Test
     fun anUnreadableVoteState_doesNotPruneTheVotesRecordedForThatPoll() = runBlocking {
-        // "alice" is still a current poll, but its vote state cannot be read this pass. "bob" is
-        // no longer among the current polls at all.
-        val alicePoll = mockk<ContestedDocumentResourceVotePoll> {
-            every { indexValues } returns listOf("dash", "alice")
-        }
-        val platform = mockk<PlatformService>(relaxed = true) {
-            every { this@mockk.platform.names.getCurrentVotePolls() } returns listOf(alicePoll)
-        }
-        val votes = mockk<UsernameVoteDao>(relaxed = true) {
-            coEvery { getAllVotes() } returns listOf(
-                UsernameVote("alice", myUserId, UsernameVote.APPROVE),
-                UsernameVote("bob", myUserId, UsernameVote.APPROVE)
-            )
-        }
+        // "alice" is still an open poll, but its vote state cannot be read this pass. "bob" is no
+        // longer among the open polls at all.
+        coEvery { platformRepo.openVotePollsOrThrow() } returns OpenVotePolls(listOf("alice"), complete = true)
         every { platformRepo.getVoteContendersOrNull("alice") } returns null
+        val votes = recordedVotes("alice", "bob")
 
-        service(platform, votes).updateUsernameRequestsWithVotes()
+        service(usernameVoteDao = votes).updateUsernameRequestsWithVotes()
 
         // Unknown is not "the poll is over": the votes cast for alice stay.
         coVerify(exactly = 0) { votes.remove("alice") }
@@ -463,12 +456,7 @@ class PlatformUsernameReconcileTest {
     fun storedRequests_areCheckedOncePerName_andNotAtAllForAPollThatCouldNotBeRead() = runBlocking {
         // "alice" is a current poll whose vote state cannot be read; "carol" is no longer a
         // current poll. Each has several stored requests.
-        val alicePoll = mockk<ContestedDocumentResourceVotePoll> {
-            every { indexValues } returns listOf("dash", "alice")
-        }
-        val platform = mockk<PlatformService>(relaxed = true) {
-            every { this@mockk.platform.names.getCurrentVotePolls() } returns listOf(alicePoll)
-        }
+        coEvery { platformRepo.openVotePollsOrThrow() } returns OpenVotePolls(listOf("alice"), complete = true)
         fun request(name: String, contender: Int) = UsernameRequest(
             requestId = "$name-$contender",
             username = name,
@@ -493,7 +481,7 @@ class PlatformUsernameReconcileTest {
         every { platformRepo.getVoteContenders("carol") } returns
             VoteContenders(Optional.of(finishedVote(isLocked = false) to mockk<BlockInfo>()), emptyMap(), 0, 0)
 
-        service(platform, usernameRequestDao = requests).updateUsernameRequestsWithVotes()
+        service(usernameRequestDao = requests).updateUsernameRequestsWithVotes()
 
         // The unreadable poll was asked once, in the pass over the current polls, and not again
         // for each of its stored requests.
@@ -507,17 +495,9 @@ class PlatformUsernameReconcileTest {
     }
 
     /** One open poll, "alice", and a vote this wallet recorded for it. */
-    private fun openPollForAlice(): kotlin.Pair<PlatformService, UsernameVoteDao> {
-        val alicePoll = mockk<ContestedDocumentResourceVotePoll> {
-            every { indexValues } returns listOf("dash", "alice")
-        }
-        val platform = mockk<PlatformService>(relaxed = true) {
-            every { this@mockk.platform.names.getCurrentVotePolls() } returns listOf(alicePoll)
-        }
-        val votes = mockk<UsernameVoteDao>(relaxed = true) {
-            coEvery { getAllVotes() } returns listOf(UsernameVote("alice", myUserId, UsernameVote.APPROVE))
-        }
-        return platform to votes
+    private fun openPollForAlice(): UsernameVoteDao {
+        coEvery { platformRepo.openVotePollsOrThrow() } returns OpenVotePolls(listOf("alice"), complete = true)
+        return recordedVotes("alice")
     }
 
     private fun contenderFor(label: String?): Map<Identifier, VoteContender> {
@@ -527,14 +507,14 @@ class PlatformUsernameReconcileTest {
 
     @Test
     fun aVerificationLinkThatCannotBeRead_doesNotPruneTheVotesRecordedForThatPoll() = runBlocking {
-        val (platform, votes) = openPollForAlice()
+        val votes = openPollForAlice()
         every { platformRepo.getVoteContendersOrNull("alice") } returns
             VoteContenders(Optional.empty(), contenderFor("alice"), 0, 0)
         val verifyQueries = mockk<SdkIdentityVerifyQueries> {
             coEvery { getVerificationUrl(any(), any()) } throws IllegalStateException("link lookup failed")
         }
 
-        service(platform, votes, sdkIdentityVerifyQueries = verifyQueries).updateUsernameRequestsWithVotes()
+        service(votes, sdkIdentityVerifyQueries = verifyQueries).updateUsernameRequestsWithVotes()
 
         // The poll is listed as open, so a failed read further down does not make it over.
         coVerify(exactly = 0) { votes.remove("alice") }
@@ -542,15 +522,49 @@ class PlatformUsernameReconcileTest {
 
     @Test
     fun anOpenPollWithAContenderThatHasNoRequest_keepsItsStoredRequestAndVotes() = runBlocking {
-        val (platform, votes) = openPollForAlice()
+        val votes = openPollForAlice()
         val requests = mockk<UsernameRequestDao>(relaxed = true)
         // No winner, and a contender without a request document: not a finished poll.
         every { platformRepo.getVoteContendersOrNull("alice") } returns
             VoteContenders(Optional.empty(), contenderFor(null), 0, 0)
 
-        service(platform, votes, requests).updateUsernameRequestsWithVotes()
+        service(votes, requests).updateUsernameRequestsWithVotes()
 
         coVerify(exactly = 0) { requests.remove(any()) }
         coVerify(exactly = 0) { votes.remove("alice") }
+    }
+
+    @Test
+    fun anUnreadableListOfOpenPolls_prunesNothing() = runBlocking {
+        // The list itself could not be read. Taking that for "no poll is open" would prune every
+        // recorded vote.
+        coEvery { platformRepo.openVotePollsOrThrow() } throws
+            IllegalStateException("Open vote polls unavailable")
+        val votes = recordedVotes("alice", "bob")
+
+        service(usernameVoteDao = votes).updateUsernameRequestsWithVotes()
+
+        coVerify(exactly = 0) { votes.remove(any()) }
+    }
+
+    @Test
+    fun anIncompleteListOfOpenPolls_refreshesTheNamesItHas_andPrunesNoVotes() = runBlocking {
+        // Platform could list "alice" but not every open poll. "bob" is missing from the list,
+        // which does not make his poll over.
+        coEvery { platformRepo.openVotePollsOrThrow() } returns OpenVotePolls(listOf("alice"), complete = false)
+        every { platformRepo.getVoteContendersOrNull("alice") } returns
+            VoteContenders(Optional.empty(), contenderFor("alice"), 0, 0)
+        val votes = recordedVotes("alice", "bob")
+        val requests = mockk<UsernameRequestDao>(relaxed = true)
+        val verifyQueries = mockk<SdkIdentityVerifyQueries> {
+            coEvery { getVerificationUrl(any(), any()) } returns Optional.empty()
+        }
+
+        service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
+
+        // The poll that was listed is refreshed as usual.
+        coVerify(exactly = 1) { requests.insert(match { it.normalizedLabel == "alice" }) }
+        // Nothing is pruned on a list that may be missing polls.
+        coVerify(exactly = 0) { votes.remove(any()) }
     }
 }

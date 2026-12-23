@@ -99,7 +99,6 @@ import org.dashj.platform.contracts.wallet.TxMetadataDocument
 import org.dashj.platform.dashpay.ContactRequest
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
 import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.wallet.IdentityVerify
 import org.dashj.platform.wallet.TxMetadataItem
@@ -2668,30 +2667,30 @@ class PlatformSynchronizationService @Inject constructor(
         return TxMetadataSaveInfo(itemsSaved, itemsToSave)
     }
 
-    // uses get_vote_polls to get active vote polls, but must check remaining
+    // reads the open vote polls through the Kotlin SDK, but must check remaining
     // items in the username_requests table and remove them
     override suspend fun updateUsernameRequestsWithVotes() {
         checkUsernameVotingStatus()
         log.info("updateUsernameRequestsWithVotes starting")
         try {
-            log.info("updateUsernameRequestsWithVotes: getCurrentVotePolls start")
-            val votePolls = platform.platform.names.getCurrentVotePolls()
-            log.info("updateUsernameRequestsWithVotes: getCurrentVotePolls end")
+            log.info("updateUsernameRequestsWithVotes: reading the open vote polls")
+            // Throws when the list cannot be read, which ends this pass in the catch below: the
+            // pruning further down must never run on a list that is merely unknown.
+            val openPolls = platformRepo.openVotePollsOrThrow()
+            val contestedNames = openPolls.names
+            log.info(
+                "updateUsernameRequestsWithVotes: {} open vote poll(s){}",
+                contestedNames.size,
+                if (openPolls.complete) "" else " (list incomplete)"
+            )
             // usernameRequestDao.clear()
             // val myIdentifier = platformRepo.blockchainIdentity.uniqueIdentifier
             val currentRequestList = usernameRequestDao.getAll().toMutableList()
             val currentUsernames = arrayListOf<String>()
             val unreadablePolls = hashSetOf<String>()
-            for (votePoll in votePolls) {
+            for (name in contestedNames) {
                 try {
-                    val name :String? = when (votePoll) {
-                        is ContestedDocumentResourceVotePoll -> {
-                            votePoll.indexValues[1]
-                        }
-                        else -> null
-                    }
-
-                    name?.let { normalizedLabel ->
+                    name.let { normalizedLabel ->
                         // The poll is listed as open. That alone keeps the votes recorded for it
                         // out of the pruning below: no read that fails further down, of the vote
                         // state or of a contender's verification link, makes the poll over.
@@ -2781,11 +2780,17 @@ class PlatformSynchronizationService @Inject constructor(
                         usernameVoteDao.remove(normalizedLabel)
                     }
                 }
-            // check votes and remove those from previous vote polls
-            usernameVoteDao.getAllVotes().forEach { vote ->
-                if (!currentUsernames.contains(vote.username)) {
-                    usernameVoteDao.remove(vote.username)
+            // check votes and remove those from previous vote polls. Only on a complete list:
+            // when Platform could not list every open poll, a name missing from it may still be
+            // one, and its recorded votes must stay.
+            if (openPolls.complete) {
+                usernameVoteDao.getAllVotes().forEach { vote ->
+                    if (!currentUsernames.contains(vote.username)) {
+                        usernameVoteDao.remove(vote.username)
+                    }
                 }
+            } else {
+                log.warn("updateUsernameRequestsWithVotes: open vote polls incomplete, recorded votes not pruned")
             }
         } catch (e: Exception) {
             log.info("problem obtaining votes:", e)

@@ -225,6 +225,44 @@ class SdkVotingQueriesTest {
         var allowInclude: Boolean? = null
         var count: Int? = null
 
+        /**
+         * The polls a node holds, as (end date, poll JSON) groups in end-date order. A request is
+         * answered as a node answers it: the groups in the asked range, cut once the limit is
+         * used up, even in the middle of a group. An end date with no poll uses one unit of the
+         * limit and returns no group, as the node's end-date index does. [pageCap] lowers the
+         * limit the node applies.
+         */
+        var polls: List<Pair<Long, List<String>>> = emptyList()
+        var pageCap: Int = Int.MAX_VALUE
+
+        /** When set, every request gets this answer instead. */
+        var pollAnswer: (() -> String?)? = null
+        val pollRequests = mutableListOf<PollRequest>()
+
+        override suspend fun votePollsByEndDate(
+            startTimeMs: Long,
+            startTimeIncluded: Boolean,
+            endTimeMs: Long,
+            limit: Int
+        ): String? {
+            pollRequests += PollRequest(startTimeMs, startTimeIncluded, endTimeMs, limit)
+            pollAnswer?.let { return it() }
+            var left = minOf(limit, pageCap)
+            val groups = mutableListOf<String>()
+            for ((timestamp, group) in polls) {
+                val afterStart = if (startTimeIncluded) timestamp >= startTimeMs else timestamp > startTimeMs
+                if (!afterStart || timestamp > endTimeMs || left == 0) continue
+                if (group.isEmpty()) {
+                    left -= 1
+                    continue
+                }
+                val taken = group.take(left)
+                left -= taken.size
+                groups += group(timestamp, *taken.toTypedArray())
+            }
+            return if (groups.isEmpty()) null else page(*groups.toTypedArray())
+        }
+
         override suspend fun contestedNames(contractId: String, count: Int): String? {
             calls++
             return result()
@@ -350,6 +388,12 @@ class SdkVotingQueriesTest {
     fun aReadThatRunsPastItsBound_isUnknown_notUncontested() {
         val hanging = object : SdkVotingSource {
             override suspend fun contestedNames(contractId: String, count: Int): String? = awaitCancellation()
+            override suspend fun votePollsByEndDate(
+                startTimeMs: Long,
+                startTimeIncluded: Boolean,
+                endTimeMs: Long,
+                limit: Int
+            ): String? = awaitCancellation()
             override suspend fun contestedResourceVoteState(
                 contractId: String,
                 documentTypeName: String,
@@ -366,6 +410,233 @@ class SdkVotingQueriesTest {
         assertNull(reads.getVoteContendersOrNull("alice"))
         assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice") } }
         assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContestedNames() } }
+        // Null, never the empty list that means "no poll is open".
+        assertNull(runBlocking { reads.openVotePollsOrNull(PERIOD, NOW) })
+    }
+
+    // ── Open vote polls ──────────────────────────────────────────────────
+
+    private fun dpnsPoll(label: String, parent: String = "dash", contract: String = dpnsContractId) =
+        """{"${'$'}type":"contestedDocumentResourceVotePoll","contractId":"$contract",""" +
+            """"documentTypeName":"domain","indexName":"parentNameAndLabel","indexValues":["$parent","$label"]}"""
+
+    @Test
+    fun votePollGroups_keepOnlyDpnsUsernameContests() {
+        val yesNo = """{"${'$'}type":"yesNoVotePoll","purpose":{"${'$'}type":"decisionProposal","documentId":"x"}}"""
+        val groups = SdkVotingMapping.votePollGroupsFromJson(
+            page(
+                group(NOW + 10, dpnsPoll("a11ce"), yesNo, dpnsPoll("b0b", contract = otherIdentityId)),
+                group(NOW + 20, dpnsPoll("0xf0rd"), dpnsPoll("sub", parent = "other"))
+            ),
+            dpnsContractId
+        )!!
+
+        assertEquals(listOf(NOW + 10, NOW + 20), groups.map { it.timestamp })
+        // Every poll counts towards the page size, whatever its kind.
+        assertEquals(listOf(3, 2), groups.map { it.pollCount })
+        // A label starting with 0x arrives as stored: this payload is the poll's own JSON and
+        // does not carry the \0x escape of the contested-resources answer.
+        assertEquals(listOf(listOf("a11ce"), listOf("0xf0rd")), groups.map { it.dpnsLabels })
+    }
+
+    @Test
+    fun votePollGroups_malformedIsUnknown_neverAShorterList() {
+        val badLabel = """{"${'$'}type":"contestedDocumentResourceVotePoll","contractId":"$dpnsContractId",""" +
+            """"documentTypeName":"domain","indexName":"parentNameAndLabel","indexValues":["dash"]}"""
+        for (json in listOf(
+            "garbage{",
+            """{"timestamp":1,"vote_polls":[]}""", // not an array of groups
+            """[{"vote_polls":[]}]""", // no end date
+            """[{"timestamp":1}]""", // no polls member
+            """[{"timestamp":1,"vote_polls":[7]}]""", // a poll that is not an object
+            page(group(1, badLabel)) // a DPNS contest whose label cannot be read
+        )) {
+            assertNull(json, SdkVotingMapping.votePollGroupsFromJson(json, dpnsContractId))
+        }
+    }
+
+    @Test
+    fun openPolls_noPayload_isAnEmptyList_andAsksForTheVotingPeriodWindow() = runBlocking {
+        val source = FakeSource()
+
+        assertEquals(OpenVotePolls(emptyList(), complete = true), queries(source).openVotePollsOrNull(PERIOD, NOW))
+        assertEquals(listOf(PollRequest(NOW, true, NOW + PERIOD, 100)), source.pollRequests)
+    }
+
+    @Test
+    fun openPolls_areReadUntilAnEmptyPage_followingTheEndDates() = runBlocking {
+        val source = FakeSource().apply {
+            polls = listOf(NOW + 10 to listOf(dpnsPoll("a11ce")), NOW + 20 to listOf(dpnsPoll("b0b")))
+        }
+
+        assertEquals(
+            OpenVotePolls(listOf("a11ce", "b0b"), complete = true),
+            queries(source).openVotePollsOrNull(PERIOD, NOW)
+        )
+        // From the start of the window, then from the last end date reached (it may have been
+        // cut short), then past it once it was read whole. Only the empty page ends the list.
+        assertEquals(
+            listOf(NOW to true, NOW + 20 to true, NOW + 20 to false),
+            source.pollRequests.map { it.startTimeMs to it.startTimeIncluded }
+        )
+    }
+
+    @Test
+    fun openPolls_aPageShorterThanTheLimit_isNotTheEndOfTheList() = runBlocking {
+        // Platform's limit also counts end dates that hold no poll, so a page can come back with
+        // fewer polls than asked for while more follow. Here every page holds at most two.
+        val source = FakeSource().apply {
+            pageCap = 2
+            polls = listOf(
+                NOW + 10 to listOf(dpnsPoll("one")),
+                NOW + 20 to listOf(dpnsPoll("two")),
+                NOW + 30 to listOf(dpnsPoll("three")),
+                NOW + 40 to listOf(dpnsPoll("four")),
+                NOW + 50 to listOf(dpnsPoll("five"))
+            )
+        }
+
+        assertEquals(
+            OpenVotePolls(listOf("one", "two", "three", "four", "five"), complete = true),
+            queries(source).openVotePollsOrNull(PERIOD, NOW)
+        )
+    }
+
+    @Test
+    fun openPolls_emptyEndDatesThatUseUpThePage_doNotEndTheList() = runBlocking {
+        // 99 end dates with no poll come first. They use up 99 of the 100 the node allows, so
+        // the first page holds one poll although two more follow.
+        val source = FakeSource().apply {
+            polls = List(99) { (NOW + 1 + it) to emptyList<String>() } + listOf(
+                NOW + 200 to listOf(dpnsPoll("first")),
+                NOW + 300 to listOf(dpnsPoll("second")),
+                NOW + 400 to listOf(dpnsPoll("third"))
+            )
+        }
+
+        assertEquals(
+            OpenVotePolls(listOf("first", "second", "third"), complete = true),
+            queries(source).openVotePollsOrNull(PERIOD, NOW)
+        )
+    }
+
+    @Test
+    fun openPolls_anEndDateCutByTheLimit_isReadAgainFromItsStart_withoutDuplicates() = runBlocking {
+        // 100 polls fit a page: 99 end at +10, so the page stops inside the +20 group of two.
+        val source = FakeSource().apply {
+            polls = listOf(
+                NOW + 10 to List(99) { dpnsPoll("name$it") },
+                NOW + 20 to listOf(dpnsPoll("cut-short-1"), dpnsPoll("cut-short-2"))
+            )
+        }
+
+        val polls = queries(source).openVotePollsOrNull(PERIOD, NOW)!!
+
+        assertTrue(polls.complete)
+        assertEquals(101, polls.names.size)
+        assertEquals(listOf("cut-short-1", "cut-short-2"), polls.names.takeLast(2))
+    }
+
+    @Test
+    fun openPolls_endingExactlyAtTheEndOfTheWindow_areIncluded_andNothingIsAskedPastIt() = runBlocking {
+        val source = FakeSource().apply { polls = listOf(NOW + PERIOD to listOf(dpnsPoll("last"))) }
+
+        assertEquals(OpenVotePolls(listOf("last"), complete = true), queries(source).openVotePollsOrNull(PERIOD, NOW))
+        // A range that starts past its own end is refused by the node, so it is never asked.
+        assertEquals(
+            listOf(NOW to true, NOW + PERIOD to true),
+            source.pollRequests.map { it.startTimeMs to it.startTimeIncluded }
+        )
+    }
+
+    @Test
+    fun openPolls_oneEndDateFillingAPage_isIncomplete_andTheLaterEndDatesAreStillListed() = runBlocking {
+        // 150 polls end at the same moment. The node gives 100 of them and cannot be asked for
+        // the other 50. That lasts as long as the polls do, so it must not stop the listing: the
+        // 100 are kept, the polls ending later are still read, and the result says it is partial.
+        val source = FakeSource().apply {
+            polls = listOf(
+                NOW + 10 to List(150) { dpnsPoll("crowd$it") },
+                NOW + 20 to listOf(dpnsPoll("later"))
+            )
+        }
+
+        val polls = queries(source).openVotePollsOrNull(PERIOD, NOW)!!
+
+        assertFalse(polls.complete)
+        assertEquals(List(100) { "crowd$it" } + "later", polls.names)
+        // The full end date is asked for once, then the listing goes on past it.
+        assertEquals(
+            listOf(NOW to true, NOW + 10 to false, NOW + 20 to true, NOW + 20 to false),
+            source.pollRequests.map { it.startTimeMs to it.startTimeIncluded }
+        )
+    }
+
+    @Test
+    fun openPolls_aFullEndDateReachedMidPage_isIncompleteToo() = runBlocking {
+        // The first page ends inside the crowded end date, so that date is read again from its
+        // start and then fills a page on its own.
+        val source = FakeSource().apply {
+            polls = listOf(
+                NOW + 5 to List(30) { dpnsPoll("early$it") },
+                NOW + 10 to List(150) { dpnsPoll("crowd$it") }
+            )
+        }
+
+        val polls = queries(source).openVotePollsOrNull(PERIOD, NOW)!!
+
+        assertFalse(polls.complete)
+        assertEquals(List(30) { "early$it" } + List(100) { "crowd$it" }, polls.names)
+    }
+
+    @Test
+    fun openPolls_aFullEndDateAtTheEndOfTheWindow_isIncomplete_andNothingIsAskedPastIt() = runBlocking {
+        val source = FakeSource().apply { polls = listOf(NOW + PERIOD to List(100) { dpnsPoll("crowd$it") }) }
+
+        val polls = queries(source).openVotePollsOrNull(PERIOD, NOW)!!
+
+        assertFalse(polls.complete)
+        assertEquals(100, polls.names.size)
+        assertEquals(1, source.pollRequests.size)
+    }
+
+    @Test
+    fun openPolls_failureOrMalformedPage_isUnknown() = runBlocking {
+        val malformed = FakeSource().apply { pollAnswer = { "garbage{" } }
+        assertNull(queries(malformed).openVotePollsOrNull(PERIOD, NOW))
+
+        val failing = FakeSource().apply { pollAnswer = { throw DashSdkError.NetworkError("no quorum") } }
+        assertNull(queries(failing).openVotePollsOrNull(PERIOD, NOW))
+
+        // A later page that fails makes the whole list unknown, not a shorter list.
+        var requests = 0
+        val failsLater = FakeSource().apply {
+            pollAnswer = {
+                requests++
+                if (requests == 1) page(group(NOW + 10, dpnsPoll("a11ce"))) else throw DashSdkError.NetworkError("no quorum")
+            }
+        }
+        assertNull(queries(failsLater).openVotePollsOrNull(PERIOD, NOW))
+
+        assertNull(queries(FakeSource(), contractId = null).openVotePollsOrNull(PERIOD, NOW))
+    }
+
+    /** One `votePollsByEndDate` request, as the adapter sent it. */
+    private data class PollRequest(
+        val startTimeMs: Long,
+        val startTimeIncluded: Boolean,
+        val endTimeMs: Long,
+        val limit: Int
+    )
+
+    private companion object {
+        const val NOW = 1_760_000_000_000L
+        const val PERIOD = 90 * 60_000L
+
+        fun group(timestamp: Long, vararg polls: String) =
+            """{"timestamp":$timestamp,"vote_polls":[${polls.joinToString(",")}]}"""
+
+        fun page(vararg groups: String) = groups.joinToString(",", "[", "]")
     }
 
     @Test

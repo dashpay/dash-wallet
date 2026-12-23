@@ -33,6 +33,7 @@ import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.livedata.SeriousError
 import de.schildbach.wallet.livedata.SeriousErrorListener
@@ -43,6 +44,7 @@ import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.IdentityKeyChainBackfill
 import de.schildbach.wallet.service.platform.IdentityKeyChainBackfillException
 import de.schildbach.wallet.service.platform.PlatformService
+import de.schildbach.wallet.service.platform.sdk.OpenVotePolls
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
@@ -211,9 +213,26 @@ class PlatformRepo @Inject constructor(
     fun getUsername(username: String): Resource<Document> =
         sdkUsernameQueries.getUsernameOrNull(username) ?: Resource.error(DPNS_UNAVAILABLE, null)
 
+    /**
+     * Every contested name, for the recovery scan over finished contests. Outside devnet this is
+     * still the legacy client's paged listing: the Kotlin SDK's contested-resources query has no
+     * cursor, so it cannot return more than its first page, and mainnet holds more names than
+     * one page.
+     */
     internal suspend fun recoveryContestedNames(identity: BlockchainIdentity): List<String> =
         if (identity.params is DevNetParams) sdkVotingQueries.recoveryContestedNames()
         else platform.names.getAllContestedNames()
+
+    /**
+     * The DPNS names whose vote poll is still open, through the Kotlin SDK. Throws when the list
+     * cannot be read: an unreadable list is not an empty one, and a caller that took it for "no
+     * poll is open" would drop the requests and votes it tracks. A list Platform could not give in
+     * full comes back with [OpenVotePolls.complete] false.
+     */
+    suspend fun openVotePollsOrThrow(): OpenVotePolls =
+        checkNotNull(sdkVotingQueries.openVotePollsOrNull(UsernameRequest.VOTING_PERIOD_MILLIS)) {
+            "Open vote polls unavailable"
+        }
 
     /**
      * The vote state of [name] for a decision about whether an identity is one of its contenders:
