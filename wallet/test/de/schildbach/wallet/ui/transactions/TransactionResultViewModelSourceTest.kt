@@ -46,6 +46,7 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,6 +93,14 @@ class TransactionResultViewModelSourceTest {
     private val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
     private var viewModel: TransactionResultViewModel? = null
 
+    private companion object {
+        /**
+         * How long [tearDown] waits for a cancelled view model's coroutines. Far above what they
+         * need: a hang here means one of them ignores cancellation, and failing the test says so.
+         */
+        const val TEAR_DOWN_JOIN_TIMEOUT_MS = 10_000L
+    }
+
     @Before
     fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
@@ -102,7 +111,16 @@ class TransactionResultViewModelSourceTest {
 
     @After
     fun tearDown() {
-        viewModel?.viewModelScope?.cancel()
+        // Wait for the view model's coroutines before unsetting Main. cancel() only asks them
+        // to stop: one inside withContext(Dispatchers.IO) resumes onto Main as it finishes, and
+        // if that lands after resetMain() it throws on a worker thread. The coroutine test
+        // harness then reports it as "uncaught exceptions before the test started" in whichever
+        // class runs next (RequestUserNameViewModelTest, in a full run).
+        viewModel?.viewModelScope?.let { scope ->
+            val job = scope.coroutineContext[Job]
+            scope.cancel()
+            runBlocking { withTimeout(TEAR_DOWN_JOIN_TIMEOUT_MS) { job?.join() } }
+        }
         Dispatchers.resetMain()
     }
 
