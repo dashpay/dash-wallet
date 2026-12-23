@@ -46,24 +46,28 @@ class MerchantDaoTest {
     private val atmDaoMock = mock<AtmDao>()
     private val merchantDaoMock =
         mock<MerchantDao> {
-            on { pagingGetGrouped(any(), any(), any(), any(), any(), any(), any()) } doReturn TestPagingSource()
-            on { pagingGetByTerritory(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } doReturn
-                TestPagingSource()
+            on { pagingGetGrouped(any(), any(), any(), any(), any(), any(), any(), any()) } doReturn TestPagingSource()
             on {
-                pagingGetByCoordinates(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+                pagingGetByTerritory(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+            } doReturn TestPagingSource()
+            on {
+                pagingGetByCoordinates(
+                    any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()
+                )
             } doReturn TestPagingSource()
 
             on {
-                pagingSearchGrouped(any(), any(), any(), any(), any(), any(), any(), any())
+                pagingSearchGrouped(any(), any(), any(), any(), any(), any(), any(), any(), any())
             } doReturn TestPagingSource()
             on {
                 pagingSearchByTerritory(
-                    any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()
+                    any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()
                 )
             } doReturn
                 TestPagingSource()
             on {
                 pagingSearchByCoordinates(
+                    any(),
                     any(),
                     any(),
                     any(),

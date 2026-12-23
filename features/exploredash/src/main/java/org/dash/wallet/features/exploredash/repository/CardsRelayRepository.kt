@@ -146,6 +146,23 @@ class CardsRelayRepository(
 
         val merchant = merchantMap[merchantId] ?: api.getMerchant(merchantId).also { merchantMap[merchantId] = it }
         val isRange = merchant.denominationsType == CardsRelayConstants.MODE_RANGE
+        // The cart was filled from an earlier read: order only what these details still sell
+        require(merchant.enabled) { "CardsRelay merchant $merchantId is disabled" }
+        val amount = BigDecimal.valueOf(item.value)
+        val listed = merchant.denominations.orEmpty().mapNotNull { it?.toBigDecimalOrNull() }
+        if (isRange) {
+            val min = listed.minOrNull()
+            val max = listed.maxOrNull()
+            require(min != null && max != null && amount >= min && amount <= max) {
+                "${item.value} is outside the CardsRelay range of $merchantId"
+            }
+        } else {
+            require(listed.any { it.compareTo(amount) == 0 }) {
+                "${item.value} is not a listed CardsRelay denomination of $merchantId"
+            }
+            val inStock = merchant.stockByDenomination(listOf(item.value))[item.value] ?: 0
+            require(item.quantity <= inStock) { "only $inStock of ${item.value} in stock at $merchantId" }
+        }
         // a fresh regular (P2PKH) address of this wallet: CardsRelay never refunds to a shielded one, and the
         // order keeps it for good. Taken once, so a retry of this order sends the same one.
         val refundAddress = walletDataProvider.freshReceiveAddressStringOffMain()

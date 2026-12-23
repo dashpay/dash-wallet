@@ -411,6 +411,12 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         if (isCardsRelay) {
             // the confirmation reads this flag too
             viewModel.setIsFixedDenominationMultiple(null)
+            // A confirmation restored with the activity (after a rotation) shows the cart priced
+            // from the earlier read: close it, so the buyer confirms again from the details read
+            // now. Not while a payment is under way, which the dialog still has to report.
+            if (viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+                dismissRestoredConfirmation()
+            }
         }
         val updated = if (isCardsRelay) {
             viewModel.refreshedMerchantDetails(merchant) ?: run {
@@ -418,21 +424,30 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                 // which would leave this screen blank with no way on.
                 viewLifecycleOwner.lifecycle.withResumed {
                     // A confirmation restored with the activity (after a rotation) still holds the
-                    // cart: close it too, so nothing is ordered after this refresh failed.
-                    requireActivity().supportFragmentManager.fragments
-                        .filterIsInstance<PurchaseGiftCardConfirmDialog>()
-                        .forEach { it.dismissAllowingStateLoss() }
-                    Toast.makeText(
-                        requireContext(),
-                        getString(R.string.gift_card_amounts_unavailable, getString(R.string.cardsrelay_provider_name)),
-                        Toast.LENGTH_LONG
-                    ).show()
+                    // cart: close it too, so nothing is ordered after this refresh failed. Not while
+                    // a payment is under way: it can still complete, and the confirmation reports it.
+                    if (viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+                        dismissRestoredConfirmation()
+                        Toast.makeText(
+                            requireContext(),
+                            getString(
+                                R.string.gift_card_amounts_unavailable,
+                                getString(R.string.cardsrelay_provider_name)
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                     findNavController().popBackStack()
                 }
                 return
             }
         } else {
             viewModel.updateMerchantDetails(merchant)
+        }
+        if (isCardsRelay && viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+            // The read succeeded. A payment kept a restored confirmation open above and has failed
+            // since: it shows the cart priced from before this read, so close it as at the start.
+            dismissRestoredConfirmation()
         }
         if (updated.active != true) {
             popWhenResumed()
@@ -459,6 +474,12 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
             null
         }
         viewModel.setIsFixedDenomination(denominationType is DenominationType.Fixed)
+    }
+
+    private fun dismissRestoredConfirmation() {
+        requireActivity().supportFragmentManager.fragments
+            .filterIsInstance<PurchaseGiftCardConfirmDialog>()
+            .forEach { it.dismissAllowingStateLoss() }
     }
 
     /**

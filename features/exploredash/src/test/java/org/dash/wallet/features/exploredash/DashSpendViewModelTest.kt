@@ -102,6 +102,12 @@ class DashSpendViewModelTest {
         sourceId = "piggycards-source"
     )
 
+    private val cachedCardsRelayRow = cachedCtxRow.copy(
+        id = 3,
+        provider = GiftCardProviderType.CardsRelay.name,
+        sourceId = "cardsrelay-source"
+    )
+
     // ...while PiggyCards' API currently sells a $3 to $2,000 range
     private val liveRangeCard = UpdatedMerchantDetails(
         id = "piggycards-source",
@@ -143,6 +149,9 @@ class DashSpendViewModelTest {
             onBlocking {
                 getProviderByMerchantId(eq(merchantId), eq(GiftCardProviderType.PiggyCards.name))
             } doReturn cachedPiggyCardsRow
+            onBlocking {
+                getProviderByMerchantId(eq(merchantId), eq(GiftCardProviderType.CardsRelay.name))
+            } doReturn cachedCardsRelayRow
             onBlocking { getProvidersByMerchantId(eq(merchantId)) } doReturn providers
         }
         // Mockito answers null for an unstubbed Flow; a test that does not follow the engine's
@@ -345,6 +354,53 @@ class DashSpendViewModelTest {
 
         viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "5"), 1)
         assertEquals(java.math.BigDecimal("4.96"), viewModel.cartPrice())
+    }
+
+    @Test
+    fun aCardsRelayOrder_waitsForThisMerchantsLiveDetails(): Unit = runBlocking {
+        var live: UpdatedMerchantDetails? = UpdatedMerchantDetails(
+            id = "cardsrelay-source",
+            denominations = listOf(10.0, 25.0),
+            denominationsType = "fixed",
+            savingsPercentage = 70,
+            redeemType = "number",
+            enabled = true,
+            quantity = mapOf(10.0 to 3, 25.0 to 2)
+        )
+        val cardsRelay = mock<DashSpendRepository> {
+            onBlocking { getMerchant(eq("cardsrelay-source")) } doAnswer {
+                live ?: throw RuntimeException("offline")
+            }
+            onBlocking { orderGiftcard(any(), any(), any(), any()) } doReturn emptyList()
+        }
+        val viewModel = viewModel(mock(), cardsRelayRepository = cardsRelay)
+        viewModel.selectedProvider = GiftCardProviderType.CardsRelay
+        val merchant = merchant().apply { giftCardProviders = listOf(cachedCardsRelayRow) }
+        suspend fun refused() = runCatching { viewModel.purchaseGiftCard() }.exceptionOrNull() is CTXSpendException
+
+        // A confirmation restored after a rotation: the cart and the merchant are kept, while the
+        // screen's new read of the live details is still pending
+        viewModel.setGiftCardMerchant(merchant)
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "10"), 1)
+        assertTrue(refused())
+
+        assertTrue(viewModel.refreshedMerchantDetails(merchant) != null)
+        viewModel.purchaseGiftCard()
+        verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
+
+        // a later read that fails, or finds the merchant disabled, takes it back
+        live = null
+        assertEquals(null, viewModel.refreshedMerchantDetails(merchant))
+        assertTrue(refused())
+        live = UpdatedMerchantDetails(
+            id = "cardsrelay-source",
+            denominations = listOf(10.0),
+            denominationsType = "fixed",
+            enabled = false
+        )
+        viewModel.refreshedMerchantDetails(merchant)
+        assertTrue(refused())
+        verify(cardsRelay, times(1)).orderGiftcard(any(), any(), any(), any())
     }
 
     @Test
@@ -667,5 +723,21 @@ class DashSpendViewModelTest {
         val piggyCards = CTXSpendException("PiggyCards error", ServiceName.PiggyCards, 500, null)
             .apply { giftCardResponse = card }
         assertTrue(viewModel.createReportEmail(piggyCards).contains("cardNumber: TEST-6A3A-36D8-F87E"))
+    }
+
+    @Test
+    fun setGiftCardMerchant_publishesARefreshThatOnlyChangesTheLimits() {
+        val viewModel = viewModel(mock())
+        viewModel.setGiftCardMerchant(merchant())
+
+        viewModel.setGiftCardMerchant(
+            merchant().apply {
+                minCardPurchase = 3.0
+                maxCardPurchase = 2000.0
+            }
+        )
+
+        assertEquals(3.0, viewModel.giftCardMerchant.value?.minCardPurchase)
+        assertEquals(2000.0, viewModel.giftCardMerchant.value?.maxCardPurchase)
     }
 }

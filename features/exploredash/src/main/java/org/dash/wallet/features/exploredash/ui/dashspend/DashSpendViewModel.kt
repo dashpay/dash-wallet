@@ -407,6 +407,14 @@ class DashSpendViewModel @Inject constructor(
     private val _giftCardMerchant = MutableStateFlow<Merchant?>(null)
     val giftCardMerchant: StateFlow<Merchant?> = _giftCardMerchant.asStateFlow()
 
+    /**
+     * The merchant whose CardsRelay details this view model last read live and found enabled. Null
+     * while a read is pending or after one failed: CardsRelay orders only from those live details,
+     * so a confirmation restored after a rotation cannot order before the new read succeeds.
+     */
+    @Volatile
+    private var cardsRelayLiveDetailsFor: String? = null
+
     fun setGiftCardMerchant(merchant: Merchant?) {
         log.info(
             "setGiftCardMerchant called with merchant: ${merchant?.name}, denominations: ${merchant?.denominations}"
@@ -540,6 +548,13 @@ class DashSpendViewModel @Inject constructor(
                     }
                 }
                 GiftCardProviderType.CardsRelay -> {
+                    if (cardsRelayLiveDetailsFor != it) {
+                        log.warn("CardsRelay order refused: the live details of {} are not loaded", it)
+                        throw CTXSpendException(
+                            "purchaseGiftCard error: the card's live details are not loaded",
+                            ServiceName.CardsRelay
+                        )
+                    }
                     try {
                         cardsRelayRepository.orderGiftcard(
                             cryptoCurrency = Constants.DASH_CURRENCY,
@@ -826,6 +841,10 @@ class DashSpendViewModel @Inject constructor(
      * a caller that must not sell from cached data (CardsRelay) can refuse instead.
      */
     suspend fun refreshedMerchantDetails(merchant: Merchant): Merchant? = withContext(Dispatchers.IO) {
+        val isCardsRelay = selectedProvider == GiftCardProviderType.CardsRelay
+        if (isCardsRelay) {
+            cardsRelayLiveDetailsFor = null
+        }
         // previously this API call would only be made if we didn't have the min and max card values,
         // but now we need to call this every time to get an updated savings percentage and to see if
         // the merchant is enabled
@@ -874,6 +893,9 @@ class DashSpendViewModel @Inject constructor(
                     copy.denominations = apiResponse.denominations
                     copy.denominationsType = apiResponse.denominationsType
                     copy.quantities = apiResponse.quantity
+                    if (isCardsRelay && apiResponse.enabled) {
+                        cardsRelayLiveDetailsFor = merchant.merchantId
+                    }
                 }
             }
         } catch (e: Exception) {
