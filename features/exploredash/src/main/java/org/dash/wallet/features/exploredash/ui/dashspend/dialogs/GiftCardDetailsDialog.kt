@@ -271,19 +271,26 @@ internal fun GiftCardDetailsView(
     var showHowToUse by remember { mutableStateOf(false) }
 
     val hasExceededWaitLimit = uiState.queries >= waitLimitForError
-    // "Taking more time than usual" only holds while the sheet is still asking
-    val shouldShowTimeoutError = !uiState.pollingStopped && when (uiState.status) {
-        GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
-        else -> false
-    }
+    // "Taking more time than usual" only holds while the sheet is still asking, and not for an order
+    // waiting for the right account: the notice says what to do
+    val shouldShowTimeoutError = !uiState.accountRequired && !uiState.pollingStopped &&
+        when (uiState.status) {
+            GiftCardStatus.UNPAID, GiftCardStatus.PAID -> hasExceededWaitLimit
+            else -> false
+        }
     // An error that stopped the polling is final, so it is shown without waiting for the limit: an
     // ended order, or a failure to ask at all (not logged in, no answer) that has no order status
+    // A rejected order shows its error even while polling goes on: a CardsRelay order with a refund to
+    // come is still watched, and the error says the refund is on its way
     // A card that already has its number or link is shown as it is: an error from asking the provider
     // (for another card of the order, or an answer that came late) must not hide it
     // A restored card can have its barcode before its number: that is enough to redeem it
     val hasDetails = uiState.barcode != null ||
         uiState.giftCard?.let { it.number != null || !it.merchantUrl.isNullOrEmpty() } == true
-    val shouldShowError = (shouldShowTimeoutError || uiState.pollingStopped) && uiState.error != null && !hasDetails
+    val shouldShowError = !uiState.accountRequired &&
+        (shouldShowTimeoutError || uiState.pollingStopped || uiState.status == GiftCardStatus.REJECTED) &&
+        uiState.error != null &&
+        !hasDetails
 
     Column(
         modifier = Modifier
@@ -312,6 +319,7 @@ internal fun GiftCardDetailsView(
                 onCopyPin = onCopyPin,
                 onCopyOrder = onCopyOrder,
                 onRefresh = onRefresh,
+                accountRequired = uiState.accountRequired,
                 // a card a partly refunded order did not issue: it will never arrive, so no waiting
                 isNotIssued = uiState.notice != null &&
                     uiState.status == GiftCardStatus.FULFILLED &&
@@ -432,6 +440,7 @@ private fun GiftCardItemCard(
     onCopyPin: (String) -> Unit,
     onCopyOrder: (String) -> Unit,
     onRefresh: () -> Unit,
+    accountRequired: Boolean = false,
     isNotIssued: Boolean = false
 ) {
     val colors = LocalDashColors.current
@@ -445,7 +454,9 @@ private fun GiftCardItemCard(
     val hasPin = !giftCard?.pin.isNullOrEmpty()
     val hasMerchantUrl = !giftCard?.merchantUrl.isNullOrEmpty()
     val hasRedeemUrlChallenge = !giftCard?.redeemUrlChallenge.isNullOrEmpty()
+    // polling stopped until the user signs in to the right account: nothing is on its way yet
     val isLoading = giftCard != null &&
+        !accountRequired &&
         !isNotIssued &&
         !hasNumber &&
         !hasMerchantUrl &&
@@ -458,7 +469,7 @@ private fun GiftCardItemCard(
         }
 
         // Barcode area
-        if (!shouldShowError && !hasMerchantUrl && !isNotIssued) {
+        if (!shouldShowError && !hasMerchantUrl && !isNotIssued && !(accountRequired && barcode == null)) {
             BarcodeSection(
                 barcode = barcode,
                 onMaxBrightness = onMaxBrightness

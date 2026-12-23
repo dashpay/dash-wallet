@@ -35,6 +35,7 @@ import androidx.navigation.fragment.FragmentNavigator
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
@@ -45,6 +46,8 @@ import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.databinding.FragmentDashSpendUserAuthBinding
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CardsRelaySignInError
+import org.dash.wallet.features.exploredash.repository.RetryWait
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
 import org.slf4j.LoggerFactory
 import retrofit2.HttpException
@@ -88,7 +91,8 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
     private val args by navArgs<DashSpendUserAuthFragmentArgs>()
 
     // Set from continueAction() until a request fails, so overlapping submissions (the Continue
-    // button and the keyboard's action key) send one request. A success leaves it set: this view
+    // button and the keyboard's action key) send one request. resendCode() holds it too while a new
+    // code is being sent, so a code is never checked at the same time. A success leaves it set: this view
     // is being replaced, and a second sign-in would stack a second code screen. onViewCreated()
     // resets it, to busy only while a success is still waiting to navigate.
     private var requestInFlight = false
@@ -190,6 +194,11 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     binding.input.setAutofillHints("")
                 }
+
+                if (args.service == GiftCardProviderType.CardsRelay) {
+                    binding.resendCodeButton.isVisible = true
+                    binding.resendCodeButton.setOnClickListener { resendCode(args.service) }
+                }
             }
             else -> {}
         }
@@ -289,14 +298,20 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                 } else {
                     errorMessage = getString(R.string.login_error_title, provider.name)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.error(
                     "DashSpend: error during signup/login to ${provider.name}: ${e::class.simpleName} - ${e.message}",
                     e
                 )
 
-                val message = when (e) {
-                    is HttpException -> e.response()?.errorBody()?.string()
+                val signInError = signInErrorOf(provider, e)
+                val message = when {
+                    signInError != null -> signInErrorMessage(signInError, provider, isCodeStep = false)
+                    // CardsRelay's own text is not for display; its other refusals get the generic message
+                    provider == GiftCardProviderType.CardsRelay -> getString(R.string.login_error_title, provider.name)
+                    e is HttpException -> e.response()?.errorBody()?.string()
                     else -> e.message ?: e::class.simpleName
                 }
                 errorMessage = message ?: getString(R.string.error)
@@ -328,16 +343,23 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
                     viewModel.logEvent(AnalyticsConstants.DashSpend.UNSUCCESSFUL_LOGIN)
                     showVerifyError(getString(R.string.loading_error))
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.error(
                     "DashSpend: verify code failed for ${provider.name}: ${e::class.simpleName} - ${e.message}",
                     e
                 )
                 viewModel.logEvent(AnalyticsConstants.DashSpend.UNSUCCESSFUL_LOGIN)
-                // Only a genuine rejection of the entered code (HTTP 400) is the user's fault;
-                // transient/server/transport errors get a generic message instead of "wrong code".
-                val isInvalidCode = e is CTXSpendException && e.errorCode == 400
-                showVerifyError(getString(if (isInvalidCode) R.string.invaild_code else R.string.loading_error))
+                val signInError = signInErrorOf(provider, e)
+                if (signInError != null) {
+                    showVerifyError(signInErrorMessage(signInError, provider, isCodeStep = true))
+                } else {
+                    // Only a genuine rejection of the entered code (HTTP 400) is the user's fault;
+                    // transient/server/transport errors get a generic message instead of "wrong code".
+                    val isInvalidCode = e is CTXSpendException && e.errorCode == 400
+                    showVerifyError(getString(if (isInvalidCode) R.string.invaild_code else R.string.loading_error))
+                }
             }
             hideLoading()
         }
@@ -378,6 +400,89 @@ class DashSpendUserAuthFragment : Fragment(R.layout.fragment_dash_spend_user_aut
         }
         navController.navigate(directions)
     }
+
+    /**
+     * Emails a new code (CardsRelay). It shares [requestInFlight] with continueAction(), so a code is never
+     * checked while a new one is being sent. CardsRelay enforces the limit on codes (5 per email per hour)
+     * and says how long to wait.
+     */
+    private fun resendCode(provider: GiftCardProviderType) {
+        if (requestInFlight) {
+            return
+        }
+        requestInFlight = true
+        binding.resendCodeButton.isEnabled = false
+        // The code on screen when the resend started: cleared after a success only if the user has not
+        // typed since, so digits entered during the request are kept.
+        val codeAtStart = binding.input.text.toString()
+        // View-scoped for the same reason as authUser().
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                if (viewModel.resendCode(provider)) {
+                    binding.descLabel.setText(R.string.sign_in_new_code_sent)
+                    // the old code and its error no longer apply to the new code
+                    binding.inputWrapper.isErrorEnabled = false
+                    binding.inputErrorTv.isVisible = false
+                    if (binding.input.text.toString() == codeAtStart) {
+                        binding.input.text?.clear()
+                    }
+                } else {
+                    // no email to send it to: the sign-in has to start again
+                    binding.descLabel.setText(R.string.verification_check_email)
+                    showVerifyError(getString(R.string.login_error_title, provider.name))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.error(
+                    "DashSpend: sending a new code failed for ${provider.name}: ${e::class.simpleName} - ${e.message}"
+                )
+                // no new code was sent: an earlier "new code sent" no longer holds
+                binding.descLabel.setText(R.string.verification_check_email)
+                // the resend submits the email, so a validation refusal is about the email
+                showVerifyError(
+                    signInErrorOf(provider, e)?.let { signInErrorMessage(it, provider, isCodeStep = false) }
+                        ?: getString(R.string.loading_error)
+                )
+            }
+            binding.resendCodeButton.isEnabled = true
+            requestInFlight = false
+        }
+    }
+
+    /** The CardsRelay sign-in refusal behind [e]; null for other providers and other failures. */
+    private fun signInErrorOf(provider: GiftCardProviderType, e: Exception): CardsRelaySignInError? =
+        if (provider == GiftCardProviderType.CardsRelay) CardsRelaySignInError.of(e) else null
+
+    private fun signInErrorMessage(
+        error: CardsRelaySignInError,
+        provider: GiftCardProviderType,
+        isCodeStep: Boolean
+    ): String = when (error) {
+        is CardsRelaySignInError.CodeInvalid -> when (val left = error.attemptsLeft) {
+            null -> getString(R.string.invaild_code)
+            0 -> getString(R.string.sign_in_code_invalid_no_attempts_left)
+            else -> resources.getQuantityString(R.plurals.sign_in_code_invalid_attempts_left, left, left)
+        }
+        CardsRelaySignInError.CodeExpired -> getString(R.string.sign_in_code_expired)
+        is CardsRelaySignInError.TooManyAttempts -> error.wait?.let {
+            getString(R.string.sign_in_too_many_attempts, waitText(it))
+        } ?: getString(R.string.sign_in_too_many_attempts_no_wait)
+        is CardsRelaySignInError.RateLimited -> error.wait?.let {
+            getString(R.string.sign_in_rate_limited, waitText(it))
+        } ?: getString(R.string.sign_in_rate_limited_no_wait)
+        CardsRelaySignInError.TemporarilyUnavailable ->
+            getString(R.string.sign_in_temporarily_unavailable, provider.name)
+        CardsRelaySignInError.InvalidInput ->
+            getString(if (isCodeStep) R.string.sign_in_invalid_code else R.string.sign_in_invalid_email)
+    }
+
+    private fun waitText(wait: RetryWait): String =
+        resources.getQuantityString(
+            if (wait.inMinutes) R.plurals.sign_in_wait_minutes else R.plurals.sign_in_wait_seconds,
+            wait.amount,
+            wait.amount
+        )
 
     private fun showVerifyError(message: String) {
         binding.inputWrapper.isErrorEnabled = true
