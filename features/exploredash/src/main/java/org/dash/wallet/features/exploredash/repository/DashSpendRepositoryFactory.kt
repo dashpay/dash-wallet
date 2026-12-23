@@ -65,7 +65,7 @@ class DashSpendRepositoryFactory @Inject constructor(
 
     fun createCardsRelayRepository(): CardsRelayRepository {
         val remoteDataSource = CardsRelayRemoteDataSource(cardsRelayConfig, walletDataProvider)
-        val tokenAuthenticator = TokenAuthenticator(remoteDataSource.buildTokenApi(), cardsRelayConfig)
+        val tokenAuthenticator = remoteDataSource.buildTokenAuthenticator()
         val api = remoteDataSource.buildApi(CardsRelayApi::class.java, tokenAuthenticator)
 
         return CardsRelayRepository(api, cardsRelayConfig, tokenAuthenticator, walletDataProvider)

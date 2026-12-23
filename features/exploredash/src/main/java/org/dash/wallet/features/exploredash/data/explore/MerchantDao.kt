@@ -27,9 +27,6 @@ import org.dash.wallet.features.exploredash.data.explore.model.MerchantInfo
 
 @Dao
 interface MerchantDao : BaseDao<Merchant> {
-    // Merchants whose cards redeem by link (redeemType 'url') are hidden until the in-app redeem
-    // screen lands (dash-wallet #1758/#1759), except CardsRelay's: it is testnet only, and its link
-    // cards open in the external browser with the challenge code copyable from the card.
     // Sorting by distance is approximate - it's done using "flat-earth" Pythagorean formula.
     // It's good enough for our purposes, but if there is a need to display the distance
     // in UI it should be done using map APIs.

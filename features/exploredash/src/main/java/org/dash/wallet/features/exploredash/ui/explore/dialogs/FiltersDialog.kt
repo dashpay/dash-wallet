@@ -26,7 +26,6 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
-import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import org.dash.wallet.common.ui.radio_group.IconifiedViewItem
 import org.dash.wallet.common.ui.radio_group.OptionPickerDialog
@@ -46,9 +45,7 @@ import org.dash.wallet.features.exploredash.ui.extensions.isLocationPermissionGr
 import org.dash.wallet.features.exploredash.ui.extensions.openAppSettings
 import org.dash.wallet.features.exploredash.ui.extensions.registerPermissionLauncher
 import org.dash.wallet.features.exploredash.ui.extensions.runLocationFlow
-import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.dash.wallet.features.exploredash.utils.exploreViewModels
-import javax.inject.Inject
 
 @AndroidEntryPoint
 class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
@@ -60,8 +57,6 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
     private var selectedTerritory: String = ""
     private var dashPaymentOn: Boolean = true
 
-    @Inject
-    lateinit var walletDataProvider: WalletDataProvider
     private var sortOptions = listOf<SortOption>()
 
     private val binding by viewBinding(DialogFiltersBinding::bind)
@@ -133,9 +128,6 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
             .toSet()
         val giftCardsOn = currentPayment != PaymentMethod.DASH
 
-        // CardsRelay is testnet only for now: its merchants are published only in the v5 dataset
-        binding.cardsrelayOption.isVisible = CardsRelayConstants.isAvailable(walletDataProvider.networkId)
-
         dashPaymentOn = currentPayment != PaymentMethod.GIFT_CARD
         binding.dashOption.isChecked = dashPaymentOn
         giftCardOptions().forEach { (provider, option) ->
@@ -191,9 +183,7 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
     private fun giftCardOptions(): List<Pair<String, CheckBox>> = buildList {
         add(GiftCardProviderType.CTX.name to binding.ctxOption)
         add(GiftCardProviderType.PiggyCards.name to binding.piggycardsOption)
-        if (binding.cardsrelayOption.isVisible) {
-            add(GiftCardProviderType.CardsRelay.name to binding.cardsrelayOption)
-        }
+        add(GiftCardProviderType.CardsRelay.name to binding.cardsrelayOption)
     }
 
     private fun anyGiftCardOn() = giftCardOptions().any { (_, option) -> option.isChecked }

@@ -17,8 +17,6 @@
 
 package org.dash.wallet.features.exploredash.utils
 
-import org.dash.wallet.common.money.DashNetworks
-
 /**
  * CardsRelay client API v1. Mainnet uses the production server ([BASE_URL]); testnet and devnets
  * use staging ([DEV_BASE_URL]), which takes testnet DASH. `CardsRelayRemoteDataSource` picks one
@@ -50,7 +48,4 @@ object CardsRelayConstants {
 
     /** Rejected orders whose state still moves on (to paid or to REFUNDED): keep polling them. */
     val REFUND_TO_COME = setOf(REASON_REFUND_PENDING, REASON_QUOTE_EXPIRED, REASON_CANCELLED)
-
-    /** CardsRelay merchants are published only in the testnet explore v5 dataset for now. */
-    fun isAvailable(networkId: String) = networkId != DashNetworks.MAINNET
 }

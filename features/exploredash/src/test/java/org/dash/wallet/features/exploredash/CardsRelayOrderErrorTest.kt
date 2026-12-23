@@ -21,7 +21,9 @@ import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayOrderError
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CardsRelayOrderErrorTest {
@@ -32,35 +34,37 @@ class CardsRelayOrderErrorTest {
     fun unpaidOrdersBlockIsRecognised() {
         val ex = cardsRelay(403, """{"code":"UNPAID_ORDERS_BLOCK","message":"Too many unpaid orders"}""")
         assertEquals("UNPAID_ORDERS_BLOCK", ex.apiErrorCode)
-        assertEquals(CardsRelayOrderError.UNPAID_ORDERS_BLOCK, CardsRelayOrderError.of(ex))
+        assertEquals(CardsRelayOrderError.UNPAID_ORDERS_BLOCK, CardsRelayOrderError.of(ex, isSignedIn = true))
     }
 
     @Test
     fun dailyLimitIsRecognised() {
         val ex = cardsRelay(422, """{"code":"DAILY_LIMIT_REACHED","message":"Daily limit"}""")
-        assertEquals(CardsRelayOrderError.DAILY_LIMIT, CardsRelayOrderError.of(ex))
+        assertEquals(CardsRelayOrderError.DAILY_LIMIT, CardsRelayOrderError.of(ex, isSignedIn = true))
     }
 
     @Test
     fun rateLimitedMeansTryAgainShortly() {
         val ex = cardsRelay(429, """{"code":"RATE_LIMITED","message":"Slow down","retryAfter":30}""")
-        assertEquals(CardsRelayOrderError.TRY_AGAIN_SHORTLY, CardsRelayOrderError.of(ex))
+        assertEquals(CardsRelayOrderError.TRY_AGAIN_SHORTLY, CardsRelayOrderError.of(ex, isSignedIn = true))
     }
 
     @Test
     fun otherCodesKeepTheGenericDialog() {
         // ORDER_REFUSED is deliberately unspecific: no dedicated message, no automatic retry
-        assertNull(CardsRelayOrderError.of(cardsRelay(403, """{"code":"ORDER_REFUSED","message":"x"}""")))
-        assertNull(CardsRelayOrderError.of(cardsRelay(422, """{"code":"OUT_OF_STOCK","message":"x"}""")))
+        val refused = cardsRelay(403, """{"code":"ORDER_REFUSED","message":"x"}""")
+        assertNull(CardsRelayOrderError.of(refused, isSignedIn = true))
+        val outOfStock = cardsRelay(422, """{"code":"OUT_OF_STOCK","message":"x"}""")
+        assertNull(CardsRelayOrderError.of(outOfStock, isSignedIn = true))
     }
 
     @Test
     fun branchesOnTheCodeNotTheStatusOrMessage() {
         // a 403 without the code is not the unpaid-orders block, whatever the message says
-        assertNull(CardsRelayOrderError.of(cardsRelay(403, """{"message":"UNPAID_ORDERS_BLOCK"}""")))
-        assertNull(CardsRelayOrderError.of(cardsRelay(403, "Forbidden")))
-        assertNull(CardsRelayOrderError.of(cardsRelay(403, null)))
-        assertNull(CardsRelayOrderError.of(cardsRelay(403, """{"code":403}""")))
+        assertNull(CardsRelayOrderError.of(cardsRelay(403, """{"message":"UNPAID_ORDERS_BLOCK"}"""), isSignedIn = true))
+        assertNull(CardsRelayOrderError.of(cardsRelay(403, "Forbidden"), isSignedIn = true))
+        assertNull(CardsRelayOrderError.of(cardsRelay(403, null), isSignedIn = true))
+        assertNull(CardsRelayOrderError.of(cardsRelay(403, """{"code":403}"""), isSignedIn = true))
     }
 
     @Test
@@ -71,6 +75,28 @@ class CardsRelayOrderErrorTest {
             403,
             """{"code":"UNPAID_ORDERS_BLOCK"}"""
         )
-        assertNull(CardsRelayOrderError.of(ctx))
+        assertNull(CardsRelayOrderError.of(ctx, isSignedIn = true))
+    }
+
+    @Test
+    fun theProviderTextComesFromTheTypedError() {
+        val ex = cardsRelay(422, """{"code":"OUT_OF_STOCK","message":"No cards left"}""")
+        assertEquals("No cards left", ex.errorKeyText)
+        assertNull(cardsRelay(422, """{"code":"OUT_OF_STOCK","message":" "}""").errorKeyText)
+        assertNull(cardsRelay(500, "Internal Server Error").errorKeyText)
+        assertNull(cardsRelay(500, null).errorKeyText)
+    }
+
+    @Test
+    fun otherProvidersErrorShapesAreNotReadFromACardsRelayBody() {
+        val body = """{"error":"ErrAmountAboveMaximum","fields":{"fiatAmount":["above threshold"]}}"""
+        val ex = cardsRelay(400, body)
+        assertNull(ex.errorKey)
+        assertNull(ex.errorKeyMessage)
+        assertFalse(ex.isLimitError)
+
+        val ctx = CTXSpendException("CTX error", ServiceName.CTXSpend, 400, body)
+        assertEquals("ErrAmountAboveMaximum", ctx.errorKey)
+        assertTrue(ctx.isLimitError)
     }
 }

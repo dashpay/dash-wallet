@@ -524,11 +524,11 @@ platform :android do
     project_id = "dash-wallet-firebase"
     key_file = "#{ENV['PWD']}/.deploy/gc-storage-service-account.json"
     bucket_name = "dash-wallet-firebase.appspot.com"
-    file_name = "explore/explore-v4.db"
+    # v5 is the first dataset with CardsRelay; released wallets before it read v4.
+    file_name = "explore/explore-v5.db"
     if flavor == "prod" || flavor.nil?
       puts "Downloading the production database"
     else
-      # CardsRelay (testnet only) is published only in the v5 dataset
       file_name = "explore/explore-v5-testnet.db"
       puts "Downloading the test database"
     end

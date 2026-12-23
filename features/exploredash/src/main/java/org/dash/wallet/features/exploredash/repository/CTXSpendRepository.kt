@@ -54,7 +54,32 @@ class CTXSpendException(
 
     /** The order was not fulfilled but its payment is being, or has been, refunded: nothing for the user to do. */
     var isRefund: Boolean = false
-    private val errorMap: Map<String, Any>
+
+    /**
+     * The body as a map, parsed on first use, for the CTX and PiggyCards shapes. Always empty for CardsRelay:
+     * its body has another shape and is read through [cardsRelayError] only, so it is parsed once.
+     */
+    private val errorMap: Map<String, Any> by lazy {
+        try {
+            if (errorBody != null && serviceName != ServiceName.CardsRelay) {
+                @Suppress("UNCHECKED_CAST")
+                Gson().fromJson(errorBody, Map::class.java) as? Map<String, Any> ?: emptyMap()
+            } else {
+                emptyMap()
+            }
+        } catch (e: Exception) {
+            emptyMap()
+        }
+    }
+
+    /** The typed CardsRelay error, or null for other providers and for failures without an HTTP status. */
+    val cardsRelayError: CardsRelayApiError? by lazy {
+        if (serviceName == ServiceName.CardsRelay && errorCode != null) {
+            CardsRelayApiError.parse(errorCode, errorBody)
+        } else {
+            null
+        }
+    }
 
     constructor(
         message: ResourceString,
@@ -70,30 +95,17 @@ class CTXSpendException(
         this.txId = txId
     }
 
-    init {
-        errorMap = try {
-            if (errorBody != null) {
-                @Suppress("UNCHECKED_CAST")
-                Gson().fromJson(errorBody, Map::class.java) as? Map<String, Any> ?: emptyMap()
-            } else {
-                emptyMap()
-            }
-        } catch (e: Exception) {
-            emptyMap()
-        }
-    }
-
     /** The provider's error code from a JSON error body (CardsRelay: `code`, UPPER_SNAKE), if there is one. */
     val apiErrorCode: String?
-        get() = errorMap["code"] as? String
+        get() = if (serviceName == ServiceName.CardsRelay) cardsRelayError?.code else errorMap["code"] as? String
 
     /** CTX's key for the error, from a body of the shape {"error": "<key>", "message": "<text>"}. */
     val errorKey: String?
         get() = errorMap["error"] as? String
 
-    /** CTX's English text for the error. For logs and support reports; the screen shows [errorKeyMessage]. */
+    /** The provider's English text for the error. For logs and support reports; the screen shows [errorKeyMessage]. */
     val errorKeyText: String?
-        get() = (errorMap["message"] as? String)?.takeIf { it.isNotBlank() }
+        get() = (cardsRelayError?.message ?: errorMap["message"] as? String)?.takeIf { it.isNotBlank() }
 
     /** The translated message for [errorKey], or null when the key is absent or has none. */
     @get:StringRes
