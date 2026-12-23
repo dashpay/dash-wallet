@@ -18,6 +18,9 @@
 package org.dash.wallet.features.exploredash.ui.explore.dialogs
 
 import android.os.Bundle
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.TextAppearanceSpan
 import android.view.View
 import android.widget.CheckBox
 import androidx.core.view.isVisible
@@ -41,6 +44,7 @@ import org.dash.wallet.features.exploredash.ui.explore.DenomOption
 import org.dash.wallet.features.exploredash.ui.explore.ExploreTopic
 import org.dash.wallet.features.exploredash.ui.explore.ExploreViewModel
 import org.dash.wallet.features.exploredash.ui.explore.FilterMode
+import org.dash.wallet.features.exploredash.ui.explore.ProviderFilter
 import org.dash.wallet.features.exploredash.ui.extensions.isLocationPermissionGranted
 import org.dash.wallet.features.exploredash.ui.extensions.openAppSettings
 import org.dash.wallet.features.exploredash.ui.extensions.registerPermissionLauncher
@@ -118,20 +122,16 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
     }
 
     private fun setupPaymentMethods() {
-        // Initialize spending options based on current filter state. The provider filter holds the
-        // selected gift card providers, comma separated; empty means every provider.
+        // Initialize spending options based on current filter state (see ProviderFilter)
         val currentPayment = viewModel.appliedFilters.value.payment
         val currentProviders = viewModel.appliedFilters.value.provider
-            .split(',')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toSet()
         val giftCardsOn = currentPayment != PaymentMethod.DASH
 
         dashPaymentOn = currentPayment != PaymentMethod.GIFT_CARD
         binding.dashOption.isChecked = dashPaymentOn
         giftCardOptions().forEach { (provider, option) ->
-            option.isChecked = giftCardsOn && (currentProviders.isEmpty() || provider in currentProviders)
+            option.text = giftCardOptionLabel(providerTitle(provider))
+            option.isChecked = giftCardsOn && ProviderFilter.isSelected(currentProviders, provider)
         }
 
         binding.dashOption.setOnCheckedChangeListener { _, isChecked ->
@@ -184,6 +184,29 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
         add(GiftCardProviderType.CTX.name to binding.ctxOption)
         add(GiftCardProviderType.PiggyCards.name to binding.piggycardsOption)
         add(GiftCardProviderType.CardsRelay.name to binding.cardsrelayOption)
+    }
+
+    private fun providerTitle(provider: String): String = getString(
+        when (provider) {
+            GiftCardProviderType.PiggyCards.name -> R.string.piggycards_provider_name
+            GiftCardProviderType.CardsRelay.name -> R.string.cardsrelay_provider_name
+            else -> R.string.ctx_provider_name
+        }
+    )
+
+    /** The provider's name over a smaller "Gift card" subtitle, as the Filters design shows. */
+    private fun giftCardOptionLabel(title: String): CharSequence {
+        val subtitle = getString(R.string.explore_payment_gift_card)
+        return SpannableStringBuilder(title).append('\n').apply {
+            val start = length
+            append(subtitle)
+            setSpan(
+                TextAppearanceSpan(requireContext(), R.style.Caption_Secondary),
+                start,
+                length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
     }
 
     private fun anyGiftCardOn() = giftCardOptions().any { (_, option) -> option.isChecked }
@@ -377,8 +400,7 @@ class FiltersDialog : OffsetDialogFragment(R.layout.dialog_filters) {
                 selectedProviders.isEmpty() -> PaymentMethod.DASH
                 else -> ""
             }
-            // Empty means every provider; otherwise the selected ones, comma separated
-            providerFilter = if (selectedProviders.size == options.size) "" else selectedProviders.joinToString(",")
+            providerFilter = ProviderFilter.of(selectedProviders, options.map { (provider, _) -> provider })
 
             denomOption = if (binding.fixedDenomOption.isChecked && binding.flexibleAmountOption.isChecked) {
                 DenomOption.Both
