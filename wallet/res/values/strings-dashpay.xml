@@ -945,7 +945,7 @@
     <string name="username_pay_problem_fee_failed">The fee couldn\'t be calculated. Change the amount to try again</string>
 
     <!-- MO-1247: confirm and send a private payment to a username (no Figma frame: the External Send confirm sheet) -->
-    <!-- %1$s: the recipient's display name; %2$s: their username -->
+    <!-- %1$s: the recipient's display name, or the title of a payment's outcome; %2$s: the recipient's username -->
     <string name="username_pay_confirm_recipient">%1$s (%2$s)</string>
     <!-- Needs design. %s: the recipient's username -->
     <string name="username_pay_confirm_private_sender">%s won\'t see who sent this payment.</string>

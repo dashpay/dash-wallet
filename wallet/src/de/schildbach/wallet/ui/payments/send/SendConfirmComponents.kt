@@ -327,10 +327,10 @@ internal fun AmountProblemText(problem: AmountEntryProblem?) {
 
 /**
  * The send is running on the app scope. Leaving does not cancel it; the outcome shows when the
- * user opens the external send again.
+ * user opens the external send again. [recipient]: as [ResultContent.recipient].
  */
 @Composable
-internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit) {
+internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit, recipient: String? = null) {
     val colors = LocalDashColors.current
     Box(
         modifier = Modifier
@@ -349,7 +349,7 @@ internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit) {
         ) {
             CircularProgressIndicator(color = colors.dashBlue)
             Text(
-                text = stringResource(R.string.external_send_sending_title),
+                text = overlayTitle(R.string.external_send_sending_title, recipient),
                 style = MyTheme.Typography.TitleMediumSemibold,
                 color = colors.textPrimary,
                 textAlign = TextAlign.Center
@@ -434,7 +434,7 @@ internal fun ResultOverlay(content: ResultContent, onClose: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = stringResource(content.title),
+                        text = overlayTitle(content.title, content.recipient),
                         style = MyTheme.SubtitleSemibold,
                         textAlign = TextAlign.Center,
                         color = colors.textPrimary
@@ -460,12 +460,23 @@ internal fun ResultOverlay(content: ResultContent, onClose: () -> Unit) {
     }
 }
 
-/** What the outcome overlay shows for [result]. */
+/** An overlay's title, followed by whom the payment was to when [recipient] says so. */
+@Composable
+private fun overlayTitle(@StringRes title: Int, recipient: String?): String {
+    val text = stringResource(title)
+    return if (recipient == null) text else stringResource(R.string.username_pay_confirm_recipient, text, recipient)
+}
+
+/**
+ * What the outcome overlay shows for [result]. [recipient]: whom the payment was to, named after
+ * the title when it is not the recipient of the screen below the overlay; null otherwise.
+ */
 internal data class ResultContent(
     @DrawableRes val icon: Int,
     @StringRes val title: Int,
     @StringRes val message: Int,
-    @StringRes val button: Int
+    @StringRes val button: Int,
+    val recipient: String? = null
 )
 
 internal fun resultContentFor(result: ExternalSendResult, afterRestart: Boolean = false): ResultContent = when (result) {

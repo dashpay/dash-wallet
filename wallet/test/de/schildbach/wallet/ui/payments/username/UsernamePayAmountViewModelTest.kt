@@ -1108,7 +1108,7 @@ class UsernamePayAmountViewModelTest {
         assertNull("the second tap gets nothing", vm.confirmedRequest())
         assertTrue(vm.submit(first!!))
         assertFalse("the same request twice", vm.submit(first))
-        assertEquals(UsernamePayStatus.Sending, vm.state.status)
+        assertTrue(vm.state.status is UsernamePayStatus.Sending)
         sendGate?.complete(Unit)
         assertEquals(1, sends.size)
     }
@@ -1122,7 +1122,7 @@ class UsernamePayAmountViewModelTest {
         // Another amount screen (or this one) cannot open or send a second payment meanwhile.
         val other = viewModel()
         other.type("0.02")
-        assertEquals(UsernamePayStatus.Sending, other.state.status)
+        assertTrue(other.state.status is UsernamePayStatus.Sending)
         assertFalse(other.state.canContinue)
         other.onContinue()
         assertNull(other.state.confirm)
@@ -1229,6 +1229,97 @@ class UsernamePayAmountViewModelTest {
         vm.onResultAcknowledged()
         assertTrue(vm.state.finished)
         assertEquals(UsernamePayExecution.Idle, executor.state.value)
+    }
+
+    // ── A payment to another recipient than this screen's ────────────────────
+
+    /** The amount screen of "alice", another identity than "bob"'s, with 0.02 DASH typed. */
+    private fun aliceScreen(): UsernamePayAmountViewModel {
+        val vm = viewModel(
+            savedState = SavedStateHandle(
+                mapOf(
+                    ShieldedPayRecipient.ARG_USERNAME to "alice",
+                    ShieldedPayRecipient.ARG_IDENTITY_ID to org.bitcoinj.core.Base58.encode(ByteArray(32) { 3 })
+                )
+            )
+        )
+        vm.type("0.02")
+        return vm
+    }
+
+    private fun contentOn(vm: UsernamePayAmountViewModel): de.schildbach.wallet.ui.payments.send.ResultContent {
+        val done = vm.state.status as UsernamePayStatus.Done
+        return usernamePayResultContentOf(done.result, done.afterRestart, vm.state.otherRecipientUsername)
+    }
+
+    @Test
+    fun anotherRecipientsPayment_isNamedOnThisScreen_andClosingItKeepsThisDraft() = runTest {
+        val outcomes = listOf(
+            ShieldedTipSendResult.Sent,
+            ShieldedTipSendResult.MayHaveGoneThrough,
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+        )
+        for (outcome in outcomes) {
+            sends.clear()
+            sendResult = outcome
+            val gate = CompletableDeferred<Unit>().also { sendGate = it }
+            val bob = confirming()
+            assertTrue(bob.submit(bob.confirmedRequest()!!))
+            val alice = aliceScreen()
+            // Still one payment at a time, and it says whose it is.
+            assertTrue(alice.state.status is UsernamePayStatus.Sending)
+            assertEquals("bob", alice.state.otherRecipientUsername)
+            assertFalse(alice.state.canContinue)
+
+            gate.complete(Unit)
+            val content = contentOn(alice)
+            assertEquals("bob", content.recipient)
+            assertEquals(usernamePayResultContentOf(outcome).title, content.title)
+            assertEquals(de.schildbach.wallet_test.R.string.external_send_close, content.button)
+
+            alice.onResultAcknowledged()
+            assertEquals(UsernamePayExecution.Idle, executor.state.value)
+            assertFalse("$outcome: bob's payment never ends alice's flow", alice.state.finished)
+            assertEquals("0.02", alice.state.amountText)
+            assertTrue(alice.state.canContinue)
+            assertNull(alice.state.otherRecipientUsername)
+            assertEquals(1, sends.size)
+        }
+    }
+
+    @Test
+    fun aPaymentAcknowledgedOnAnotherRecipientsScreen_stillEndsItsOwnFlow() = runTest {
+        // Bob's screen stays below alice's on the back stack: its paid draft is not offered again.
+        val bob = confirming()
+        val alice = aliceScreen()
+        assertTrue(bob.submit(bob.confirmedRequest()!!))
+        alice.onResultAcknowledged()
+        assertTrue(bob.state.finished)
+        assertFalse(alice.state.finished)
+    }
+
+    @Test
+    fun aNotSentPaymentAcknowledgedOnAnotherRecipientsScreen_canStillBeEditedOnItsOwn() = runTest {
+        sendResult = ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+        val bob = confirming()
+        val alice = aliceScreen()
+        assertTrue(bob.submit(bob.confirmedRequest()!!))
+        alice.onResultAcknowledged()
+        assertFalse(bob.state.finished)
+        assertTrue(bob.state.canContinue)
+    }
+
+    @Test
+    fun theSameRecipientOpenedAgain_showsItsOwnPayment_byIdentityNotByName() = runTest {
+        sendGate = CompletableDeferred()
+        val bob = confirming()
+        assertTrue(bob.submit(bob.confirmedRequest()!!))
+        val again = viewModel(displayName = "Robert")
+        assertNull(again.state.otherRecipientUsername)
+        sendGate?.complete(Unit)
+        assertNull(contentOn(again).recipient)
+        again.onResultAcknowledged()
+        assertTrue(again.state.finished)
     }
 
     @Test

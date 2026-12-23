@@ -38,6 +38,7 @@ import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.service.platform.sdk.dashToCredits
 import de.schildbach.wallet.service.platform.sdk.shieldedBalanceSettled
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceViewModel
+import de.schildbach.wallet.ui.payments.contact.reviewMatchesRecipient
 import de.schildbach.wallet.ui.shielded.fiatTextToDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
@@ -225,6 +226,19 @@ data class UsernamePayAmountUIState(
 
     val recipientLabel: RecipientLabel?
         get() = recipient?.let { recipientLabelOf(it.displayName, it.username) }
+
+    /**
+     * The username the payment of [status] was sent to, when that is another identity than this
+     * screen's [recipient]: the executor runs one payment for the whole app, so this screen can
+     * show one that another recipient's screen started. Null for this recipient's own payment,
+     * and for a previous process's (not known whose).
+     */
+    val otherRecipientUsername: String?
+        get() {
+            val request = usernamePayRequestOf(status) ?: return null
+            val own = recipient != null && reviewMatchesRecipient(request.review, recipient.identityId)
+            return if (own) null else usernameForDisplay(request.username)
+        }
 
     /** What Max is planned for now: null while the balance is not known. */
     val maxPlanKey: PlanKey?
@@ -426,7 +440,7 @@ class UsernamePayAmountViewModel internal constructor(
 
     init {
         executor.state
-            .onEach { execution -> _uiState.update { it.copy(status = usernamePayStatusOf(execution)) } }
+            .onEach { execution -> _uiState.update { it.withStatus(usernamePayStatusOf(execution)) } }
             .launchIn(viewModelScope)
 
         reads.observeShieldedBalance()
@@ -511,6 +525,18 @@ class UsernamePayAmountViewModel internal constructor(
             if (plan != ShieldedSpendPlan.Unavailable) return
             delay(readRetryDelayMs(attempt++))
         }
+    }
+
+    /**
+     * This state mirroring [status]. This recipient's own terminal outcome (sent, or may have gone
+     * through) that is replaced was acknowledged, here or on another recipient's screen opened
+     * over this one: either way it ends this flow, so its paid draft is never offered again.
+     */
+    private fun UsernamePayAmountUIState.withStatus(status: UsernamePayStatus): UsernamePayAmountUIState {
+        val shown = this.status as? UsernamePayStatus.Done
+        val ended = shown?.execution is UsernamePayExecution.Finished && status != shown &&
+            shown.result !is ShieldedTipSendResult.NotSent && otherRecipientUsername == null
+        return copy(status = status, finished = finished || ended)
     }
 
     private suspend fun plan(key: PlanKey): ShieldedSpendPlan = try {
@@ -815,16 +841,19 @@ class UsernamePayAmountViewModel internal constructor(
      * The user closed the outcome. Not sent: back to the amount, and for a plan that stopped
      * holding the amount (and Max) is planned again, for the user to review the new fee before
      * confirming again; nothing is resent by itself. Sent and "may have gone through" end the
-     * flow ([UsernamePayAmountUIState.finished]); neither is ever retried.
+     * flow ([UsernamePayAmountUIState.finished]); neither is ever retried. The outcome of a
+     * payment to another recipient ([UsernamePayAmountUIState.otherRecipientUsername]) never ends
+     * this one's: closing it goes back to this recipient's draft.
      */
     fun onResultAcknowledged() {
-        val status = _uiState.value.status as? UsernamePayStatus.Done ?: return
+        val state = _uiState.value
+        val status = state.status as? UsernamePayStatus.Done ?: return
         val result = status.result
         if (result is ShieldedTipSendResult.NotSent) {
             if (result.reason == ShieldedTipNotSentReason.PLAN_CHANGED) {
                 _uiState.update { it.copy(amountAttempt = it.amountAttempt + 1, maxAttempt = it.maxAttempt + 1) }
             }
-        } else {
+        } else if (state.otherRecipientUsername == null) {
             _uiState.update { it.copy(finished = true, confirm = null, showSourceSheet = false) }
         }
         executor.acknowledge(status.execution)

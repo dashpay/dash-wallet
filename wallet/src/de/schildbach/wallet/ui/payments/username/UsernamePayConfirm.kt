@@ -93,6 +93,21 @@ internal fun usernamePayResultContentOf(result: ShieldedTipSendResult, afterRest
     }
 
 /**
+ * [usernamePayResultContentOf] over a screen whose recipient may not be the payment's:
+ * [otherRecipient] ([UsernamePayAmountUIState.otherRecipientUsername]) names whom it was to, and
+ * the button only closes it (a Not sent payment's Edit would open another recipient's draft).
+ */
+internal fun usernamePayResultContentOf(
+    result: ShieldedTipSendResult,
+    afterRestart: Boolean,
+    otherRecipient: String?
+): ResultContent {
+    val content = usernamePayResultContentOf(result, afterRestart)
+    if (otherRecipient == null) return content
+    return content.copy(button = R.string.external_send_close, recipient = otherRecipient)
+}
+
+/**
  * The System messages under the confirm sheet's rows, in order: that the recipient won't see
  * the sender (Needs design), a warning when the name now pays another address than last time or
  * an earlier payment to it may already have gone through (Needs design), and the review's state

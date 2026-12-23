@@ -179,7 +179,7 @@ class UsernamePayAmountFragment : Fragment() {
             findNavController().popBackStack()
             return
         }
-        // A closed terminal outcome (sent, or may have gone through) ends the flow at Home.
+        // This recipient's closed terminal outcome (sent, or may have gone through) ends the flow at Home.
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.uiState.map { it.finished }.distinctUntilChanged().filter { it }.collect { leaveToHome() }
@@ -308,9 +308,13 @@ fun UsernamePayAmountScreen(uiState: UsernamePayAmountUIState, actions: Username
         uiState.confirm?.let { UsernamePayConfirmSheet(it, actions.onDismissConfirm, actions.onConfirm) }
         when (val status = uiState.status) {
             UsernamePayStatus.Idle, UsernamePayStatus.Busy -> Unit
-            UsernamePayStatus.Sending -> SendingOverlay(shieldedLeg = true, onLeave = actions.onLeave)
+            is UsernamePayStatus.Sending ->
+                SendingOverlay(shieldedLeg = true, onLeave = actions.onLeave, recipient = uiState.otherRecipientUsername)
             is UsernamePayStatus.Done ->
-                ResultOverlay(usernamePayResultContentOf(status.result, status.afterRestart), onClose = actions.onResultClosed)
+                ResultOverlay(
+                    usernamePayResultContentOf(status.result, status.afterRestart, uiState.otherRecipientUsername),
+                    onClose = actions.onResultClosed
+                )
         }
     }
 }

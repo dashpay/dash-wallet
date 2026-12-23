@@ -387,7 +387,7 @@ sealed interface UsernamePayStatus {
     /** The previous process's marker is being read, or an outcome is being acknowledged: nothing can be sent yet. */
     data object Busy : UsernamePayStatus
 
-    data object Sending : UsernamePayStatus
+    data class Sending(val execution: UsernamePayExecution.Sending) : UsernamePayStatus
 
     /**
      * Terminal until acknowledged ([UsernamePayAmountViewModel.onResultAcknowledged]): the
@@ -402,10 +402,17 @@ sealed interface UsernamePayStatus {
     ) : UsernamePayStatus
 }
 
+/** The payment [status] is about; null when there is none, or a previous process's (not known whose). */
+internal fun usernamePayRequestOf(status: UsernamePayStatus): ShieldedTipSendRequest? = when (status) {
+    UsernamePayStatus.Idle, UsernamePayStatus.Busy -> null
+    is UsernamePayStatus.Sending -> status.execution.request
+    is UsernamePayStatus.Done -> (status.execution as? UsernamePayExecution.Finished)?.request
+}
+
 internal fun usernamePayStatusOf(execution: UsernamePayExecution): UsernamePayStatus = when (execution) {
     UsernamePayExecution.Idle -> UsernamePayStatus.Idle
     UsernamePayExecution.Restoring, UsernamePayExecution.Acknowledging -> UsernamePayStatus.Busy
-    is UsernamePayExecution.Sending -> UsernamePayStatus.Sending
+    is UsernamePayExecution.Sending -> UsernamePayStatus.Sending(execution)
     is UsernamePayExecution.Finished -> UsernamePayStatus.Done(execution, execution.result)
     UsernamePayExecution.InterruptedByRestart ->
         UsernamePayStatus.Done(execution, ShieldedTipSendResult.MayHaveGoneThrough, afterRestart = true)
