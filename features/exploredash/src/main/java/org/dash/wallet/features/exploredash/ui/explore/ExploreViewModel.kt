@@ -30,6 +30,7 @@ import org.dash.wallet.common.data.Status
 import org.dash.wallet.common.services.NetworkStateInt
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.explore.ExploreDataSource
 import org.dash.wallet.features.exploredash.data.explore.model.*
@@ -194,6 +195,11 @@ class ExploreViewModel @Inject constructor(
     private val _selectedItem = MutableStateFlow<SearchResult?>(null)
     val selectedItem: StateFlow<SearchResult?>
         get() = _selectedItem.asStateFlow()
+
+    // The gift card provider chosen on the details screen. It is kept here, so the choice survives the
+    // view being recreated (returning from checkout, a configuration change).
+    private val _selectedProvider = MutableStateFlow<GiftCardProviderType>(GiftCardProviderType.CTX)
+    val selectedProvider: StateFlow<GiftCardProviderType> = _selectedProvider.asStateFlow()
 
     private val _isLocationEnabled = MutableLiveData(false)
     val isLocationEnabled: LiveData<Boolean>
@@ -516,6 +522,14 @@ class ExploreViewModel @Inject constructor(
                     providers
                 }
             )
+            // Another merchant starts with its default provider; the open one keeps the user's choice.
+            applyProvider(
+                if ((_selectedItem.value as? Merchant)?.merchantId == id) {
+                    GiftCardProviderOptions.keepOrDefault(_selectedProvider.value.name, merchant.giftCardProviders)
+                } else {
+                    GiftCardProviderOptions.defaultSelection(merchant.giftCardProviders)
+                }
+            )
         }
 
         _selectedItem.value = merchant
@@ -708,8 +722,25 @@ class ExploreViewModel @Inject constructor(
                 item.giftCardProviders
             }
             item.giftCardProviders = GiftCardProviderOptions.forDetails(providers)
+            // A refresh keeps the user's choice while it can still be bought from.
+            applyProvider(
+                GiftCardProviderOptions.keepOrDefault(_selectedProvider.value.name, item.giftCardProviders)
+            )
         }
         _selectedItem.value = item
+    }
+
+    fun selectProvider(provider: GiftCardProviderType) {
+        _selectedProvider.value = provider
+    }
+
+    /** Whether the details still show [merchantId] with [provider] selected. */
+    fun isSelected(merchantId: String?, provider: GiftCardProviderType): Boolean {
+        return (_selectedItem.value as? Merchant)?.merchantId == merchantId && _selectedProvider.value == provider
+    }
+
+    private fun applyProvider(provider: GiftCardProvider?) {
+        provider?.let { selectProvider(GiftCardProviderType.fromProviderName(it.provider)) }
     }
 
     suspend fun isInfoShown(): Boolean =

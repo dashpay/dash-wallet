@@ -38,6 +38,7 @@ import org.dash.wallet.common.data.Resource
 import org.dash.wallet.common.services.NetworkStateInt
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
+import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.explore.ExploreDataSource
 import org.dash.wallet.features.exploredash.data.explore.model.GeoBounds
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
@@ -1100,5 +1101,66 @@ class ExploreViewModelTest {
 
             assertEquals(listOf(refreshed, piggy), (viewModel.selectedItem.value as Merchant).giftCardProviders)
         }
+    }
+
+    private val ctxOffer = GiftCardProvider(1, "m", "CTX", "barcode", 380, true, "min-max", "ctx-m")
+    private val cardsRelayOffer = GiftCardProvider(2, "m", "CardsRelay", "barcode", 260, true, "fixed", "cr-m")
+
+    private fun detailsViewModel() = viewModelIn(
+        "US",
+        mockDataSource {
+            onBlocking { getGiftCardProvidersFor(any()) } doReturn listOf(ctxOffer, cardsRelayOffer)
+        }
+    )
+
+    @Test
+    fun providerChoice_isKeptForTheOpenMerchant_andResetForAnother() = runBlocking {
+        val viewModel = detailsViewModel()
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+        assertEquals(GiftCardProviderType.CTX, viewModel.selectedProvider.value)
+
+        viewModel.selectProvider(GiftCardProviderType.CardsRelay)
+        // the refresh that runs again when the view is recreated, then another location of the merchant
+        val opened = viewModel.selectedItem.value as Merchant
+        viewModel.updateSelectedItem(
+            opened.deepCopy(giftCardProviders = listOf(ctxOffer.copy(savingsPercentage = 1), cardsRelayOffer))
+        )
+        assertEquals(GiftCardProviderType.CardsRelay, viewModel.selectedProvider.value)
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+        assertEquals(GiftCardProviderType.CardsRelay, viewModel.selectedProvider.value)
+
+        viewModel.openMerchantDetails(Merchant(merchantId = "other"))
+        assertEquals(GiftCardProviderType.CTX, viewModel.selectedProvider.value)
+    }
+
+    @Test
+    fun providerChoice_isResetWhenTheMerchantIsOpenedAgainFromTheList() = runBlocking {
+        val viewModel = detailsViewModel()
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+        viewModel.selectProvider(GiftCardProviderType.CardsRelay)
+
+        viewModel.openSearchResults()
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+
+        assertEquals(GiftCardProviderType.CTX, viewModel.selectedProvider.value)
+    }
+
+    @Test
+    fun pendingBuy_isNoLongerSelected_whenARefreshReplacesItsProvider() = runBlocking {
+        val viewModel = detailsViewModel()
+        viewModel.openMerchantDetails(Merchant(merchantId = "m"))
+        assertEquals(true, viewModel.isSelected("m", GiftCardProviderType.CTX))
+
+        val opened = viewModel.selectedItem.value as Merchant
+        viewModel.updateSelectedItem(
+            opened.deepCopy(giftCardProviders = listOf(ctxOffer.copy(active = false), cardsRelayOffer))
+        )
+
+        assertEquals(GiftCardProviderType.CardsRelay, viewModel.selectedProvider.value)
+        assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CTX))
+        assertEquals(true, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
+
+        viewModel.openSearchResults()
+        assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CardsRelay))
     }
 }
