@@ -1,5 +1,6 @@
 package de.schildbach.wallet.ui.send
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -21,10 +22,15 @@ import dagger.hilt.android.flags.FragmentGetContextFix
 import dagger.hilt.internal.GeneratedComponent
 import de.schildbach.wallet.AutoLogout
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.livedata.CheckPinLiveData
+import de.schildbach.wallet.livedata.Resource
+import de.schildbach.wallet.security.BiometricHelper
+import de.schildbach.wallet.ui.CheckPinDialog
 import de.schildbach.wallet.ui.CheckPinViewModel
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.dashpay.DashPayViewModel
 import de.schildbach.wallet_test.R
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -34,6 +40,7 @@ import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.InsufficientMoneyException
 import org.dash.wallet.common.data.PaymentIntent
@@ -41,6 +48,8 @@ import org.dash.wallet.common.data.SecuritySystemStatus
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.services.LockScreenBroadcaster
 import org.dash.wallet.common.ui.PaymentHeaderView
+import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
+import org.dash.wallet.common.ui.dialogs.PaymentOutcomeUnknownWarning
 import org.dash.wallet.common.ui.enter_amount.EnterAmountFragment
 import org.dash.wallet.common.ui.enter_amount.EnterAmountViewModel
 import org.junit.After
@@ -61,6 +70,7 @@ import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import org.dash.wallet.common.money.Coin as NeutralCoin
 import org.dash.wallet.common.R as CommonR
+import kotlin.coroutines.resume
 
 /**
  * How long a PIN entered on the send screen counts: until the session locks, and on a session
@@ -94,6 +104,12 @@ class SendCoinsSessionLockTest {
         }
     }
 
+    /** The real PIN dialog, with the view model its PIN check answers through. */
+    class PinDialog(
+        override val viewModel: CheckPinViewModel,
+        onSuccessOrDismiss: (String?) -> Unit
+    ) : CheckPinDialog(onSuccessOrDismiss)
+
     companion object {
         private const val CONTAINER_ID = 0x7f0f1234
         private const val PIN = "1234"
@@ -115,6 +131,31 @@ class SendCoinsSessionLockTest {
         coEvery { authenticate(any(), any<Boolean>()) } coAnswers { pinAnswer.await() }
     }
 
+    /** Prompts with the real PIN dialog from now on, as SecurityFunctions does. */
+    private fun promptWithPinDialog(): MutableLiveData<Resource<String>> {
+        val pinCheck = CheckPinLiveData(mockk())
+        val pinViewModel = mockk<CheckPinViewModel>(relaxed = true) {
+            every { checkPinLiveData } returns pinCheck
+            every { pin } returns StringBuilder()
+            every { pinLength } returns PIN.length
+            every { getRemainingAttempts() } returns 3
+        }
+        coEvery { authManager.authenticate(any(), any<Boolean>()) } coAnswers {
+            suspendCancellableCoroutine { continuation ->
+                PinDialog(pinViewModel) { continuation.resume(it) }
+                    .show(activity.supportFragmentManager, "pin")
+            }
+        }
+        return pinCheck
+    }
+
+    private val pinDialogOpen: Boolean
+        get() = activity.supportFragmentManager.fragments.any { it is CheckPinDialog }
+
+    private val sendOutcome = MutableStateFlow<SendCoinsViewModel.SendOutcome?>(null)
+    private val paymentOutcomeUnknown = MutableStateFlow(false)
+    private val biometrics = mockk<BiometricHelper>(relaxed = true)
+
     private val dryRunSuccessful = MutableLiveData(true)
     private val dryRun = SendCoinsViewModel.DryRunResult(
         Coin.CENT,
@@ -130,8 +171,10 @@ class SendCoinsSessionLockTest {
         every { address } returns MutableLiveData(ADDRESS)
         every { maxOutputAmount } returns MutableLiveData(Coin.COIN)
         every { contactData } returns MutableLiveData()
-        every { sendOutcome } returns MutableStateFlow(null)
-        every { paymentOutcomeUnknown } returns MutableStateFlow(false)
+        every { sendOutcome } returns this@SendCoinsSessionLockTest.sendOutcome
+        every { paymentOutcomeUnknown } returns this@SendCoinsSessionLockTest.paymentOutcomeUnknown
+        every { biometricHelper } returns biometrics
+        every { consumeSendOutcome(any()) } answers { this@SendCoinsSessionLockTest.sendOutcome.value = null; true }
         every { dryRunException } returns null
         every { everythingPlausible() } returns true
         every { currentDryRun() } returns dryRun
@@ -508,5 +551,135 @@ class SendCoinsSessionLockTest {
         assertFalse(enterAmount.maxSelected)
         tapSend()
         assertPinPrompts(3)
+    }
+
+    /** Opens a prompt with [tap], and its PIN is accepted while the screen is away. */
+    private fun pinAcceptedWhileAway(tap: () -> Unit) {
+        val pinCheck = promptWithPinDialog()
+        tap()
+        assertTrue(pinDialogOpen)
+
+        leave()
+        pinCheck.value = Resource.success(PIN)
+        comeBack()
+
+        assertFalse(pinDialogOpen)
+    }
+
+    @Test
+    fun onAQuickScan_aPinForTheBalanceAcceptedWhileAway_doesNotCount() {
+        payingMoreThanTheBalance()
+        open(quickScan = true)
+
+        pinAcceptedWhileAway { tapBalanceEye() }
+
+        assertFalse(balanceRevealed)
+        assertEquals("", errorShown)
+        tapBalanceEye()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun onAQuickScan_aPinForMaxAcceptedWhileAway_doesNotCount() {
+        open(quickScan = true)
+
+        pinAcceptedWhileAway { tapMax() }
+
+        assertFalse(enterAmount.didAuthorize)
+        assertFalse(enterAmount.maxSelected)
+        assertEquals(NeutralCoin.CENT, enterAmountViewModel.amount.value)
+    }
+
+    @Test
+    fun onAQuickScan_aPinForSendAcceptedWhileAway_doesNotCount() {
+        open(quickScan = true)
+
+        pinAcceptedWhileAway { tapSend() }
+
+        assertNull(confirmation)
+        tapBalanceEye()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun aPinAcceptedWhileAway_doesNotCount_ifTheSessionLockedMeanwhile() {
+        open(quickScan = false)
+        val pinCheck = promptWithPinDialog()
+        tapBalanceEye()
+
+        leave()
+        pinCheck.value = Resource.success(PIN)
+        sessionTimedOut = true
+        comeBack()
+
+        assertFalse(balanceRevealed)
+    }
+
+    @Test
+    fun aPinEnteredInTheDialog_counts_alsoOnAQuickScanThatWasLeftBefore() {
+        open(quickScan = true)
+        leave()
+        comeBack()
+        val pinCheck = promptWithPinDialog()
+        tapBalanceEye()
+
+        pinCheck.value = Resource.success(PIN)
+        idle()
+
+        assertTrue(balanceRevealed)
+        assertFalse(pinDialogOpen)
+    }
+
+    @Test
+    fun aConfigurationChange_leavesThePinDialogOpen() {
+        open(quickScan = true)
+        promptWithPinDialog()
+        tapBalanceEye()
+
+        ReflectionHelpers.setField(Activity::class.java, activity, "mChangingConfigurations", true)
+        leave()
+
+        assertTrue(pinDialogOpen)
+    }
+
+    @Test
+    fun comingBack_cancelsAPendingBiometricPrompt_butLeavingDoesNot() {
+        open(quickScan = true)
+        clearMocks(biometrics, answers = false)
+
+        leave()
+        verify(exactly = 0) { biometrics.cancelPending() }
+        comeBack()
+
+        verify(exactly = 1) { biometrics.cancelPending() }
+    }
+
+    @Test
+    fun aFailedSendsMessage_staysAfterLeavingAndComingBack() {
+        open(quickScan = true)
+        sendOutcome.value = SendCoinsViewModel.SendOutcome.Failed(IllegalStateException("failed"), false)
+        idle()
+        val message = activity.supportFragmentManager.fragments.filterIsInstance<AdaptiveDialog>().single()
+
+        leave()
+        comeBack()
+
+        assertTrue(message.isAdded)
+        assertTrue(message.requireDialog().isShowing)
+    }
+
+    @Test
+    fun theOutcomeUnknownWarning_staysAfterLeavingAndComingBack() {
+        open(quickScan = true)
+        paymentOutcomeUnknown.value = true
+        idle()
+
+        leave()
+        comeBack()
+
+        val warning = activity.supportFragmentManager
+            .findFragmentByTag(PaymentOutcomeUnknownWarning.TAG) as AdaptiveDialog
+        assertTrue(warning.requireDialog().isShowing)
+        assertFalse(activity.isFinishing)
     }
 }

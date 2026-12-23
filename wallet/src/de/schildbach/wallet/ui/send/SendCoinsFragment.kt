@@ -34,6 +34,7 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.integration.android.BitcoinIntegration
 import de.schildbach.wallet.ui.dashpay.DashPayViewModel
+import de.schildbach.wallet.ui.CheckPinDialog
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet.util.AnrException
@@ -322,8 +323,27 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
      */
     override fun onStart() {
         super.onStart()
+        // A fingerprint accepted while the screen was away is delivered after this: too late. Not
+        // cancelled in onStop, where the pending prompt may already be the next activity's.
+        viewModel.biometricHelper.cancelPending()
         if (readLockedNow()) {
             onSessionLocked()
+        }
+    }
+
+    /**
+     * Leaving the screen ends an open PIN prompt (Send, the balance eye, Max, or the PIN after
+     * Confirm) as cancelled. Otherwise a PIN checked while the screen is away would be delivered
+     * when it starts again, after [onStart] revoked the authorization, and count again. Only the
+     * PIN prompt: a confirmation asks again ([ensureStillAuthorized]), and the message of a failed
+     * send must stay.
+     */
+    override fun onStop() {
+        super.onStop()
+        if (!requireActivity().isChangingConfigurations) {
+            requireActivity().supportFragmentManager.fragments
+                .filterIsInstance<CheckPinDialog>()
+                .forEach { it.dismissAllowingStateLoss() }
         }
     }
 
