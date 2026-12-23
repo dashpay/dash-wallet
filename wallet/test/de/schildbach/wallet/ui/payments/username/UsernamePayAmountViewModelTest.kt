@@ -1202,6 +1202,34 @@ class UsernamePayAmountViewModelTest {
     }
 
     @Test
+    fun plansMadeAgain_neverChangeTheOpenConfirm() = runTest {
+        val planned = FakePlanner()
+        var ready = true
+        val planner = object : ShieldedSpendPlanner {
+            override suspend fun plan(source: ShieldedPaySource, amount: ShieldedSpendAmount): ShieldedSpendPlan =
+                if (ready) planned.plan(source, amount) else ShieldedSpendPlan.Unavailable
+        }
+        val vm = viewModel(planner)
+        vm.type("0.01")
+        vm.onContinue()
+        val confirm = vm.state.confirm!!
+
+        // The balance moves while the sheet is open: planned again, at first with nothing to plan from.
+        ready = false
+        shielded.value = Dash(9_000_000)
+        assertEquals(ShieldedSpendPlan.Unavailable, vm.state.currentPlan)
+        assertSame(confirm, vm.state.confirm)
+        ready = true
+        advanceTimeBy(readRetryDelayMs(0) + 1)
+        assertTrue(vm.state.currentPlan is ShieldedSpendPlan.Planned)
+        assertTrue("another plan than the confirmed one", vm.state.currentPlan !== confirm.plan)
+        assertSame(confirm, vm.state.confirm)
+
+        assertTrue(vm.submit(vm.confirmedRequest()!!))
+        assertSame("what was shown is what is sent", confirm.plan, sends.single().plan)
+    }
+
+    @Test
     fun anUnconfirmedOutcome_isTerminal_andNeverRetried() = runTest {
         sendResult = ShieldedTipSendResult.MayHaveGoneThrough
         val vm = confirming()
