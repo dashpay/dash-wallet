@@ -266,13 +266,15 @@ class SignRequestProcessorTest {
     }
 
     @Test
-    fun `a record that a wallet reset removed is not sent when no copy left the device`() = runTest {
+    fun `a removed record stays pending although the caller saw it before anything was sent`() = runTest {
         signer.outcome = { SubmitOutcome.NotSent }
         val processor = processor()
         processor.approve()
         val record = store.records.single()
         store.reset()
-        assertEquals(SubmitResult.NotSent, processor.resume(record))
+        // Another screen may have sent it after the caller read it.
+        assertFalse(processor.mayHaveBeenSent(record))
+        assertEquals(SubmitResult.Pending(TX_ID), processor.resume(record))
         assertEquals(1, signer.submissions.size)
     }
 

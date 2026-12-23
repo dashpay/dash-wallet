@@ -76,8 +76,9 @@ class SignRequestViewModelTest {
     @After
     fun tearDown() = Dispatchers.resetMain()
 
+    private val identityReady = MutableStateFlow<Result<Unit>?>(Result.success(Unit))
     private val identities = mockk<IdentityRepository>().also { repository ->
-        every { repository.initializationResult } returns MutableStateFlow(Result.success(Unit))
+        every { repository.initializationResult } returns identityReady
         every { repository.blockchainIdentity } answers {
             activeId?.let { id ->
                 mockk<BlockchainIdentity> {
@@ -195,6 +196,14 @@ class SignRequestViewModelTest {
         viewModel.approve { true }
         runCurrent()
         assertTrue(signer.signedWith.isEmpty())
+    }
+
+    @Test
+    fun `a review ends as too far ahead when the device clock moves back`() = test {
+        val viewModel = reviewing()
+        clockShift = -7_200_000
+        advanceTimeBy(60_001)
+        assertEquals(SignEnd.TooFarAhead, viewModel.state.end)
     }
 
     @Test
@@ -345,6 +354,23 @@ class SignRequestViewModelTest {
         assertEquals(SignStep.REVIEW, viewModel.state.step)
         assertNull(viewModel.state.end)
         assertTrue(signer.signedWith.isEmpty())
+        viewModel.dismiss()
+    }
+
+    @Test
+    fun `a wallet that locks while the identity loads signs nothing and goes back to the review`() = test {
+        val viewModel = reviewing()
+        identityReady.value = null
+        viewModel.approve { unlocked }
+        runCurrent()
+        assertEquals(SignStep.SIGNING, viewModel.state.step)
+        unlocked = false
+        identityReady.value = Result.success(Unit)
+        runCurrent()
+        assertTrue(signer.signedWith.isEmpty())
+        assertEquals(SignStep.REVIEW, viewModel.state.step)
+        assertNotNull(viewModel.state.review)
+        assertNull(viewModel.state.end)
         viewModel.dismiss()
     }
 

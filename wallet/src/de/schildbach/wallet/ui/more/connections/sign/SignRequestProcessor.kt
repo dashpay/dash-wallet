@@ -141,7 +141,8 @@ class SignRequestProcessor @Inject constructor(
         // Read again under the lock: the outcome may have been settled, or the wallet reset, meanwhile.
         find(record.network, hash)?.let { submit(it) }
             ?: store.refusal(record.network, hash)?.result
-            ?: unsent(record, mayHaveBeenSent(record))
+            // [record] can be older than a send by another screen, so it is no proof that nothing was sent.
+            ?: SubmitResult.Pending(record.transactionId)
     }
 
     /** Nothing was sent now, which settles nothing while an earlier copy may be out. */

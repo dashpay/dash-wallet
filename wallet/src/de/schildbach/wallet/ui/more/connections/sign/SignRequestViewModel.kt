@@ -283,10 +283,11 @@ class SignRequestViewModel @Inject constructor(
                     transition = request.transition,
                     review = reviewed,
                     checkBeforeSigning = {
-                        if (!isUnlocked()) throw WalletLockedException()
                         requireNetwork(request)
                         requireActive(reviewed.identityId)
                         requireFresh(request)
+                        // Last: the wallet can lock while the identity is awaited.
+                        if (!isUnlocked()) throw WalletLockedException()
                     },
                     checkBeforeStoring = {
                         requireNetwork(request)
@@ -405,11 +406,14 @@ class SignRequestViewModel @Inject constructor(
     }
 
     private fun requireFresh(request: SignRequest) {
-        when (request.freshness(clock())) {
-            SignFreshness.FRESH -> Unit
-            SignFreshness.EXPIRED -> throw RefusedException(SignEnd.Expired)
-            SignFreshness.TOO_FAR_AHEAD -> throw RefusedException(SignEnd.TooFarAhead)
-        }
+        staleEnd(request)?.let { throw RefusedException(it) }
+    }
+
+    /** Why the expiry refuses [request] now, or null while it is fresh. */
+    private fun staleEnd(request: SignRequest): SignEnd? = when (request.freshness(clock())) {
+        SignFreshness.FRESH -> null
+        SignFreshness.EXPIRED -> SignEnd.Expired
+        SignFreshness.TOO_FAR_AHEAD -> SignEnd.TooFarAhead
     }
 
     private suspend fun requireActive(identityId: String) {
@@ -464,16 +468,18 @@ class SignRequestViewModel @Inject constructor(
         null
     }
 
-    /** Keeps "valid for" current and ends the review when the request expires on the screen. */
+    /** Keeps "valid for" current and ends the review when the request stops being fresh on the screen. */
     private fun watchExpiry(request: SignRequest) {
         expiryJob?.cancel()
         expiryJob = viewModelScope.launch {
-            while (request.freshness(clock()) == SignFreshness.FRESH) {
+            var end = staleEnd(request)
+            while (end == null) {
                 _uiState.update { it.copy(review = it.review?.copy(minutesLeft = minutesLeft(request))) }
                 val left = request.expiresAt * 1000 - clock()
                 delay((left % 60_000).let { if (it == 0L) 60_000L else it }.coerceAtLeast(1L))
+                end = staleEnd(request)
             }
-            finish(SignEnd.Expired)
+            finish(end)
         }
     }
 
