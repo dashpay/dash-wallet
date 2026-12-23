@@ -1,0 +1,512 @@
+package de.schildbach.wallet.ui.send
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.os.Bundle
+import android.os.Looper
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.datastore.preferences.core.Preferences
+import androidx.fragment.app.DialogFragment
+import androidx.fragment.app.Fragment
+import androidx.fragment.app.FragmentManager
+import androidx.lifecycle.MutableLiveData
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import dagger.hilt.android.flags.FragmentGetContextFix
+import dagger.hilt.internal.GeneratedComponent
+import de.schildbach.wallet.AutoLogout
+import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.ui.CheckPinViewModel
+import de.schildbach.wallet.ui.LockScreenActivity
+import de.schildbach.wallet.ui.dashpay.DashPayViewModel
+import de.schildbach.wallet_test.R
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.slot
+import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import org.bitcoinj.core.Coin
+import org.bitcoinj.core.InsufficientMoneyException
+import org.dash.wallet.common.data.PaymentIntent
+import org.dash.wallet.common.data.SecuritySystemStatus
+import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.services.LockScreenBroadcaster
+import org.dash.wallet.common.ui.PaymentHeaderView
+import org.dash.wallet.common.ui.enter_amount.EnterAmountFragment
+import org.dash.wallet.common.ui.enter_amount.EnterAmountViewModel
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
+import org.dash.wallet.common.money.Coin as NeutralCoin
+import org.dash.wallet.common.R as CommonR
+
+/**
+ * How long a PIN entered on the send screen counts: until the session locks, and on a session
+ * that is locked already (a quick scan) until the screen is left. Runs the real [SendCoinsFragment]
+ * in a real [LockScreenActivity]; both, and the fragments under them, are created without the
+ * Hilt graph (as in LockScreenActivityCreateGateTest), with their collaborators set by hand.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(application = SendCoinsSessionLockTest.HostApplication::class, sdk = [29], qualifiers = "w411dp-h891dp")
+class SendCoinsSessionLockTest {
+
+    /** Answers the one flag every generated Hilt fragment base reads from the application. */
+    class HostApplication :
+        Application(),
+        GeneratedComponent,
+        FragmentGetContextFix.FragmentGetContextFixEntryPoint {
+        override fun getDisableFragmentGetContextFix(): Set<Boolean> = emptySet()
+    }
+
+    /** The send activity, without its navigation graph: hosts [SendCoinsFragment] directly. */
+    class HostActivity : LockScreenActivity() {
+        lateinit var viewModels: Map<Class<*>, ViewModel>
+        override val defaultViewModelProviderFactory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = viewModels.getValue(modelClass) as T
+        }
+
+        override fun onCreateWithWallet(savedInstanceState: Bundle?) {
+            super.onCreateWithWallet(savedInstanceState)
+            setContentView(FrameLayout(this).apply { id = CONTAINER_ID })
+        }
+    }
+
+    companion object {
+        private const val CONTAINER_ID = 0x7f0f1234
+        private const val PIN = "1234"
+        private const val ADDRESS = "yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U"
+    }
+
+    private val lockScreenBroadcaster = LockScreenBroadcaster()
+    private val logoutListener = slot<AutoLogout.OnLogoutListener>()
+    private var sessionTimedOut = false
+    private val autoLogout = mockk<AutoLogout>(relaxed = true) {
+        every { shouldLogout() } answers { sessionTimedOut }
+        every { setOnLogoutListener(capture(logoutListener)) } returns Unit
+    }
+
+    /** What the next PIN prompt answers: null is refused. */
+    private var pinAnswer = CompletableDeferred<String?>(PIN)
+    private val authManager = mockk<AuthenticationManager>(relaxed = true) {
+        every { getHealth() } returns SecuritySystemStatus.HEALTHY
+        coEvery { authenticate(any(), any<Boolean>()) } coAnswers { pinAnswer.await() }
+    }
+
+    private val dryRunSuccessful = MutableLiveData(true)
+    private val dryRun = SendCoinsViewModel.DryRunResult(
+        Coin.CENT,
+        mockk(relaxed = true),
+        emptyWallet = false,
+        feeEstimate = Coin.valueOf(226),
+        payee = Any()
+    )
+    private val sendViewModel = mockk<SendCoinsViewModel>(relaxed = true) {
+        every { isBlockchainReplaying } returns MutableLiveData(false)
+        every { dryRunSuccessful } returns this@SendCoinsSessionLockTest.dryRunSuccessful
+        every { state } returns MutableLiveData(SendCoinsViewModel.State.INPUT)
+        every { address } returns MutableLiveData(ADDRESS)
+        every { maxOutputAmount } returns MutableLiveData(Coin.COIN)
+        every { contactData } returns MutableLiveData()
+        every { sendOutcome } returns MutableStateFlow(null)
+        every { paymentOutcomeUnknown } returns MutableStateFlow(false)
+        every { dryRunException } returns null
+        every { everythingPlausible() } returns true
+        every { currentDryRun() } returns dryRun
+        every { shouldAdjustAmount() } returns false
+        every { isSpendingConfirmationEnabled } returns false
+        every { maxBlockedByCatchUp } returns false
+        every { isDashToFiatPreferred } returns true
+        every { basePaymentIntent } returns PaymentIntent.fromAddress(ADDRESS, null)
+        every { submitPayment(any(), any(), any(), any()) } returns true
+    }
+    private val enterAmountViewModel by lazy {
+        EnterAmountViewModel(
+            SavedStateHandle(),
+            mockk { every { observeExchangeRate(any()) } returns emptyFlow() },
+            mockk(relaxed = true) {
+                every { observe(any<Preferences.Key<String>>()) } returns emptyFlow()
+            }
+        )
+    }
+
+    private lateinit var controller: ActivityController<HostActivity>
+    private lateinit var activity: HostActivity
+    private lateinit var screen: SendCoinsFragment
+
+    /** A contact send ([quickScan] false) or a quick scan: both keep unlocked and hide the balance. */
+    private fun open(quickScan: Boolean) {
+        val context = RuntimeEnvironment.getApplication()
+        shadowOf(context.packageManager).addOrUpdateActivity(
+            ActivityInfo().apply {
+                packageName = context.packageName
+                name = HostActivity::class.java.name
+                exported = false
+                theme = R.style.My_Theme
+            }
+        )
+        controller = Robolectric.buildActivity(
+            HostActivity::class.java,
+            Intent(context, HostActivity::class.java)
+                .putExtra(LockScreenActivity.INTENT_EXTRA_KEEP_UNLOCKED, true)
+                .putExtra(LockScreenActivity.INTENT_EXTRA_NO_BLOCKCHAIN_SERVICE, true)
+        )
+        activity = controller.get()
+        markHiltInjected(activity)
+        activity.walletApplication = mockk(relaxed = true) {
+            every { isWalletLoadDegraded } returns false
+            every { isLaunchWalletLoadInProgress } returns false
+            every { whenLaunchWalletLoadFinishes(any()) } returns false
+            every { isWipeInProgress } returns false
+            every { observeTotalBalance() } returns emptyFlow()
+            every { autoLogout } returns this@SendCoinsSessionLockTest.autoLogout
+        }
+        activity.walletData = mockk(relaxed = true)
+        activity.lockScreenBroadcaster = lockScreenBroadcaster
+        activity.configuration = mockk(relaxed = true) {
+            every { autoLogoutEnabled } returns true
+            every { remindBackupSeed } returns false
+            every { pinLength } returns PIN.length
+        }
+        activity.restartService = mockk(relaxed = true)
+        // PinRetryController's class initializer reads the application's preferences.
+        ReflectionHelpers.setStaticField(WalletApplication::class.java, "instance", activity.walletApplication)
+        activity.pinRetryController = mockk(relaxed = true)
+        activity.biometricHelper = mockk(relaxed = true)
+        activity.packageInfoProvider = mockk(relaxed = true)
+        activity.authenticationManager = authManager
+        activity.analyticsService = mockk(relaxed = true)
+        activity.viewModels = mapOf(
+            CheckPinViewModel::class.java to mockk<CheckPinViewModel>(relaxed = true) {
+                every { pin } returns StringBuilder()
+                every { authenticationHealth } returns emptyFlow()
+            },
+            SendCoinsViewModel::class.java to sendViewModel,
+            EnterAmountViewModel::class.java to enterAmountViewModel,
+            DashPayViewModel::class.java to mockk<DashPayViewModel>(relaxed = true)
+        )
+        activity.supportFragmentManager.registerFragmentLifecycleCallbacks(
+            object : FragmentManager.FragmentLifecycleCallbacks() {
+                override fun onFragmentPreAttached(fm: FragmentManager, f: Fragment, context: Context) {
+                    markHiltInjected(f)
+                    when (f) {
+                        is SendCoinsFragment -> {
+                            f.authManager = authManager
+                            f.lockScreenBroadcaster = lockScreenBroadcaster
+                        }
+                        is EnterAmountFragment -> f.authManager = authManager
+                    }
+                }
+            },
+            true
+        )
+        controller.create()
+        screen = SendCoinsFragment().apply {
+            arguments = SendCoinsFragmentArgs(PaymentIntent.fromAddress(ADDRESS, null), quickScan).toBundle()
+        }
+        // As the navigation graph is set: before the activity starts.
+        activity.supportFragmentManager.beginTransaction().add(CONTAINER_ID, screen).commitNow()
+        controller.start().resume().visible()
+        enterAmount.setAmount(NeutralCoin.CENT)
+        idle()
+    }
+
+    /** Every generated Hilt base in the hierarchy skips its inject(). */
+    private fun markHiltInjected(target: Any) {
+        var type: Class<*>? = target.javaClass
+        while (type != null) {
+            if (type.simpleName.startsWith("Hilt_")) {
+                ReflectionHelpers.setField(type, target, "injected", true)
+            }
+            type = type.superclass
+        }
+    }
+
+    private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
+    private val enterAmount: EnterAmountFragment
+        get() = screen.childFragmentManager.findFragmentById(R.id.enter_amount_fragment_placeholder)
+            as EnterAmountFragment
+
+    private val balanceRevealed: Boolean
+        get() = screen.requireView().findViewById<PaymentHeaderView>(R.id.payment_header).revealBalance
+
+    private val errorShown: String
+        get() = enterAmount.requireView().findViewById<TextView>(CommonR.id.error_label).text.toString()
+
+    private val insufficientFunds: String
+        get() = activity.getString(R.string.send_coins_error_insufficient_money)
+
+    private val confirmation: DialogFragment?
+        get() = activity.supportFragmentManager.fragments.filterIsInstance<ConfirmTransactionDialog>().firstOrNull()
+
+    private fun click(view: View) {
+        assertTrue("clickable", view.isEnabled)
+        view.performClick()
+        idle()
+    }
+
+    private fun tapBalanceEye() = click(screen.requireView().findViewById(CommonR.id.hide_button))
+    private fun tapSend() = click(enterAmount.requireView().findViewById(CommonR.id.continue_btn))
+    private fun tapMax() = click(enterAmount.requireView().findViewById(CommonR.id.max_button))
+    private fun tapConfirm() = click(confirmation!!.requireView().findViewById(R.id.confirm_payment))
+
+    /** The auto-logout timer fires: it calls the last started activity, stopped or not. */
+    private fun timerLocks() {
+        sessionTimedOut = true
+        logoutListener.captured.onLogout(false)
+        idle()
+    }
+
+    /** The correct PIN on this activity's lock screen. */
+    private fun unlock() {
+        sessionTimedOut = false
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            LockScreenActivity::class.java,
+            activity,
+            "onCorrectPin",
+            ClassParameter.from(String::class.java, PIN)
+        )
+        idle()
+    }
+
+    private fun leave() {
+        controller.pause().stop()
+        idle()
+    }
+
+    private fun comeBack() {
+        controller.start().resume()
+        idle()
+    }
+
+    private fun payingMoreThanTheBalance() {
+        every { sendViewModel.dryRunException } returns InsufficientMoneyException(Coin.CENT)
+        every { sendViewModel.isCurrentPaymentUnaffordable } returns true
+        every { sendViewModel.currentDryRun() } returns null
+        dryRunSuccessful.value = false
+    }
+
+    private fun assertPinPrompts(count: Int) =
+        coVerify(exactly = count) { authManager.authenticate(any(), any<Boolean>()) }
+
+    private fun assertSubmitted(count: Int) =
+        verify(exactly = count) { sendViewModel.submitPayment(any(), any(), any(), any()) }
+
+    @After
+    fun tearDown() {
+        if (::controller.isInitialized) {
+            controller.pause().stop().destroy()
+        }
+        ReflectionHelpers.setStaticField(WalletApplication::class.java, "instance", null)
+    }
+
+    @Test
+    fun openedFromTheUnlockedApp_showsTheShortfallAtOnce() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+
+        assertEquals(insufficientFunds, errorShown)
+        assertPinPrompts(0)
+    }
+
+    @Test
+    fun aQuickScan_hidesTheShortfallUntilThePin() {
+        payingMoreThanTheBalance()
+        open(quickScan = true)
+        assertEquals("", errorShown)
+
+        tapSend()
+
+        assertPinPrompts(1)
+        assertEquals(insufficientFunds, errorShown)
+    }
+
+    @Test
+    fun aLockWhileTheScreenIsOpen_endsThePin_alsoOnceUnlockedAgain() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+        tapBalanceEye()
+        assertTrue(balanceRevealed)
+        assertPinPrompts(1)
+
+        timerLocks()
+        assertFalse(balanceRevealed)
+        unlock()
+
+        assertFalse(balanceRevealed)
+        assertEquals("", errorShown)
+        tapBalanceEye()
+        assertPinPrompts(2)
+        assertTrue(balanceRevealed)
+        assertEquals(insufficientFunds, errorShown)
+    }
+
+    @Test
+    fun aLockWhileTheScreenIsStopped_endsThePin_evenIfTheSessionReadsUnlockedOnReturn() {
+        open(quickScan = false)
+        tapBalanceEye()
+
+        leave()
+        timerLocks()
+        sessionTimedOut = false
+        comeBack()
+
+        assertFalse(balanceRevealed)
+        tapSend()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun aLockAndUnlockOnAnotherScreen_endsThePin() {
+        open(quickScan = false)
+        tapBalanceEye()
+
+        leave()
+        lockScreenBroadcaster.notifyUnlocked()
+        comeBack()
+
+        assertFalse(balanceRevealed)
+        tapSend()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun aLockTheTimerHasNotReportedYet_endsThePinOnReturn() {
+        open(quickScan = false)
+        tapBalanceEye()
+
+        leave()
+        sessionTimedOut = true // e.g. the device was locked
+        comeBack()
+
+        assertFalse(balanceRevealed)
+        tapSend()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun onAnUnlockedSession_thePinStillCountsAfterLeavingAndComingBack() {
+        open(quickScan = false)
+        tapBalanceEye()
+
+        leave()
+        comeBack()
+
+        assertTrue(balanceRevealed)
+        tapSend()
+        assertPinPrompts(1)
+        assertNotNull(confirmation)
+    }
+
+    @Test
+    fun onAQuickScan_thePinCountsUntilTheScreenIsLeft() {
+        open(quickScan = true)
+        tapBalanceEye()
+        // A dialog or a system prompt over the screen only pauses it.
+        controller.pause().resume()
+        idle()
+        assertTrue(balanceRevealed)
+
+        leave()
+        comeBack()
+
+        assertFalse(balanceRevealed)
+        tapSend()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun aConfirmationLeftOpen_asksForThePinAgainBeforeItSends() {
+        open(quickScan = true)
+        tapSend()
+        assertPinPrompts(1)
+        leave()
+        comeBack()
+
+        tapConfirm()
+
+        assertPinPrompts(2)
+        assertSubmitted(1)
+    }
+
+    @Test
+    fun aConfirmationLeftOpen_sendsNothingWithoutThePin() {
+        open(quickScan = true)
+        tapSend()
+        leave()
+        comeBack()
+        pinAnswer = CompletableDeferred(null as String?)
+
+        tapConfirm()
+
+        assertPinPrompts(2)
+        assertSubmitted(0)
+    }
+
+    @Test
+    fun aConfirmation_sendsWithoutAnotherPin_whileTheFirstCounts() {
+        open(quickScan = true)
+        tapSend()
+
+        tapConfirm()
+
+        assertPinPrompts(1)
+        assertSubmitted(1)
+    }
+
+    @Test
+    fun aLock_dismissesTheConfirmation_andSendsNothing() {
+        open(quickScan = false)
+        tapSend()
+        assertNotNull(confirmation)
+
+        timerLocks()
+        unlock()
+
+        assertNull(confirmation)
+        assertSubmitted(0)
+    }
+
+    @Test
+    fun aPinStillBeingCheckedWhenTheSessionLocks_doesNotCount() {
+        open(quickScan = false)
+        pinAnswer = CompletableDeferred()
+        tapSend()
+        tapMax()
+        assertPinPrompts(2)
+
+        timerLocks()
+        pinAnswer.complete(PIN)
+        idle()
+        unlock()
+
+        assertNull(confirmation)
+        assertFalse(enterAmount.didAuthorize)
+        assertFalse(enterAmount.maxSelected)
+        tapSend()
+        assertPinPrompts(3)
+    }
+}

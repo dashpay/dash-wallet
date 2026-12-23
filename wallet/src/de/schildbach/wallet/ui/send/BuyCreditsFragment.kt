@@ -157,7 +157,9 @@ class BuyCreditsFragment : SendCoinsFragment() {
         dialog.show(requireActivity()) { confirmed ->
             if (confirmed) {
                 lifecycleScope.launch {
-                    handleGo()
+                    if (ensureStillAuthorized()) {
+                        handleGo()
+                    }
                 }
             }
         }

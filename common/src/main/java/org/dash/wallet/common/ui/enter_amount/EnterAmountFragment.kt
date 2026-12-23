@@ -48,6 +48,7 @@ import org.dash.wallet.common.money.toCoin
 import org.dash.wallet.common.money.toDash
 import org.dash.wallet.common.money.toFiatValue
 import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
 import org.dash.wallet.common.ui.components.MyTheme
@@ -323,6 +324,8 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
     private suspend fun onMaxAmountButtonClick() {
         if (!didAuthorize && requirePinForBalance) {
             authManager.authenticate(requireActivity(), false) ?: return
+            // The wallet locked while the PIN was being checked: that lock ends it too.
+            if ((activity as? LockScreenHost)?.lockScreenDisplayed == true) return
             didAuthorize = true
         }
 

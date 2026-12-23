@@ -108,35 +108,9 @@ class SendBlockedDecisionTest {
     fun aSessionThatLocksAfterTheScreenOpened_hidesTheShortfallAgain_untilThePin() {
         // Opened unlocked: shown before the PIN.
         assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = false, authorized = false))
-        // Resumed after auto-logout: the screen's lock state turns on, so the message is hidden.
+        // Back after auto-logout: the screen's lock state turns on, so the message is hidden.
         val lockedAfterResume = isLockedForShortfall(quickScan = false, walletLockedNow = true)
         assertFalse(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = false))
         assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = true))
-    }
-
-    // isNewSessionLock: when a PIN entered on the screen stops counting.
-
-    @Test
-    fun aSessionThatLocksWhileTheScreenExists_revokesTheScreensPin() {
-        assertTrue(isNewSessionLock(lockedAtLastCheck = false, lockedNow = true))
-    }
-
-    @Test
-    fun aPinEnteredAfterTheLock_isNotRevokedAgain_whileTheSessionStillReadsLocked() {
-        // The screen's own PIN leaves shouldLogout() true: every later read is locked, never new.
-        assertFalse(isNewSessionLock(lockedAtLastCheck = true, lockedNow = true))
-        // So the shortfall stays shown with that PIN.
-        assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = true, authorized = true))
-    }
-
-    @Test
-    fun anUnlockThroughTheLockScreen_thenAnotherLock_revokesAgain() {
-        assertFalse(isNewSessionLock(lockedAtLastCheck = true, lockedNow = false))
-        assertTrue(isNewSessionLock(lockedAtLastCheck = false, lockedNow = true))
-    }
-
-    @Test
-    fun anUnlockedSession_neverRevokes() {
-        assertFalse(isNewSessionLock(lockedAtLastCheck = false, lockedNow = false))
     }
 }
