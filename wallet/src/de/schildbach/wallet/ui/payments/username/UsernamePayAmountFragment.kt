@@ -266,7 +266,7 @@ private fun AmountPage(
             showPrimaryChevron = false,
             currencyPickerShowsAll = true,
             amountMinHeight = 0.dp,
-            onCurrencySelected = if (fiatCode != null && uiState.rate != null) {
+            onCurrencySelected = if (uiState.currencyPickerEnabled) {
                 { index -> actions.onCurrencySelected(index == 0) }
             } else {
                 null

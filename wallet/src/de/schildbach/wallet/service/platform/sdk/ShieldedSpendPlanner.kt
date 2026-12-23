@@ -43,16 +43,21 @@ enum class ShieldedPaySource {
 /**
  * The SDK's tip source for [paySource] (`reviewShieldedTip` reads what is on file for it):
  * [ShieldedPaySource.SHIELDED] is account [ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT];
- * [ShieldedPaySource.IDENTITY_SHIELDED] is the identity [ownIdentityIdBase58] itself, never its
- * account number: Rust resolves the identity's account from the seed and refuses an account
- * number of a slot that holds an identity. Null without a registered identity, or for a
- * malformed one: nothing to review from, never a guessed account.
+ * [ShieldedPaySource.IDENTITY_SHIELDED] is the identity [ownIdentityIdBase58] reads itself, never
+ * its account number: Rust resolves the identity's account from the seed and refuses an account
+ * number of a slot that holds an identity. [ownIdentityIdBase58] is read only for
+ * [ShieldedPaySource.IDENTITY_SHIELDED]: account 0 needs no payer identity, so an unreadable
+ * identity record never stops a Shielded review. Null without a registered identity, or for a
+ * malformed one: nothing to review from, never a guessed account. Throws what the read throws.
  */
-internal fun tipSourceOf(paySource: ShieldedPaySource, ownIdentityIdBase58: String?): ShieldedTipSource? =
+internal inline fun tipSourceOf(
+    paySource: ShieldedPaySource,
+    ownIdentityIdBase58: () -> String?
+): ShieldedTipSource? =
     when (paySource) {
         ShieldedPaySource.SHIELDED -> ShieldedTipSource.Account(ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT)
         ShieldedPaySource.IDENTITY_SHIELDED ->
-            ownIdentityIdBase58?.let(::decodeIdentityId)?.let { ShieldedTipSource.Identity(it) }
+            ownIdentityIdBase58()?.let(::decodeIdentityId)?.let { ShieldedTipSource.Identity(it) }
     }
 
 /** What a [ShieldedSpendPlanner] plans: an exact amount, or everything the source can send (Max). */

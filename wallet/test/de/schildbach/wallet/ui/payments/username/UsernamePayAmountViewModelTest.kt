@@ -515,6 +515,29 @@ class UsernamePayAmountViewModelTest {
     }
 
     @Test
+    fun aRestoredFiatDraftWithoutARate_canStillSwitchBackToDash_andContinue() = runTest {
+        rate.value = ExchangeRate("USD", "30")
+        val savedState = savedStateFor()
+        val first = viewModel(savedState = savedState)
+        first.type("0.01")
+        first.onCurrencySelected(dashMode = false)
+
+        // A new process whose rate query has not answered yet.
+        usdRate = kotlinx.coroutines.flow.flow { kotlinx.coroutines.awaitCancellation() }
+        val restored = viewModel(savedState = savedState)
+        assertFalse(restored.state.canContinue)
+        assertTrue("DASH stays selectable without a rate", restored.state.currencyPickerEnabled)
+
+        restored.onCurrencySelected(dashMode = true)
+        assertTrue(restored.state.dashMode)
+        assertEquals("0.01", restored.state.amountText)
+        assertEquals(Dash(1_000_000), restored.state.amount)
+        assertTrue(restored.state.canContinue)
+        // In DASH without a rate there is nothing to switch to.
+        assertFalse(restored.state.currencyPickerEnabled)
+    }
+
+    @Test
     fun aRestoredFiatDraft_paysOnlyOnceTheRateIsBack() = runTest {
         rate.value = ExchangeRate("USD", "30")
         val savedState = savedStateFor()

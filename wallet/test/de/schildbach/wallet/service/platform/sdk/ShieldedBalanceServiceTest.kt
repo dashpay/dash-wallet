@@ -1945,6 +1945,38 @@ class ShieldedBalanceServiceTest {
     }
 
     @Test
+    fun reviewShieldedTip_fromShielded_neverReadsTheIdentity_soAnUnreadableRecordDoesNotStopIt() = runBlocking {
+        val source = readySource()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val service = service(
+            source,
+            ownIdentityId = {
+                flow {
+                    reads.incrementAndGet()
+                    throw java.io.IOException("datastore unreadable")
+                }
+            }
+        )
+        assertTrue(service.ensureShieldedReady())
+        val readsBefore = reads.get()
+
+        assertNotNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", null))
+
+        assertEquals("account 0 needs no payer identity", ShieldedTipSource.Account(0), source.tipReviews.single().tipSource)
+        assertEquals("the review never reads the identity", readsBefore, reads.get())
+    }
+
+    @Test
+    fun reviewShieldedTip_fromIdentityShieldedWithAnUnreadableRecord_isUnknown_andAsksTheSdkNothing() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flow { throw java.io.IOException("datastore unreadable") } })
+        assertTrue(service.ensureShieldedReady())
+
+        assertNull(service.reviewShieldedTip(ShieldedPaySource.IDENTITY_SHIELDED, "bob", null))
+        assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
     fun reviewShieldedTip_fromIdentityShieldedWithAMalformedIdentity_isUnknown_andAsksTheSdkNothing() = runBlocking {
         val source = readySource()
         val service = service(source, ownIdentityId = { flowOf("not-an-identity-id") })

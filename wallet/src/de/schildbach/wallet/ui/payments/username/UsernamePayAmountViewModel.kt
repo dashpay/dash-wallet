@@ -243,6 +243,14 @@ data class UsernamePayAmountUIState(
         get() = recipient != null && amount.isPositive && currentPlan is ShieldedSpendPlan.Planned && problem == null &&
             (dashMode || rate != null)
 
+    /**
+     * Whether the amount page offers the DASH/fiat picker. Entering fiat needs a rate
+     * ([UsernamePayAmountViewModel.onCurrencySelected]), but going back to DASH never does: a
+     * restored fiat draft whose rate is not read yet can always be paid in DASH instead.
+     */
+    val currencyPickerEnabled: Boolean
+        get() = fiatCode != null && (rate != null || !dashMode)
+
     /** The plan's fee, once planned, for the confirm step (MO-1247). */
     val plannedFee: Dash?
         get() = (currentPlan as? ShieldedSpendPlan.Planned)?.let { feeDashOf(it.feeCredits) }

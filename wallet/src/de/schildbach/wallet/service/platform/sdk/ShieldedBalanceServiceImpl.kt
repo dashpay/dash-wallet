@@ -2964,7 +2964,19 @@ class ShieldedBalanceServiceImpl internal constructor(
         val contactId = contactIdentityIdBase58?.let {
             requireNotNull(decodeIdentityId(it)) { "malformed contact identity id" }
         }
-        val tipSource = tipSourceOf(paySource, ownIdentityId().first()) ?: return null
+        // The identity is read only for Identity Shielded (as [planShieldedTransfer]): a Shielded
+        // review from account 0 needs no payer identity. An unreadable identity record is
+        // unknown, as [observeIdentityShieldedBalance] reads it, never "no identity".
+        val tipSource = tipSourceOf(paySource) {
+            try {
+                ownIdentityId().first()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("tip review: identity record unreadable: {}", e.javaClass.simpleName)
+                return null
+            }
+        } ?: return null
         val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, tipSource, username, contactId) }
         return ContactTipReview(walletIdHex, review)
     }

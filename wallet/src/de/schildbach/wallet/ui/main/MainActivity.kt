@@ -103,6 +103,26 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         private const val EXTRA_NAVIGATION_ARGS = "extra_destination_args"
         private const val EXTRA_SCANNED_DASH_CONNECT = "extra_scanned_dash_connect"
 
+        /**
+         * Instance state (never persisted): the intent still held a navigation request it had
+         * not navigated to when the state was saved ([onSaveInstanceState]).
+         */
+        private const val STATE_NAVIGATION_PENDING = "main_navigation_pending"
+
+        /**
+         * Whether a restored activity's intent is a replay of a navigation request already
+         * navigated to, to be dropped: the nav host restored the back stack it built. Saved state
+         * alone does not prove that: a request whose navigation failed (the nav host not ready)
+         * was still [navigationPendingAtSave], and is navigated to now. An intent delivered while
+         * the screen waited for the wallet is new.
+         */
+        @VisibleForTesting
+        internal fun replaysNavigatedRequest(
+            restored: Boolean,
+            deliveredWhileWaiting: Boolean,
+            navigationPendingAtSave: Boolean
+        ): Boolean = restored && !deliveredWhileWaiting && !navigationPendingAtSave
+
         fun createIntent(context: Context): Intent {
             return Intent(context, MainActivity::class.java).apply {
                 putExtra(EXTRA_NAVIGATION_DESTINATION, R.id.walletFragment)
@@ -249,8 +269,16 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
 
         // A restored activity (a process death or a configuration change) was handed its launch
         // intent again: the nav host has already restored the back stack that intent's
-        // navigation built, so only an intent delivered while it waited for the wallet is new.
-        handleIntent(intent, replayedLaunch = savedInstanceState != null && !intentDeliveredWhileWaiting)
+        // navigation built, unless that navigation never happened (still pending when saved), and
+        // an intent delivered while it waited for the wallet is new.
+        handleIntent(
+            intent,
+            replayedLaunch = replaysNavigatedRequest(
+                restored = savedInstanceState != null,
+                deliveredWhileWaiting = intentDeliveredWhileWaiting,
+                navigationPendingAtSave = savedInstanceState?.getBoolean(STATE_NAVIGATION_PENDING) == true
+            )
+        )
 
         // Prevent showing dialog twice or more when activity is recreated (e.g: rotating device, etc)
         if (savedInstanceState == null) {
@@ -569,6 +597,32 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
     }
 
     /**
+     * Navigates to [intent]'s requested destination. Consumed only once navigated, as
+     * EXTRA_INVITE is: a recreated activity (getIntent() replayed) would otherwise push the
+     * destination again over the restored back stack, or reopen a screen the user already left.
+     * On a cold start the nav host may not be ready yet, so, as [navigateToConnections], it is
+     * tried once more after layout; a request still not navigated stays in the intent, and a
+     * recreated activity navigates to it ([STATE_NAVIGATION_PENDING]).
+     */
+    private fun navigateToRequestedDestination(intent: Intent, isRetry: Boolean = false) {
+        // A retry for an intent since replaced (onNewIntent) or already consumed does nothing.
+        if (intent !== this.intent || !intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) return
+        try {
+            val destination = intent.getIntExtra(EXTRA_NAVIGATION_DESTINATION, 0)
+            findNavController(R.id.nav_host_fragment)
+                .navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
+            intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
+            intent.removeExtra(EXTRA_NAVIGATION_ARGS)
+        } catch (e: IllegalStateException) {
+            if (!isRetry) {
+                window.decorView.post { navigateToRequestedDestination(intent, isRetry = true) }
+            } else {
+                log.warn("could not navigate to the requested destination", e)
+            }
+        }
+    }
+
+    /**
      * @param replayedLaunch the intent is the launch intent of a restored activity: its
      *   navigation request already ran (the restored back stack holds it), and is skipped.
      */
@@ -611,18 +665,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             intent.removeExtra(EXTRA_NAVIGATION_ARGS)
         }
         if (intent.hasExtra(EXTRA_NAVIGATION_DESTINATION)) {
-            try {
-                val destination = intent.extras!!.getInt(EXTRA_NAVIGATION_DESTINATION)
-                val navController = findNavController(R.id.nav_host_fragment)
-                navController.navigate(destination, intent.getBundleExtra(EXTRA_NAVIGATION_ARGS))
-                // Consumed only once navigated, as EXTRA_INVITE is: a recreated activity
-                // (getIntent() replayed) would otherwise push the destination again over the
-                // restored back stack, or reopen a screen the user already left.
-                intent.removeExtra(EXTRA_NAVIGATION_DESTINATION)
-                intent.removeExtra(EXTRA_NAVIGATION_ARGS)
-            } catch (e: IllegalStateException) {
-                // swallow for now, this happens when the MainActivity is first created?
-            }
+            navigateToRequestedDestination(intent)
         }
         val action = intent.action
         val extras = intent.extras
@@ -789,6 +832,15 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         super.onActivityResult(requestCode, resultCode, data)
         supportFragmentManager.fragments.forEach {
             it.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // While waiting for the wallet the saved state is the held one (LaunchWalletLoadWait),
+        // which already carries this entry from the screen that saved it.
+        if (!skippedWalletSetup) {
+            outState.putBoolean(STATE_NAVIGATION_PENDING, intent.hasExtra(EXTRA_NAVIGATION_DESTINATION))
         }
     }
 
