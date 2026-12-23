@@ -568,25 +568,65 @@ class PlatformUsernameReconcileTest {
         coVerify(exactly = 0) { votes.remove(any()) }
     }
 
-    @Test
-    fun aVerificationLinkThatIsUnknown_keepsTheLinkAlreadyStoredForThatRequest() = runBlocking {
-        val votes = openPollForAlice()
+    /** "alice" is open with one contender, and that contender's verification link cannot be read. */
+    private fun aliceWithAnUnreadableLink(): Pair<String, SdkIdentityVerifyQueries> {
         val contenders = contenderFor("alice")
-        val requestId = UsernameRequest.getRequestId(contenders.keys.single().toString(), "alice")
         every { platformRepo.getVoteContendersOrNull("alice") } returns
             VoteContenders(Optional.empty(), contenders, 0, 0)
-        val stored = UsernameRequest(requestId, "alice", "alice", 1_000L, "identity", "https://example.org/alice", 0, 0, false)
-        val requests = mockk<UsernameRequestDao>(relaxed = true) {
-            coEvery { getRequest(requestId) } returns stored
-        }
+        every { platformRepo.getVoteContenders("alice") } returns
+            VoteContenders(Optional.empty(), contenders, 0, 0)
         // Unknown: the read could not be answered. It is not "this contender has no link".
         val verifyQueries = mockk<SdkIdentityVerifyQueries> {
             coEvery { getVerificationUrl(any(), any()) } returns null
         }
+        return UsernameRequest.getRequestId(contenders.keys.single().toString(), "alice") to verifyQueries
+    }
+
+    @Test
+    fun aVerificationLinkThatIsUnknown_refreshesTheStoredRequestWithoutWritingALink() = runBlocking {
+        val votes = openPollForAlice()
+        val (requestId, verifyQueries) = aliceWithAnUnreadableLink()
+        val requests = mockk<UsernameRequestDao>(relaxed = true) {
+            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 1
+        }
 
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
 
-        coVerify(exactly = 1) { requests.insert(match { it.requestId == requestId && it.link == "https://example.org/alice" }) }
+        // The one write is the statement that leaves the link column alone. A whole-row write
+        // would carry a link read earlier, or none, over whatever is stored by then.
+        coVerify(exactly = 1) { requests.updateKeepingLink(requestId, "alice", 1_000L, 1, 0, false) }
+        coVerify(exactly = 0) { requests.insert(any()) }
+    }
+
+    @Test
+    fun aVerificationLinkThatIsUnknown_forAContenderNotStoredYet_storesNothing() = runBlocking {
+        val votes = openPollForAlice()
+        val (_, verifyQueries) = aliceWithAnUnreadableLink()
+        // No row yet: the update finds nothing.
+        val requests = mockk<UsernameRequestDao>(relaxed = true) {
+            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 0
+        }
+
+        service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
+
+        // A row written now would say "no link" for a contender whose link is only unknown.
+        coVerify(exactly = 0) { requests.insert(any()) }
+        // The poll is still open, so nothing recorded for it is dropped either.
+        coVerify(exactly = 0) { votes.remove("alice") }
+    }
+
+    @Test
+    fun theSingleNameRefresh_treatsAnUnknownVerificationLinkTheSameWay() = runBlocking {
+        val (requestId, verifyQueries) = aliceWithAnUnreadableLink()
+        val requests = mockk<UsernameRequestDao>(relaxed = true) {
+            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 0
+        }
+
+        service(usernameRequestDao = requests, sdkIdentityVerifyQueries = verifyQueries)
+            .updateUsernameRequestWithVotes("alice")
+
+        coVerify(exactly = 1) { requests.updateKeepingLink(requestId, "alice", 1_000L, 1, 0, false) }
+        coVerify(exactly = 0) { requests.insert(any()) }
     }
 
     @Test
@@ -603,8 +643,8 @@ class PlatformUsernameReconcileTest {
 
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
 
-        // A definite "no link" is taken as such, and the stored row is not consulted.
+        // A definite "no link" is taken as such: the row is replaced whole.
         coVerify(exactly = 1) { requests.insert(match { it.requestId == requestId && it.link == null }) }
-        coVerify(exactly = 0) { requests.getRequest(any()) }
+        coVerify(exactly = 0) { requests.updateKeepingLink(any(), any(), any(), any(), any(), any()) }
     }
 }

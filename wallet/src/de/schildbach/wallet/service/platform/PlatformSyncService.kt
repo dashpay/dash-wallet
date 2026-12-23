@@ -2691,7 +2691,7 @@ class PlatformSynchronizationService @Inject constructor(
 
                                 if (contestedLabel != null) {
                                     val requestId = UsernameRequest.getRequestId(identifier.toString(), normalizedLabel)
-                                    val verificationUrl = contenderLink(identifier, name, requestId)
+                                    val linkRead = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
                                     val lastVote = votes.lastOrNull()
                                     val usernameRequest = UsernameRequest(
                                         requestId = requestId,
@@ -2699,12 +2699,12 @@ class PlatformSynchronizationService @Inject constructor(
                                         normalizedLabel = name,
                                         createdAt = contender.createdAt ?: -1L,
                                         identity = identifier.toString(),
-                                        link = verificationUrl,
+                                        link = linkRead?.orElse(null),
                                         votes = contender.votes,
                                         lockVotes = voteContender.lockVoteTally,
                                         isApproved = lastVote?.let { it.identity == identifier.toString() } ?: false
                                     )
-                                    usernameRequestDao.insert(usernameRequest)
+                                    storeContenderRequest(usernameRequest, linkKnown = linkRead != null)
                                     currentRequestList.remove(usernameRequest)
                                 } else {
                                     // No winner and no request document for this contender. A
@@ -2766,15 +2766,35 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     /**
-     * The verification link the contender [identifier] published for [normalizedLabel], through
-     * the Kotlin SDK's document search (dashpay/platform#4088, the generic API).
+     * Stores a contender's [request] after its verification link was read through the Kotlin
+     * SDK's document search (dashpay/platform#4088, the generic API).
      *
-     * A read that could not be answered is unknown, not "no link": the link already stored for
-     * [requestId] is kept, so a failed read never blanks a link the list was showing.
+     * With [linkKnown] the request carries what Platform answered, a link or none, and replaces
+     * the stored row. Without it the read could not be answered, which is unknown and not "no
+     * link": the stored row is updated by one statement that leaves its link alone, so a failed
+     * read never blanks a link, not even one another refresh stored in the meantime. When no row
+     * is stored yet there is no link to keep, and none may be recorded as absent, so the
+     * contender is left out until a pass can read its link.
      */
-    private suspend fun contenderLink(identifier: Identifier, normalizedLabel: String, requestId: String): String? {
-        val read = sdkIdentityVerifyQueries.getVerificationUrl(identifier, normalizedLabel)
-        return if (read != null) read.orElse(null) else usernameRequestDao.getRequest(requestId)?.link
+    private suspend fun storeContenderRequest(request: UsernameRequest, linkKnown: Boolean) {
+        if (linkKnown) {
+            usernameRequestDao.insert(request)
+            return
+        }
+        val updated = usernameRequestDao.updateKeepingLink(
+            requestId = request.requestId,
+            username = request.username,
+            createdAt = request.createdAt,
+            votes = request.votes,
+            lockVotes = request.lockVotes,
+            isApproved = request.isApproved
+        )
+        if (updated == 0) {
+            log.warn(
+                "verification link for {} could not be read and no request is stored yet: not shown this pass",
+                request.normalizedLabel
+            )
+        }
     }
 
     /**
@@ -2792,7 +2812,7 @@ class PlatformSynchronizationService @Inject constructor(
                 if (!hasWinner) {
                     if (contestedLabel != null) {
                         val requestId = UsernameRequest.getRequestId(identifier.toString(), name)
-                        val verificationUrl = contenderLink(identifier, name, requestId)
+                        val linkRead = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
                         val votes = usernameVoteDao.getVotes(name)
                         val lastVote = votes.lastOrNull()
 
@@ -2802,12 +2822,12 @@ class PlatformSynchronizationService @Inject constructor(
                             normalizedLabel = name,
                             createdAt = contender.createdAt ?: -1L,
                             identity = identifier.toString(),
-                            link = verificationUrl,
+                            link = linkRead?.orElse(null),
                             votes = contender.votes,
                             lockVotes = voteContender.lockVoteTally,
                             isApproved = lastVote?.let { it.identity == identifier.toString() } ?: false
                         )
-                        usernameRequestDao.insert(usernameRequest)
+                        storeContenderRequest(usernameRequest, linkKnown = linkRead != null)
                     }
                 } else {
                     // voting is complete

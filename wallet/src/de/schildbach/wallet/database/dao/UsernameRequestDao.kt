@@ -29,6 +29,29 @@ interface UsernameRequestDao {
     @Update
     suspend fun update(usernameRequest: UsernameRequest)
 
+    /**
+     * Refreshes the stored request [requestId] and leaves its verification link as it is: for a
+     * refresh that could not read the link. One statement, so a link another writer stores at the
+     * same moment is never overwritten by a copy read earlier. Returns the number of rows updated,
+     * 0 when no request is stored under [requestId].
+     */
+    @Query(
+        """
+        UPDATE username_requests
+            SET username = :username, createdAt = :createdAt, votes = :votes,
+                lockVotes = :lockVotes, isApproved = :isApproved
+            WHERE requestId = :requestId
+        """
+    )
+    suspend fun updateKeepingLink(
+        requestId: String,
+        username: String,
+        createdAt: Long,
+        votes: Int,
+        lockVotes: Int,
+        isApproved: Boolean
+    ): Int
+
     @Query("UPDATE username_requests SET votes = votes + :votesAmount, isApproved = 1 WHERE requestId IN (:requestIds)")
     suspend fun voteForRequests(requestIds: List<String>, votesAmount: Int)
 
