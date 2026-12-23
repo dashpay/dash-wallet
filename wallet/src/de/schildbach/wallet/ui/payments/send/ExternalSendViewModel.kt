@@ -50,10 +50,9 @@ import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
 import de.schildbach.wallet.service.platform.sdk.sendAllFeeReserveDuffs
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
+import de.schildbach.wallet.ui.shielded.fiatTextToDashOrNull
 import de.schildbach.wallet.ui.shielded.isShownAsFiat
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
-import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
-import de.schildbach.wallet.ui.shielded.toDashAt
 import de.schildbach.wallet.ui.shielded.toFiatAt
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
@@ -83,7 +82,6 @@ import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
-import org.dash.wallet.common.util.toFiat
 import javax.inject.Inject
 
 private fun Char.isHexDigitChar(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
@@ -426,13 +424,12 @@ data class ExternalSendUIState(
     val isMax: Boolean
         get() = maxAmount != null
 
-    /** The amount in Dash (fiat converted at [rate]); zero when unparseable or no rate. */
+    /** The amount in Dash (fiat converted at [rate]); zero when unparseable, too large or no rate. */
     val amount: Dash
         get() = maxAmount ?: pinnedAmount ?: if (dashMode) {
             parseDashOrNull(amountText) ?: Dash.ZERO
         } else {
-            val code = fiatCode
-            if (code == null) Dash.ZERO else parseDecimalOrNull(amountText)?.toFiat(code)?.toDashAt(rate) ?: Dash.ZERO
+            fiatCode?.let { code -> fiatTextToDashOrNull(amountText, code, rate) } ?: Dash.ZERO
         }
 
     /** The amount in the other currency, '.'-separated for the amount page; null without a fiat value. */

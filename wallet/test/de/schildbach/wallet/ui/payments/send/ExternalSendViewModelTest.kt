@@ -2813,6 +2813,18 @@ class ExternalSendViewModelTest {
         }
     }
 
+    @Test
+    fun aTypedFiatAmountTooLargeToHold_isNoAmount() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val viewModel = buildViewModel(rate = usd100)
+        viewModel.goToAmount(coreAddress)
+        viewModel.onCurrencySelected(dashMode = false)
+        viewModel.type("184467440737.10") // more units than a Long holds: it wrapped to 0.00004483 DASH
+        assertEquals("184467440737.10", viewModel.uiState.value.amountText)
+        assertEquals(Dash.ZERO, viewModel.uiState.value.amount)
+        assertFalse(viewModel.uiState.value.canContinueAmount)
+    }
+
     /** One DASH has a fiat value at the first rate, 2 DASH do not; the others are no usable rate. */
     private val ratesWithNoFiatValue = listOf("90000000000", "0", "-30").map { ExchangeRate("USD", it) }
 

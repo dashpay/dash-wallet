@@ -1040,6 +1040,57 @@ class ShieldedTransferViewModelTest {
     }
 
     @Test
+    fun typedFiatAmountTooLargeToHold_isNoAmount() = runTest(dispatcher) {
+        every { exchangeRates.observeExchangeRate(any()) } returns flowOf(ExchangeRate("USD", "100"))
+        val vm = viewModel()
+        vm.onCurrencySelected(dashMode = false)
+        // More units than a Long holds: it wrapped to 0.00004483 DASH.
+        "184467440737.10".forEach { vm.onKeyInput(it.toString()) }
+        assertEquals("184467440737.10", vm.uiState.value.amountText)
+        assertEquals(Dash.ZERO, vm.uiState.value.amount)
+        assertFalse(vm.uiState.value.canContinue)
+    }
+
+    @Test
+    fun pinnedAmount_fiatMode_reRendersPrimaryTextOnRateUpdate() = runTest(dispatcher) {
+        val rateFlow = MutableStateFlow<ExchangeRate?>(ExchangeRate("USD", "100.00"))
+        every { exchangeRates.observeExchangeRate(any()) } returns rateFlow
+        val vm = viewModel()
+        vm.onKeyInput("1")
+        vm.onCurrencySelected(dashMode = false)
+        assertEquals("100.00", vm.uiState.value.amountText)
+
+        rateFlow.value = ExchangeRate("USD", "50.00")
+        assertEquals("50.00", vm.uiState.value.amountText)
+        assertEquals(Dash.parse("1"), vm.uiState.value.amount)
+        assertTrue(vm.uiState.value.canContinue)
+
+        rateFlow.value = ExchangeRate("USD", "0") // no usable fiat value
+        assertEquals(Dash.parse("1"), vm.uiState.value.amount)
+        assertFalse(vm.uiState.value.canContinue)
+    }
+
+    @Test
+    fun pinnedAmount_cannotContinue_whileTheRateIsOfThePreviousCurrency() = runTest(dispatcher) {
+        val currency = MutableStateFlow("USD")
+        every { walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY) } returns currency
+        val eurRate = MutableSharedFlow<ExchangeRate?>()
+        every { exchangeRates.observeExchangeRate("USD") } returns flowOf(ExchangeRate("USD", "100.00"))
+        every { exchangeRates.observeExchangeRate("EUR") } returns eurRate
+        val vm = viewModel()
+        vm.onKeyInput("1")
+        vm.onCurrencySelected(dashMode = false)
+        assertTrue(vm.uiState.value.canContinue)
+
+        currency.value = "EUR" // "100.00" is still the USD number
+        assertFalse(vm.uiState.value.canContinue)
+
+        eurRate.emit(ExchangeRate("EUR", "90.00"))
+        assertEquals("90.00", vm.uiState.value.amountText)
+        assertTrue(vm.uiState.value.canContinue)
+    }
+
+    @Test
     fun amountWithNoFiatValue_isNotSwitchedToFiat_andBlocksContinueThere() = runTest(dispatcher) {
         // One DASH has a fiat value at the first rate, 3 DASH do not; the others are no usable rate.
         listOf("90000000000", "0", "-30").forEach { unusable ->

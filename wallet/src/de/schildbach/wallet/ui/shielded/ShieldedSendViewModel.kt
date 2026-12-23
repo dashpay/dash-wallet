@@ -41,7 +41,6 @@ import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
-import org.dash.wallet.common.util.toFiat
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import de.schildbach.wallet.util.format
@@ -84,7 +83,7 @@ data class ShieldedSendUIState(
         get() = if (dashMode) {
             parseDashOrNull(amountText) ?: Dash.ZERO
         } else {
-            parseDecimalOrNull(amountText)?.toFiat(fiatCode)?.toDashAt(rate) ?: Dash.ZERO
+            fiatTextToDashOrNull(amountText, fiatCode, rate) ?: Dash.ZERO
         }
 
     /** Light-weight shape check; the service re-validates before broadcast. */

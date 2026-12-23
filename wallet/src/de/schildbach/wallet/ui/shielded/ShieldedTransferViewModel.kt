@@ -51,7 +51,6 @@ import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.BlockchainStateProvider
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
-import org.dash.wallet.common.util.toFiat
 import org.slf4j.LoggerFactory
 import java.util.Locale
 import javax.inject.Inject
@@ -184,7 +183,7 @@ data class ShieldedTransferUIState(
      * [amountText] does. [onSwapDirection] also WRITES it, with the old direction's resolved Max
      * amount, in the same update that clears [maxSelected], so a Max selection surviving a
      * currency toggle is not lost to a reparse of the rounded fiat text once the swap clears the
-     * flag. Otherwise only cleared by an event that also invalidates [amountText]: a keypress
+     * flag. A rate update in fiat mode re-renders [amountText] from it, as it does for Max. Otherwise only cleared by an event that also invalidates [amountText]: a keypress
      * that actually changes it, a reset or a result dismissal.
      */
     val pinnedAmount: Dash? = null,
@@ -301,14 +300,14 @@ data class ShieldedTransferUIState(
     /**
      * The entered amount as Dash: [availableBalance] while [maxSelected], [pinnedAmount] while
      * set (a currency toggle's rounded fiat text would otherwise lose precision on re-parse),
-     * else parsed from [amountText] (ZERO when unparseable).
+     * else parsed from [amountText] (ZERO when unparseable or too large).
      */
     val amount: Dash
         get() = when {
             maxSelected -> availableBalance
             pinnedAmount != null -> pinnedAmount
             dashMode -> parseDashOrNull(amountText) ?: Dash.ZERO
-            else -> parseDecimalOrNull(amountText)?.toFiat(fiatCode)?.toDashAt(rate) ?: Dash.ZERO
+            else -> fiatTextToDashOrNull(amountText, fiatCode, rate) ?: Dash.ZERO
         }
 
     /** The balance the transfer is drawn from. */
@@ -488,8 +487,8 @@ data class ShieldedTransferUIState(
 
     val canContinue: Boolean
         get() = canSubmit && sourceBalanceSendable && amount.isPositive && !insufficientFunds &&
-            // Not for a balance no fiat value fits: the number on show is not it.
-            (dashMode || amount.toFiatAt(rate) != null)
+            // Not without a fiat value in the currency on show: the number shown is not the amount.
+            (dashMode || amount.toFiatAt(rate)?.currencyCode == fiatCode)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -687,17 +686,19 @@ class ShieldedTransferViewModel @Inject constructor(
             .onEach { _uiState.value = _uiState.value.copy(verificationStatus = it) }
             .launchIn(viewModelScope)
 
-        // A rate tick while Max is selected in FIAT mode needs the same refresh as a balance
-        // tick: amountText holds the OLD rate's fiat text, so it diverges from `amount` (which
-        // reads the live balance) the same way a stale balance text would. Dash mode doesn't
-        // depend on the rate, so it never needs this.
+        // A rate tick in FIAT mode while Max is selected or an amount is pinned needs the same
+        // refresh as a balance tick: amountText holds the OLD rate's fiat text, so it diverges
+        // from `amount` (the live balance or the pinned one) the same way a stale balance text
+        // would. A typed fiat amount keeps its text. Dash mode doesn't depend on the rate.
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)
             .filterNotNull()
             .onEach { code -> _uiState.value = _uiState.value.copy(fiatCode = code) }
             .flatMapLatest(exchangeRates::observeExchangeRate)
             .onEach { rate ->
                 val updated = _uiState.value.copy(rate = rate?.fiat)
-                _uiState.value = refreshMaxAmountText(updated, updated.maxSelected && !updated.dashMode)
+                val rendered = !updated.dashMode && (updated.maxSelected || updated.pinnedAmount != null)
+                val text = if (rendered) updated.amount.toFiatAt(updated.rate)?.toKeypadStringTwoDecimals() else null
+                _uiState.value = if (text != null) updated.copy(amountText = text) else updated
             }
             .launchIn(viewModelScope)
     }
@@ -767,8 +768,8 @@ class ShieldedTransferViewModel @Inject constructor(
 
     /**
      * Re-renders [updated]'s primary [ShieldedTransferUIState.amountText] from [maxAmountText]
-     * when [shouldRefresh] — the shared Max refresh behind a live balance update ([applyBalanceUpdate])
-     * and a live exchange-rate update (the [walletUIConfig] rate observer in `init`), so the
+     * when [shouldRefresh] — the Max refresh behind a live balance update ([applyBalanceUpdate];
+     * the [walletUIConfig] rate observer in `init` does the same for a new rate), so the
      * primary field never lags what [ShieldedTransferUIState.amount] (and the confirm sheet)
      * already show. A null [maxAmountText] (no rate yet) leaves the text as-is.
      * [ShieldedTransferUIState.maxSelected] and [ShieldedTransferUIState.pinnedAmount] are left
