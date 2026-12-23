@@ -444,6 +444,11 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
         } else {
             viewModel.updateMerchantDetails(merchant)
         }
+        if (isCardsRelay && viewModel.submissionState.value == GiftCardSubmissionState.IDLE) {
+            // The read succeeded. A payment kept a restored confirmation open above and has failed
+            // since: it shows the cart priced from before this read, so close it as at the start.
+            dismissRestoredConfirmation()
+        }
         if (updated.active != true) {
             popWhenResumed()
             return
