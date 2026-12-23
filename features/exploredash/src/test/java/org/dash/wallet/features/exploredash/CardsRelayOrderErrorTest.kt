@@ -21,7 +21,9 @@ import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayOrderError
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CardsRelayOrderErrorTest {
@@ -74,5 +76,27 @@ class CardsRelayOrderErrorTest {
             """{"code":"UNPAID_ORDERS_BLOCK"}"""
         )
         assertNull(CardsRelayOrderError.of(ctx, isSignedIn = true))
+    }
+
+    @Test
+    fun theProviderTextComesFromTheTypedError() {
+        val ex = cardsRelay(422, """{"code":"OUT_OF_STOCK","message":"No cards left"}""")
+        assertEquals("No cards left", ex.errorKeyText)
+        assertNull(cardsRelay(422, """{"code":"OUT_OF_STOCK","message":" "}""").errorKeyText)
+        assertNull(cardsRelay(500, "Internal Server Error").errorKeyText)
+        assertNull(cardsRelay(500, null).errorKeyText)
+    }
+
+    @Test
+    fun otherProvidersErrorShapesAreNotReadFromACardsRelayBody() {
+        val body = """{"error":"ErrAmountAboveMaximum","fields":{"fiatAmount":["above threshold"]}}"""
+        val ex = cardsRelay(400, body)
+        assertNull(ex.errorKey)
+        assertNull(ex.errorKeyMessage)
+        assertFalse(ex.isLimitError)
+
+        val ctx = CTXSpendException("CTX error", ServiceName.CTXSpend, 400, body)
+        assertEquals("ErrAmountAboveMaximum", ctx.errorKey)
+        assertTrue(ctx.isLimitError)
     }
 }
