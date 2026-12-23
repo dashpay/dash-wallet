@@ -29,6 +29,7 @@ import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.contract.DataContract
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
+import org.dashj.platform.sdk.platform.DomainDocument
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -145,7 +146,7 @@ object SdkDpnsMapping {
         contract: DataContract
     ): Document? {
         val obj = parseOrNull(json)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
-        val identityId = obj.stringOrNull("identityId") ?: return null
+        val identityId = obj.stringOrNull("identityId")?.takeIf { isIdentifier(it) } ?: return null
         return domainDocument(
             label = label,
             normalizedLabel = normalizedLabel,
@@ -158,21 +159,29 @@ object SdkDpnsMapping {
 
     /**
      * Map a `dpns.search` payload (JSON array) to synthetic domain
-     * [Document]s. Returns null if the payload is not a JSON array; entries
-     * missing required fields are skipped defensively.
+     * [Document]s, or null when the payload is malformed.
+     *
+     * One entry that cannot be read makes the whole payload null: not an object, no `label`, or
+     * an `ownerId` or `recordsIdentityId` that is missing or not an identifier. Leaving such an
+     * entry out would return a shorter list, and the entry left out may be the very name the
+     * caller asked about: a registered name would then read as "no match".
      */
     fun documentsFromSearchJson(json: String, contract: DataContract): List<Document>? {
         val array = parseOrNull(json)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
-        return array.mapNotNull { element ->
-            val obj = (element as? JsonObject) ?: return@mapNotNull null
-            val label = obj.stringOrNull("label") ?: return@mapNotNull null
-            val ownerId = obj.stringOrNull("ownerId") ?: return@mapNotNull null
+        return array.map { element ->
+            val obj = (element as? JsonObject) ?: return null
+            val label = obj.stringOrNull("label")?.takeIf { it.isNotBlank() } ?: return null
+            val ownerId = obj.stringOrNull("ownerId")?.takeIf { isIdentifier(it) } ?: return null
             val normalizedLabel = obj.stringOrNull("normalizedLabel")
                 ?: DpnsNames.normalizeLabel(label)
             // The DPNS v1 contract keeps the resolving identity in
             // records.identity; the FFI surfaces it as recordsIdentityId and
             // for standard registrations it equals the owner.
-            val identityId = obj.stringOrNull("recordsIdentityId") ?: ownerId
+            val identityId = if (obj.has("recordsIdentityId") && !obj.get("recordsIdentityId").isJsonNull) {
+                obj.stringOrNull("recordsIdentityId")?.takeIf { isIdentifier(it) } ?: return null
+            } else {
+                ownerId
+            }
             val parentDomain = obj.stringOrNull("fullName")
                 ?.substringAfter('.', missingDelimiterValue = "")
                 ?.takeIf { it.isNotEmpty() }
@@ -204,6 +213,15 @@ object SdkDpnsMapping {
         ),
         contract
     )
+
+    /** Whether [text] is an identity id as the SDK writes one (base58, 32 bytes). */
+    private fun isIdentifier(text: String): Boolean =
+        try {
+            Identifier.from(text)
+            true
+        } catch (e: Exception) {
+            false
+        }
 
     private fun parseOrNull(json: String): JsonElement? =
         try {
@@ -255,11 +273,15 @@ object SdkDpnsMapping {
  * - `PlatformSynchronizationService.updateContactProfiles`: the names of a
  *   list of identities ([getDomainDocumentsForIdentitiesOrNull]).
  *
- * The legacy reads resolved names by `records.identity == id`, while the
- * SDK's usernames query also matches documents the identity merely *owns*.
- * For standard registrations (owner == records.identity) the results are
- * identical; the superset only adds names the callers would associate with
- * the same identity anyway.
+ * An identity's names are the names that record it (`records.identity == id`), as the legacy
+ * reads had it. The SDK's usernames query asks Platform the same way (rs-sdk
+ * `get_dpns_usernames_by_identity`), although its FFI comment also mentions documents the identity
+ * merely owns. The adapter keeps only the names that record the requested identity, so a document
+ * that has changed owner is never handed out as its new owner's name.
+ *
+ * A call that completes with no payload is unknown. The SDK reports an unregistered name with a
+ * "not found" error and an identity without names with `[]`; neither is ever "no payload", so
+ * taking that for an absence would let a registered name read as free.
  */
 @Singleton
 class SdkUsernameQueries internal constructor(
@@ -418,12 +440,18 @@ class SdkUsernameQueries internal constructor(
         val payload = boundedSdkPlatformQuery("dpns.usernames", timeoutMs) {
             source.usernames(identityId, USERNAMES_LIMIT)
         } ?: return null
-        val json = payload.orElse(null) ?: return emptyList()
-        return SdkDpnsMapping.documentsFromSearchJson(json, contract).also {
-            if (it == null) {
-                log.warn("SDK DPNS usernames returned malformed payload")
-            }
+        // No payload is unknown, not "no names": see the class comment.
+        val json = payload.orElse(null) ?: return null
+        val documents = SdkDpnsMapping.documentsFromSearchJson(json, contract)
+        if (documents == null) {
+            log.warn("SDK DPNS usernames returned malformed payload")
+            return null
         }
+        // Only the names that record this identity are its names. The SDK asks Platform by the
+        // recorded identity, so nothing else is expected; a name that records another identity
+        // would otherwise be handed out as this one's.
+        val requested = Identifier.from(identityId)
+        return documents.filter { DomainDocument(it).dashUniqueIdentityId == requested }
     }
 
     private suspend fun resolveAsResource(username: String): Resource<Document>? {
@@ -438,7 +466,8 @@ class SdkUsernameQueries internal constructor(
             }
             throw e
         } ?: return null // timed out: unknown, like any other failure
-        val json = payload.orElse(null) ?: return Resource.success(null)
+        // No payload is unknown, not an unregistered name: see the class comment.
+        val json = payload.orElse(null) ?: return null
         val document = SdkDpnsMapping.documentFromResolveJson(json, username, normalized, contract)
         if (document == null) {
             log.warn("SDK DPNS resolve returned malformed payload")
@@ -456,7 +485,8 @@ class SdkUsernameQueries internal constructor(
             if (SdkDpnsMapping.isUnregisteredName(e, normalized)) return emptyList()
             throw e
         } ?: return null // timed out: unknown, like a malformed payload
-        val json = payload.orElse(null) ?: return emptyList()
+        // No payload is unknown, not an unregistered name: see the class comment.
+        val json = payload.orElse(null) ?: return null
         val document = SdkDpnsMapping.documentFromResolveJson(json, text, normalized, contract)
             ?: return null // malformed payload: unknown
         return listOf(document)
