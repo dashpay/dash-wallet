@@ -899,6 +899,14 @@ class InternalTransferServiceImplTest {
     }
 
     @Test
+    fun `a Core lock out with its shield pending completes automatically into the balance it was for`() {
+        source.shieldFromWalletToIdentityShieldedResult = SdkWriteResult.Broadcast(ShieldFromWalletOutcome.SHIELD_PENDING_RETRY)
+        assertEquals(ExternalSendResult.CompletesAutomaticallyToIdentityShielded, transfer(CORE, IDENTITY_SHIELDED))
+        source.shieldFromWalletResult = SdkWriteResult.Broadcast(ShieldFromWalletOutcome.SHIELD_PENDING_RETRY)
+        assertEquals(ExternalSendResult.CompletesAutomatically, transfer(CORE, SHIELDED))
+    }
+
+    @Test
     fun `an Identity Shielded move that may have gone through is never retried`() {
         source.identityShieldedResult = SdkWriteResult.Ambiguous(IOException("unconfirmed"))
         assertEquals(ExternalSendResult.MayHaveGoneThrough, transfer(IDENTITY_SHIELDED, SHIELDED, isMax = true))

@@ -565,6 +565,12 @@ internal fun resultContentFor(result: ExternalSendResult, afterRestart: Boolean 
         R.string.internal_transfer_completes_automatically_message,
         R.string.external_send_close
     )
+    ExternalSendResult.CompletesAutomaticallyToIdentityShielded -> ResultContent(
+        org.dash.wallet.common.R.drawable.ic_toast_info_warning,
+        R.string.internal_transfer_completes_automatically_title,
+        R.string.internal_transfer_completes_automatically_identity_shielded_message,
+        R.string.external_send_close
+    )
     ExternalSendResult.InterruptedCompletesAutomatically -> ResultContent(
         org.dash.wallet.common.R.drawable.ic_toast_info_warning,
         R.string.external_send_interrupted_title,

@@ -1091,6 +1091,15 @@ interface ShieldedSource {
     suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray?
 
     /**
+     * Raw 43-byte default Orchard address of the bound [account] of [walletId] (an identity's
+     * shielded account, say), from the RUNNING SDK only: null when it is not running or the
+     * account is not bound. Default throws: only the production source (and fakes that exercise
+     * it) need it.
+     */
+    suspend fun runningShieldedDefaultAddress(walletId: ByteArray, account: Int): ByteArray? =
+        throw UnsupportedOperationException("account default addresses not supported by this source")
+
+    /**
      * Prove the shielded account of the wallet identity [identityId] for this session
      * (`prepareShieldedIdentityAddress`; idempotent, publishes nothing, moves no funds) and
      * return the account's raw 43-byte default address. Until it has run,
@@ -1447,6 +1456,9 @@ internal class DashSdkShieldedSource(
 
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
+
+    override suspend fun runningShieldedDefaultAddress(walletId: ByteArray, account: Int): ByteArray? =
+        service.walletManagerOrNull()?.shieldedDefaultAddress(walletId, account)
 
     override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): ByteArray =
         manager().prepareShieldedIdentityAddress(walletId, identityId)
@@ -4651,6 +4663,19 @@ class ShieldedBalanceServiceImpl internal constructor(
                 return cachedDefault
             }
 
+            // The identity's shielded account's default address (Identity Shielded, MO-1269),
+            // looked up at most once per sweep and only for a lock that did not pay account 0:
+            // a resumed Core → Identity Shielded transfer is an own-pool completion too.
+            var identityLookedUp = false
+            var cachedIdentity: ByteArray? = null
+            suspend fun identityShieldedDefaultAddress(): ByteArray? {
+                if (!identityLookedUp) {
+                    identityLookedUp = true
+                    cachedIdentity = runningIdentityShieldedDefaultAddressOrNull(walletId)
+                }
+                return cachedIdentity
+            }
+
             var resumed = 0
             var resumedToOwnPool = 0
             for (lock in pending) {
@@ -4695,7 +4720,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                         endLocalSpend(spendStartedAtMs)
                     }
                     resumed++
-                    if (lock.shieldedRecipientRaw43 == null || recipient.contentEquals(defaultAddress())) {
+                    if (lock.shieldedRecipientRaw43 == null ||
+                        recipient.contentEquals(defaultAddress()) ||
+                        identityShieldedDefaultAddress()?.contentEquals(recipient) == true
+                    ) {
                         resumedToOwnPool++
                     }
                     log.info("pending wallet-shield lock {} resumed and consumed", lock.outPointHex)
@@ -4889,6 +4917,30 @@ class ShieldedBalanceServiceImpl internal constructor(
      * that fails, or an account that is not an identity account → [PreBroadcastRejection]:
      * nothing is submitted. Called inside a [runShieldedWrite] block.
      */
+    /**
+     * The default address of the registered identity's shielded account on [walletId], as the
+     * RUNNING SDK reports it (the account from `shieldedIdentityBalance`, proved in this session;
+     * its address from `shieldedDefaultAddress`), or null when any of it is not known now or a read
+     * fails: callers then treat a recipient as not this account's (fail closed, never guessed).
+     * Starts nothing; never throws but cancellation.
+     */
+    private suspend fun runningIdentityShieldedDefaultAddressOrNull(walletId: ByteArray): ByteArray? = try {
+        val identityId = ownIdentityId().first()?.let(::decodeIdentityId)
+        val account = identityId?.let {
+            when (val read = withContext(Dispatchers.IO) { source.runningIdentityShieldedBalance(walletId, it) }) {
+                is ShieldedIdentityBalance.Available -> read.account
+                is ShieldedIdentityBalance.Unavailable -> read.account
+                ShieldedIdentityBalance.Unverified, null -> null
+            }
+        }?.takeIf { it >= SHIELDED_IDENTITY_ACCOUNT_BASE }
+        account?.let { withContext(Dispatchers.IO) { source.runningShieldedDefaultAddress(walletId, it) } }
+            ?.takeIf { it.size == ORCHARD_RAW_ADDRESS_SIZE }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("identity shielded address unreadable; not counted as an own-pool completion ({})", safeErrorSummary(t))
+        null
+    }
+
     private suspend fun identityShieldedAccount(walletId: ByteArray, forSpend: Boolean): IdentityShieldedAccount {
         val identityId = try {
             ownIdentityId().first()?.let(::decodeIdentityId)

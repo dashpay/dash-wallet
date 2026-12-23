@@ -1401,6 +1401,28 @@ class ShieldedHistoryRowsTest {
     }
 
     @Test
+    fun aSendWithNoRecordedPrincipal_isNotLinked_soItsReceiptStays() {
+        // A restored ShieldedSpend (7) to an Orchard address: commitments and spent nullifiers
+        // match, but no principal (its row is skipped AMOUNT_UNKNOWN). The receipt must stay.
+        val restored = entry(
+            ShieldedActivityKindTag.SHIELDED_SPEND,
+            amountCredits = 0L,
+            feeCredits = null,
+            id = "aa".repeat(32),
+            timestampMs = 0L,
+            counterparty = identityAddress,
+            noteCmxs = paidNote + changeNote
+        ).copy(spentNullifiers = ByteArray(32) { 0x55 })
+        val entries = listOf(restored, ownReceipt(identityAccount))
+        assertTrue(ownShieldedAccountTransfers(entries).isEmpty())
+        val rows = planOwn(entries).rows
+        assertEquals(listOf("shielded:$identityAccount:${"bb".repeat(32)}"), rows.map { it.rowId })
+        // A Sent whose amount only notes could rebuild: not linked either.
+        val unrecordedSent = ownSend(0, identityAddress).copy(amountCredits = 0L)
+        assertTrue(ownShieldedAccountTransfers(listOf(unrecordedSent, ownReceipt(identityAccount))).isEmpty())
+    }
+
+    @Test
     fun aReceiptOfSeveralNotes_linksOnlyTheSendListingThemAll() {
         val second = ByteArray(32) { 0x66 }
         val send = ownSend(0, identityAddress).copy(noteCmxs = paidNote + second + changeNote)

@@ -506,6 +506,18 @@ class ShieldedBalanceServiceTest {
             return defaultAddress
         }
 
+        /** The default address of each bound non-zero account, as the running SDK answers it. */
+        val accountAddresses = java.util.concurrent.ConcurrentHashMap<Int, ByteArray>()
+
+        /** When set, reading an account's default address throws it. */
+        @Volatile
+        var accountAddressFailure: Throwable? = null
+
+        override suspend fun runningShieldedDefaultAddress(walletId: ByteArray, account: Int): ByteArray? {
+            accountAddressFailure?.let { throw it }
+            return if (sdkRunning) accountAddresses[account] else null
+        }
+
         override suspend fun ownPlatformAddressOrNull(
             walletId: ByteArray,
             reservedHashes: Set<String>
@@ -7128,6 +7140,54 @@ class ShieldedBalanceServiceTest {
         assertEquals(1, service.resumePendingWalletShields())
         assertArrayEquals(own, source.lastResumeRecipient)
         assertEquals(listOf(1), announced)
+        collector.cancel()
+    }
+
+    /**
+     * MO-1269: an interrupted Core → Identity Shielded transfer resumes to the identity account's
+     * address the SDK recorded on the lock, and its completion is announced as an own-pool one
+     * once the running SDK reports that address as the identity's. Unknown (the account not
+     * proved, a failed read, no identity): not announced, as before — never guessed.
+     */
+    @Test
+    fun resumeSweep_recordedIdentityShieldedRecipient_isAnnounced_onlyWhenTheSdkSaysSo() = runBlocking {
+        val identityAddress = ByteArray(43) { 0x66 }
+        for ((case, setUp) in listOf<Pair<String, (FakeSource) -> Unit>>(
+            "proved" to { it.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 1L) } },
+            "unverified" to { it.identityBalance = { ShieldedIdentityBalance.Unverified } },
+            "read fails" to {
+                it.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 1L) }
+                it.accountAddressFailure = IllegalStateException("busy")
+            },
+            "other account" to { it.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT + 1, 1L) } }
+        )) {
+            val source = readySource()
+            setUp(source)
+            source.accountAddresses[IDENTITY_ACCOUNT] = identityAddress
+            source.accountAddresses[IDENTITY_ACCOUNT + 1] = ByteArray(43) { 0x77 }
+            val service = service(source, progress = { caughtUpProgress() }, ownIdentityId = { flowOf(ownIdentityBase58) })
+            source.shieldLocks = {
+                listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = identityAddress.copyOf()))
+            }
+            val announced = mutableListOf<Int>()
+            val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+
+            assertEquals(case, 1, service.resumePendingWalletShields())
+            assertArrayEquals(case, identityAddress, source.lastResumeRecipient)
+            assertEquals(case, if (case == "proved") listOf(1) else emptyList<Int>(), announced)
+            collector.cancel()
+        }
+        // No registered identity: not announced.
+        val noIdentity = readySource().apply {
+            accountAddresses[IDENTITY_ACCOUNT] = identityAddress
+            identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 1L) }
+            shieldLocks = { listOf(PendingWalletShieldLock("aa".repeat(32) + ":0", 1, 100_000, shieldedRecipientRaw43 = identityAddress)) }
+        }
+        val service = service(noIdentity, progress = { caughtUpProgress() })
+        val announced = mutableListOf<Int>()
+        val collector = launch(Dispatchers.Unconfined) { service.walletShieldResumed.collect { announced += it } }
+        assertEquals(1, service.resumePendingWalletShields())
+        assertTrue(announced.isEmpty())
         collector.cancel()
     }
 

@@ -631,8 +631,10 @@ sealed interface OwnShieldedTransferRole {
  * ANOTHER account is that send's other half. A Received linked to several sends, or a send
  * linked by several Receiveds, is left as it is (never guessed), as is everything when the
  * receiving half is not recorded yet (the send then shows as today until the next pass), or
- * the send's spent notes could not be linked (a restored send the SDK found no nullifiers for).
- * Pure.
+ * the send's spent notes could not be linked (a restored send the SDK found no nullifiers for),
+ * or the send recorded no principal (its own row could not show the move: both halves would
+ * vanish). The predicate is this one function's, so History rows, the row sync's duplicate
+ * exclusion and the detail sheet agree. Pure.
  */
 internal fun ownShieldedAccountTransfers(entries: List<ShieldedActivityEntry>): Map<String, OwnShieldedTransferRole> {
     // Each visible output commitment → the note-spending sends that list it.
@@ -666,12 +668,17 @@ internal fun ownShieldedAccountTransfers(entries: List<ShieldedActivityEntry>): 
 
 /**
  * Whether [entry] pays an Orchard address ([paysOrchardAddress]) by spending its account's own
- * shielded notes: outgoing, with at least one well-formed spent nullifier recorded. Pure.
+ * shielded notes — outgoing, with at least one well-formed spent nullifier recorded — and
+ * records the principal its row shows. Pure.
  */
 private fun isNoteSpendingOrchardSend(entry: ShieldedActivityEntry): Boolean {
     val nullifiers = entry.spentNullifiers
     return paysOrchardAddress(entry) &&
         entry.direction == ShieldedActivityDirection.OUT &&
+        // The send must render the move itself: its recorded principal. A send with none (a
+        // restored ShieldedSpend, or a Sent whose amount only notes could rebuild) is not
+        // linked, so its receipt is never hidden behind a row that may not show.
+        entry.amountCredits > 0 &&
         nullifiers.isNotEmpty() &&
         nullifiers.size % NULLIFIER_BYTES == 0
 }

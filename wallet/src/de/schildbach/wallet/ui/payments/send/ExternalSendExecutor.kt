@@ -449,5 +449,6 @@ class ExternalSendExecutor internal constructor(
         ExternalSendResult.MayHaveGoneThrough -> "MayHaveGoneThrough"
         ExternalSendResult.InterruptedCompletesAutomatically -> "InterruptedCompletesAutomatically"
         ExternalSendResult.CompletesAutomatically -> "CompletesAutomatically"
+        ExternalSendResult.CompletesAutomaticallyToIdentityShielded -> "CompletesAutomaticallyToIdentityShielded"
     }
 }

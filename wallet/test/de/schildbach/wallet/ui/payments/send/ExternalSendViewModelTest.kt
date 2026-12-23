@@ -1743,6 +1743,15 @@ class ExternalSendViewModelTest {
         assertEquals(R.string.external_send_sent_title, resultContentFor(results[0]).title)
         assertEquals(R.string.external_send_not_sent_insufficient_funds, resultContentFor(results[1]).message)
         assertEquals(R.string.external_send_interrupted_message, resultContentFor(results[3]).message)
+        // MO-1269: the internal transfer's pending shield names the balance it completes into.
+        assertEquals(
+            R.string.internal_transfer_completes_automatically_message,
+            resultContentFor(ExternalSendResult.CompletesAutomatically).message
+        )
+        assertEquals(
+            R.string.internal_transfer_completes_automatically_identity_shielded_message,
+            resultContentFor(ExternalSendResult.CompletesAutomaticallyToIdentityShielded).message
+        )
     }
 
     @Test

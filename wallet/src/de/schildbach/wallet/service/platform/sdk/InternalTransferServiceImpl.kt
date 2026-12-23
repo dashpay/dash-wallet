@@ -580,9 +580,13 @@ class InternalTransferServiceImpl internal constructor(
                 }
                 SendBalance.IDENTITY_SHIELDED -> notSent(pair, NotSentReason.NOT_SUPPORTED, "same balance")
             }
-            SendBalance.CORE -> shieldFromOwnCore(pair, walletIdHex, amount) { lock ->
-                source.shieldFromWalletToIdentityShielded(lock, walletIdHex)
-            }
+            SendBalance.CORE -> shieldFromOwnCore(
+                pair,
+                walletIdHex,
+                amount,
+                shield = { lock -> source.shieldFromWalletToIdentityShielded(lock, walletIdHex) },
+                pending = ExternalSendResult.CompletesAutomaticallyToIdentityShielded
+            )
             SendBalance.SHIELDED -> spendShielded(pair, walletIdHex, amount, isMax, toCore = false) { value ->
                 source.transferBetweenOwnShieldedAccounts(ShieldedPaySource.SHIELDED, value, walletIdHex)
             }
@@ -705,7 +709,9 @@ class InternalTransferServiceImpl internal constructor(
         amount: Dash,
         shield: suspend (lock: Dash) -> SdkWriteResult<ShieldFromWalletOutcome> = { lock ->
             source.shieldFromWallet(lock, walletIdHex)
-        }
+        },
+        /** What a lock out with its shield pending reports: the balance the sweep completes it into. */
+        pending: ExternalSendResult = ExternalSendResult.CompletesAutomatically
     ): ExternalSendResult {
         val feeCredits = readOrNull("shield pool fee") { source.shieldedFeeCredits(ShieldedFeeKind.TRANSFER) }
             ?: return notSent(pair, NotSentReason.GENERIC, "shield pool fee unknown")
@@ -721,7 +727,7 @@ class InternalTransferServiceImpl internal constructor(
                 ShieldFromWalletOutcome.COMPLETED -> ExternalSendResult.Sent(null)
                 ShieldFromWalletOutcome.SHIELD_PENDING_RETRY -> {
                     log.warn("internal transfer {}: lock out, shield pending — the sweep completes it", pair)
-                    ExternalSendResult.CompletesAutomatically
+                    pending
                 }
             }
             else -> mapWrite(pair, result)

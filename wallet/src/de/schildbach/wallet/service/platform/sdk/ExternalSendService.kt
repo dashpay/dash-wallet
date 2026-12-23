@@ -117,6 +117,13 @@ sealed class ExternalSendResult {
      * and nothing must be sent again. Terminal; no retry.
      */
     object CompletesAutomatically : ExternalSendResult()
+
+    /**
+     * [CompletesAutomatically] for the internal transfer Core → Identity Shielded (MO-1269): the
+     * sweep finishes the shield to the user's own Identity Shielded balance, the recipient the
+     * SDK recorded with the lock. Terminal; no retry.
+     */
+    object CompletesAutomaticallyToIdentityShielded : ExternalSendResult()
 }
 
 /**
