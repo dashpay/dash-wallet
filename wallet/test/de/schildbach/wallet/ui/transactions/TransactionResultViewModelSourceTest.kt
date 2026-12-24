@@ -46,12 +46,13 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -102,8 +103,13 @@ class TransactionResultViewModelSourceTest {
 
     @After
     fun tearDown() {
-        viewModel?.viewModelScope?.cancel()
-        Dispatchers.resetMain()
+        // Joined, not only cancelled: a test can end on a value set inside a withContext(IO), which
+        // then resumes on Main; after resetMain() that fails, in whichever test runs next.
+        try {
+            runBlocking { withTimeout(5_000) { viewModel?.viewModelScope?.coroutineContext?.job?.cancelAndJoin() } }
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 
     private fun detail(status: L1TxUiStatus = L1TxUiStatus.PENDING) = SdkTxDetail(
