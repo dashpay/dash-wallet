@@ -1331,11 +1331,13 @@ internal fun planL1DisplaySync(
                             )
                     )
             if (serviceSendMisread) {
-                // A row cached as "Received" holds the change, the wrong sign, so it
-                // takes the record's amount at once. An "Internal" row already holds
-                // a debit and keeps it until the fee is known, as a send row does
-                // below (and [giftCardRowFromRecord]).
-                val cachedAsReceipt = updated.title == resolve(R.string.transaction_row_status_received)
+                // A row cached as "Received", or holding a positive amount (an
+                // "Internal" row a partial two-account pair net wrote), has the wrong
+                // sign for a send, so it takes the record's amount at once. An
+                // "Internal" row holding a debit keeps it until the fee is known, as
+                // a send row does below (and [giftCardRowFromRecord]).
+                val cachedAsReceipt = updated.title == resolve(R.string.transaction_row_status_received) ||
+                    updated.valueSatoshis > 0L
                 updated = updated.copy(
                     title = resolve(plan.titleRes),
                     iconType = plan.iconType,

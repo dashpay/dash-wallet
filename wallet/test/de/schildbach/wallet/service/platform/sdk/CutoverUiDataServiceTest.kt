@@ -6352,6 +6352,49 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun snapshotOutgoingRecord_serviceTaggedInternalRowWithACreditTakesTheSendAmountAtOnce() = runTest {
+        // A merchant "Internal" row holding a positive amount (a partial
+        // two-account pair net), proved to be a send. A credit is never a send's
+        // amount, so with no fee yet the row takes the record's net at once; the
+        // fee-known pass then gives it the fee-free amount.
+        val txid = displayHex(45)
+        val store = mutableMapOf(
+            txid to cacheEntry(
+                rowId = txid,
+                title = resolve(R.string.transaction_row_status_sent_internally),
+                service = "CTX",
+                filterFlags = 0
+            ).copy(valueSatoshis = 399_999_854L, iconType = TxDisplayCacheEntry.ICON_INTERNAL)
+        )
+        val displayDao = statefulDisplayDao(store)
+        val groupDao = mockk<TxGroupCacheDao>(relaxed = true)
+        coEvery { groupDao.getGroupsForTxIds(any()) } returns emptyList<TxGroupCacheEntry>()
+        val source = FakeSource(records = MutableStateFlow(emptyList()))
+
+        val service = buildService(
+            source, configWithState("CUT_OVER"), backgroundScope,
+            displayDao = displayDao, groupDao = groupDao,
+            selfTransfer = { false }
+        )
+        service.start()
+        runCurrent()
+
+        source.records.value = listOf(record(firstByte = 45, net = -300_000_146L, context = 2, direction = 1))
+        runCurrent()
+        var row = store.getValue(txid)
+        assertEquals(resolve(R.string.transaction_row_status_sent), row.title)
+        assertEquals(-300_000_146L, row.valueSatoshis)
+
+        source.records.value = listOf(
+            record(firstByte = 45, net = -300_000_146L, fee = 146L, context = 2, direction = 1)
+        )
+        runCurrent()
+        row = store.getValue(txid)
+        assertEquals(-300_000_000L, row.valueSatoshis)
+        assertEquals("CTX", row.service)
+    }
+
+    @Test
     fun snapshotOutgoingRecord_serviceTaggedSendDrawnAsAReceiptTakesTheSendShape() = runTest {
         // A merchant row titled "Sending" that its first event drew with the
         // receive icon and the Received filter. With the fee known, it takes the
