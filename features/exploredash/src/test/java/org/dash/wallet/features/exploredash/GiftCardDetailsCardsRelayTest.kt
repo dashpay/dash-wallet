@@ -518,6 +518,26 @@ class GiftCardDetailsCardsRelayTest {
     }
 
     @Test
+    fun namedRefund_isKept_whenTheOrderHasNoAmount_andReplacesTheSameOneMatched() {
+        val refundTxId = TxId.wrap("3f".repeat(32))
+        val payment = TxId.wrap(txId)
+        val order = rejected("REFUNDED", refundTxId.toString()).map { it.copy(cryptoAmount = null) }
+        val matched = GiftCardRefund(payment, "yRefund", 50_000_000L, refundTxId)
+        for (stored in listOf(null, matched)) {
+            val viewModel = viewModel(
+                signedIn { onBlocking { getGiftCard(orderId) } doReturn order },
+                storedRefund = stored
+            )
+            viewModel.init(txId)
+            viewModel.awaitState { it.status == GiftCardStatus.REJECTED }
+
+            val named = GiftCardRefund(payment, null, null, refundTxId, isNamed = true)
+            verifyBlocking(giftCardDao) { insertRefund(named) }
+            verifyBlocking(giftCardDao) { setNamedRefund(payment, refundTxId) }
+        }
+    }
+
+    @Test
     fun recordedRefund_isNotWrittenAgain_andAnUnusableIdIsIgnored() {
         val stored = GiftCardRefund(TxId.wrap(txId), "yRefund", 50_000_000L)
         val order = rejected("REFUNDED", "3f2a").map { it.copy(refundAddress = "yRefund", cryptoAmount = "0.5") }

@@ -78,10 +78,10 @@ interface GiftCardDao {
     @Query("SELECT * FROM gift_card_refunds WHERE refundTxId IS NOT NULL OR labeledTxId IS NOT NULL")
     suspend fun getKnownRefunds(): List<GiftCardRefund>
 
-    /** The orders whose refund could still arrive: none is known, and no card was delivered. */
+    /** The orders to match a refund to, matched ones included: the provider named none and no card was delivered. */
     @Query(
         """
-        SELECT * FROM gift_card_refunds r WHERE r.refundTxId IS NULL AND NOT EXISTS (
+        SELECT * FROM gift_card_refunds r WHERE r.isNamed = 0 AND NOT EXISTS (
             SELECT 1 FROM gift_cards c WHERE c.txId = r.paymentTxId AND (
                 IFNULL(c.number, '') != '' OR IFNULL(c.pin, '') != '' OR
                 IFNULL(c.barcodeValue, '') != '' OR IFNULL(c.merchantUrl, '') != ''
@@ -91,17 +91,12 @@ interface GiftCardDao {
     )
     suspend fun getOpenRefunds(): List<GiftCardRefund>
 
-    /** Records a refund found by matching; never replaces one already known. */
-    @Query(
-        """
-        UPDATE gift_card_refunds SET refundTxId = :refundTxId
-        WHERE paymentTxId = :paymentTxId AND refundTxId IS NULL
-    """
-    )
-    suspend fun setMatchedRefund(paymentTxId: TxId, refundTxId: TxId): Int
+    /** Records a refund found by matching, or withdraws it (null); never replaces one the provider named. */
+    @Query("UPDATE gift_card_refunds SET refundTxId = :refundTxId WHERE paymentTxId = :paymentTxId AND isNamed = 0")
+    suspend fun setMatchedRefund(paymentTxId: TxId, refundTxId: TxId?): Int
 
     /** Records the refund the provider named, over one found by matching. */
-    @Query("UPDATE gift_card_refunds SET refundTxId = :refundTxId WHERE paymentTxId = :paymentTxId")
+    @Query("UPDATE gift_card_refunds SET refundTxId = :refundTxId, isNamed = 1 WHERE paymentTxId = :paymentTxId")
     suspend fun setNamedRefund(paymentTxId: TxId, refundTxId: TxId): Int
 
     @Query("UPDATE gift_card_refunds SET labeledTxId = :labeledTxId WHERE paymentTxId = :paymentTxId")
@@ -109,6 +104,9 @@ interface GiftCardDao {
 
     @Query("SELECT EXISTS(SELECT 1 FROM gift_card_refunds WHERE refundTxId = :txId)")
     suspend fun isRefund(txId: TxId): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM gift_card_refunds WHERE refundTxId = :txId)")
+    fun observeIsRefund(txId: TxId): Flow<Boolean>
 
     /** The merchant of the order [txId] refunds: empty when its name isn't stored, null when [txId] is no refund. */
     @Query(

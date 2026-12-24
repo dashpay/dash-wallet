@@ -25,8 +25,12 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.TxId
@@ -72,6 +76,7 @@ class WalletTransactionMetadataProviderAddressMarkTest {
     )
 
     private val refunds = mutableSetOf<TxId>()
+    private val refundChanges = MutableStateFlow(0)
 
     @Before
     fun setUp() {
@@ -108,6 +113,10 @@ class WalletTransactionMetadataProviderAddressMarkTest {
             walletData = walletData,
             giftCardDao = mockk(relaxed = true) {
                 coEvery { isRefund(any()) } answers { firstArg<TxId>() in refunds }
+                every { observeIsRefund(any()) } answers {
+                    val txId = firstArg<TxId>()
+                    refundChanges.map { txId in refunds }
+                }
             },
             transactionRecordsDao = mockk(relaxed = true),
             swapOrderDao = mockk(relaxed = true),
@@ -161,6 +170,21 @@ class WalletTransactionMetadataProviderAddressMarkTest {
 
         exported.forEach { assertNull(it.taxCategory) }
         assertEquals(marks.toSet(), provider.getAddressMarks().toSet())
+    }
+
+    @Test
+    fun `an open sheet follows a refund that is recognized and withdrawn`() = runTest {
+        marks.clear()
+        val seen = mutableListOf<TaxCategory?>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            provider.observeTransactionMetadata(withdrawalTxId).collect { seen += it?.taxCategory }
+        }
+        refunds += withdrawalTxId
+        refundChanges.value++
+        refunds -= withdrawalTxId
+        refundChanges.value++
+
+        assertEquals(listOf(null, TaxCategory.TransferIn, null), seen)
     }
 
     @Test

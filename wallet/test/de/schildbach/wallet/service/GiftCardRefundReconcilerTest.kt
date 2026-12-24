@@ -163,6 +163,78 @@ class GiftCardRefundReconcilerTest {
     }
 
     @Test
+    fun `a match is withdrawn when a second payment fits, and settled by the provider`() = runBlocking {
+        order()
+        row(incoming, paid - fee, time = HOUR * 12)
+        reconcile()
+        assertEquals("Refund Acme", title(incoming))
+
+        row(otherIncoming, paid - fee, time = HOUR * 13)
+        assertTrue(reconcile().rowsChanged)
+        assertEquals("Received", title(incoming))
+        assertEquals("Received", title(otherIncoming))
+        assertFalse(db.giftCardDao().isRefund(incoming))
+        assertFalse(reconcile().rowsChanged)
+
+        db.giftCardDao().setNamedRefund(payment, otherIncoming)
+        reconcile()
+        assertEquals("Received", title(incoming))
+        assertEquals("Refund Acme", title(otherIncoming))
+    }
+
+    @Test
+    fun `a match is withdrawn when a second order fits, or its card is delivered`() = runBlocking {
+        order()
+        row(incoming, paid - fee, time = HOUR * 12)
+        reconcile()
+        order(otherPayment, paid + 100, "Other")
+        reconcile()
+        assertEquals("Received", title(incoming))
+
+        db.transactionRecordsDao().forgetTransaction(otherPayment)
+        reconcile()
+        assertEquals("Refund Acme", title(incoming))
+        db.giftCardDao().insertGiftCard(GiftCard(payment, merchantName = "Acme", price = 25.0, number = "1", index = 1))
+        reconcile()
+        assertEquals("Received", title(incoming))
+    }
+
+    @Test
+    fun `a named refund stands when other payments fit`() = runBlocking {
+        order()
+        row(incoming, paid - fee, time = HOUR * 12)
+        db.giftCardDao().setNamedRefund(payment, incoming)
+        row(otherIncoming, paid - fee, time = HOUR * 13)
+        reconcile()
+        assertEquals("Refund Acme", title(incoming))
+        assertEquals(0, db.giftCardDao().setMatchedRefund(payment, null))
+    }
+
+    @Test
+    fun `an order with an unreadable payment gains no match and keeps the one it has`() = runBlocking {
+        order()
+        row(incoming, paid - fee, time = HOUR * 12)
+        row(otherIncoming, paid - fee, time = HOUR * 13)
+        coEvery { sdk.addressesOf(otherIncoming) } returns null
+        coEvery { sdk.presenceOf(otherIncoming) } returns SdkTxPresence.HELD
+        assertEquals(GiftCardRefundReconciler.Result(rowsChanged = false, complete = false), reconcile())
+
+        db.giftCardDao().setMatchedRefund(payment, incoming)
+        assertEquals(GiftCardRefundReconciler.Result(rowsChanged = true, complete = false), reconcile())
+        assertEquals(incoming, db.giftCardDao().getRefund(payment)?.refundTxId)
+    }
+
+    @Test
+    fun `a named refund needs no address or amount, and an unnamed one without them is skipped`() = runBlocking {
+        row(incoming, paid - fee, time = HOUR * 12)
+        db.giftCardDao().insertRefund(GiftCardRefund(otherPayment, null, null))
+        db.giftCardDao().insertRefund(GiftCardRefund(payment, null, null, incoming, isNamed = true))
+        assertTrue(reconcile().rowsChanged)
+        assertEquals("Refund null", title(incoming))
+        assertNull(db.giftCardDao().getRefund(otherPayment)?.refundTxId)
+    }
+
+    @Test
     fun `a refund named by the provider takes the title from the one matched`() = runBlocking {
         order()
         row(incoming, paid - fee, time = HOUR * 12)
@@ -201,6 +273,10 @@ class GiftCardRefundReconcilerTest {
         coEvery { sdk.addressesOf(any()) } returns null
         coEvery { sdk.presenceOf(any()) } returns SdkTxPresence.UNAVAILABLE
 
+        assertEquals(GiftCardRefundReconciler.Result(rowsChanged = false, complete = false), reconcile())
+
+        // the store holds the payment but could not read it
+        coEvery { sdk.presenceOf(any()) } returns SdkTxPresence.HELD
         assertEquals(GiftCardRefundReconciler.Result(rowsChanged = false, complete = false), reconcile())
 
         // an open store that doesn't hold the payment is an answer, not a reason to keep asking

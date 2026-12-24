@@ -137,4 +137,30 @@ class TransactionResultViewBinderTest {
         binder.bindSdkDetail(resolvedDetail())
         assertEquals(giftCardTitle, contentBinding.transactionTitle.text.toString())
     }
+
+    @Test
+    fun `a refund title survives a rebind, and taking it back restores the plain title`() {
+        val (binder, contentBinding) = newBinder()
+        val title = contentBinding.transactionTitle
+        binder.bindSdkDetail(withheldDetail())
+        val plain = title.text.toString()
+        val plainColor = title.currentTextColor
+
+        binder.setRefundTitle("Refund · Acme")
+        binder.bindSdkDetail(resolvedDetail())
+        assertEquals("Refund · Acme", title.text.toString())
+
+        binder.setRefundTitle(null)
+        assertEquals(plain, title.text.toString())
+        assertEquals(plainColor, title.currentTextColor)
+    }
+
+    @Test
+    fun `a transaction that is no refund keeps its gift-card title`() {
+        val (binder, contentBinding) = newBinder()
+        binder.bindSdkDetail(withheldDetail())
+        binder.setCustomTitle("Gift card")
+        binder.setRefundTitle(null)
+        assertEquals("Gift card", contentBinding.transactionTitle.text.toString())
+    }
 }

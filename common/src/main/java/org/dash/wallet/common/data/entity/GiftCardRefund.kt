@@ -28,16 +28,22 @@ import org.dash.wallet.common.data.TxId
 @Entity(tableName = "gift_card_refunds")
 data class GiftCardRefund(
     @PrimaryKey val paymentTxId: TxId,
-    /** The address of this wallet the order gave the provider. Orders can share one, see [amountDuffs]. */
-    val address: String,
-    /** What the order was paid, in duffs: a refund is this amount less a network fee. */
-    val amountDuffs: Long,
-    /** The refund: matched by address and amount, or named by the provider, whose word is final. */
+    /**
+     * The address of this wallet the order gave the provider. Orders can share one, see [amountDuffs].
+     * Null when it isn't known; then only a refund the provider names is recognized.
+     */
+    val address: String?,
+    /** What the order was paid, in duffs: a refund is this amount less a network fee. Null like [address]. */
+    val amountDuffs: Long?,
+    /** The refund: matched by address and amount, or named by the provider, see [isNamed]. */
     val refundTxId: TxId? = null,
+    /** The provider named [refundTxId], which is final. A matched one is withdrawn if another payment fits too. */
+    val isNamed: Boolean = false,
     /** The history row titled as this order's refund, so the title can be taken back if [refundTxId] changes. */
     val labeledTxId: TxId? = null
 ) {
     /** Leaves out the address and the amount. */
     override fun toString(): String =
-        "GiftCardRefund(paymentTxId=$paymentTxId, refundTxId=$refundTxId, labeledTxId=$labeledTxId)"
+        "GiftCardRefund(paymentTxId=$paymentTxId, refundTxId=$refundTxId, isNamed=$isNamed, " +
+            "labeledTxId=$labeledTxId)"
 }

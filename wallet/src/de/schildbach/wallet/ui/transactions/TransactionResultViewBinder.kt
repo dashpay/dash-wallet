@@ -24,6 +24,7 @@ import android.text.format.DateUtils
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.TextView
+import androidx.annotation.ColorRes
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -108,6 +109,12 @@ class TransactionResultViewBinder(
     @DrawableRes
     private var iconRes: Int? = null
     private var customTitle: String? = null
+    private var refundTitle: String? = null
+
+    /** The title the transaction has by itself and its colour, shown again when a refund title is taken back. */
+    private var plainTitle: CharSequence? = null
+    @ColorRes
+    private var plainTitleColor: Int = R.color.content_primary
     private var merchantName: String? = null
     private var dashPayProfile: DashPayProfile? = null
 
@@ -340,7 +347,7 @@ class TransactionResultViewBinder(
             timestampMs = detail.timestampMs,
             refreshIcon = iconChanged
         )
-        customTitle?.let { setCustomTitle(it) }
+        applyCustomTitle()
         if (exchangeRate != null && amountDuffs != 0L) {
             binding.fiatValue.setFiatAmount(
                 Coin.valueOf(amountDuffs),
@@ -579,17 +586,14 @@ class TransactionResultViewBinder(
     ) {
         // An internal move (own balances on both sides) carries no direction: neutral
         // title colour and no sign.
-        binding.transactionTitle.setTextColor(
-            ContextCompat.getColor(
-                context,
-                when {
-                    signless -> R.color.content_primary
-                    outgoing -> R.color.dash_blue
-                    else -> R.color.system_green
-                }
-            )
+        setPlainTitle(
+            title,
+            when {
+                signless -> R.color.content_primary
+                outgoing -> R.color.dash_blue
+                else -> R.color.system_green
+            }
         )
-        binding.transactionTitle.text = title
         binding.transactionAmountSignal.text = if (outgoing) "-" else "+"
         binding.transactionAmountSignal.isVisible = !signless
         if (refreshIcon) updateIcon()
@@ -717,8 +721,28 @@ class TransactionResultViewBinder(
 
     fun setCustomTitle(title: String) {
         customTitle = title
-        binding.transactionTitle.text = customTitle
+        applyCustomTitle()
+    }
+
+    /** The title of a gift card refund, or null when the transaction isn't one, or no longer counts as one. */
+    fun setRefundTitle(title: String?) {
+        if (refundTitle == title) return
+        refundTitle = title
+        applyCustomTitle()
+        if (title == null && customTitle == null) plainTitle?.let { setPlainTitle(it, plainTitleColor) }
+    }
+
+    private fun applyCustomTitle() {
+        val title = refundTitle ?: customTitle ?: return
+        binding.transactionTitle.text = title
         binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.content_primary))
+    }
+
+    private fun setPlainTitle(title: CharSequence, @ColorRes color: Int) {
+        plainTitle = title
+        plainTitleColor = color
+        binding.transactionTitle.text = title
+        binding.transactionTitle.setTextColor(ContextCompat.getColor(context, color))
     }
 
     /** Raw merchant name for gift card transactions, used to generate a fallback icon. */
@@ -866,15 +890,13 @@ class TransactionResultViewBinder(
         } else {
             val isSent = tx.getValue(wallet).signum() < 0
             if (isSent) {
-                binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.dash_blue))
-                binding.transactionTitle.text = context.getText(R.string.transaction_details_amount_sent)
+                setPlainTitle(context.getText(R.string.transaction_details_amount_sent), R.color.dash_blue)
                 binding.transactionAmountSignal.text = "-"
                 binding.transactionAmountSignal.isVisible = true
             } else {
-                binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.system_green))
-                binding.transactionTitle.text = context.getText(R.string.transaction_details_amount_received)
+                setPlainTitle(context.getText(R.string.transaction_details_amount_received), R.color.system_green)
                 // a gift card refund, when its order was read before this bind
-                customTitle?.let { setCustomTitle(it) }
+                applyCustomTitle()
                 binding.transactionAmountSignal.isVisible = true
                 binding.transactionAmountSignal.text = "+"
             }

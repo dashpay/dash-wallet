@@ -145,13 +145,11 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
                 showRemovalResult(result)
             }
         }
-        // the binder keeps the title and applies it again when it binds either source
+        // the binder keeps the title and applies it again when it binds either source; null takes it back
         viewModel.refundMerchant.observe(viewLifecycleOwner) { merchant ->
-            if (merchant != null) {
-                transactionResultViewBinder.setCustomTitle(
-                    getString(TransactionRowView.refundTitleRes(merchant), merchant)
-                )
-            }
+            transactionResultViewBinder.setRefundTitle(
+                merchant?.let { getString(TransactionRowView.refundTitleRes(it), it) }
+            )
         }
         viewModel.transaction.filterNotNull().observe(viewLifecycleOwner) { tx ->
             // the transactionResultViewBinder.bind is called later

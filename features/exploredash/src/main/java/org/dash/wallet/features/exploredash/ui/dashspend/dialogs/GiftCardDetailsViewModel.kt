@@ -37,6 +37,7 @@ import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.GiftCardRefund
 import org.dash.wallet.common.getTransactionHex
 import org.dash.wallet.common.money.TxIds
 import org.dash.wallet.common.services.TransactionMetadataProvider
@@ -965,7 +966,9 @@ class GiftCardDetailsViewModel @Inject constructor(
             val stored = giftCardDao.getRefund(paymentTxId)
             if (stored == null) giftCard.toRefund(txid)?.let { giftCardDao.insertRefund(it) }
             val refundTxId = giftCard.namedRefund()
-            if (refundTxId != null && refundTxId != stored?.refundTxId) {
+            if (refundTxId != null && (stored?.isNamed != true || refundTxId != stored.refundTxId)) {
+                // without the order's address or amount there is no row yet, and the refund's name is enough
+                giftCardDao.insertRefund(GiftCardRefund(paymentTxId, null, null, refundTxId, isNamed = true))
                 giftCardDao.setNamedRefund(paymentTxId, refundTxId)
             }
         } catch (e: CancellationException) {

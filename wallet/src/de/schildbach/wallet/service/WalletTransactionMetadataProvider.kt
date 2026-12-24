@@ -965,15 +965,19 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override fun observeTransactionMetadata(txId: TxId): Flow<TransactionMetadata?> {
-        return transactionMetadataDao.observe(txId)
-            .distinctUntilChanged()
-            .map { transactionMetadata ->
-                // if there is no user specified tax category, then look at address_metadata
-                if (transactionMetadata != null && transactionMetadata.taxCategory == null) {
-                    transactionMetadata.taxCategory = getDefaultTaxCategory(txId)
-                }
+        return combine(
+            transactionMetadataDao.observe(txId).distinctUntilChanged(),
+            // a refund can be recognized, or withdrawn, without a change to the metadata
+            giftCardDao.observeIsRefund(txId).distinctUntilChanged()
+        ) { transactionMetadata, _ ->
+            // if there is no user specified tax category, then look at address_metadata
+            if (transactionMetadata != null && transactionMetadata.taxCategory == null) {
+                // a copy: the same instance comes again when only the refund changes
+                transactionMetadata.copy(taxCategory = getDefaultTaxCategory(txId))
+            } else {
                 transactionMetadata
             }
+        }
     }
 
     private fun updateIcon(txId: TxId, iconUrl: String) {

@@ -31,6 +31,7 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.data.TaxCategory
@@ -116,7 +117,7 @@ class WalletTransactionMetadataProviderObserveTest {
             addressMetadataDao = mockk<AddressMetadataDao>(relaxed = true),
             iconBitmapDao = mockk<IconBitmapDao>(relaxed = true),
             walletData = walletData,
-            giftCardDao = mockk(relaxed = true),
+            giftCardDao = mockk(relaxed = true) { every { observeIsRefund(any()) } returns flowOf(false) },
             transactionRecordsDao = mockk(relaxed = true),
             swapOrderDao = mockk(relaxed = true),
             transactionMetadataChangeCacheDao = mockk<TransactionMetadataChangeCacheDao>(relaxed = true),

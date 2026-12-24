@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 26,
-    "identityHash": "ba25d1b4a98eab7464cfaf546b19ce14",
+    "identityHash": "4e30f35aefb668da2b975320f870c31d",
     "entities": [
       {
         "tableName": "exchange_rates",
@@ -332,7 +332,7 @@
       },
       {
         "tableName": "gift_card_refunds",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`paymentTxId` BLOB NOT NULL, `address` TEXT NOT NULL, `amountDuffs` INTEGER NOT NULL, `refundTxId` BLOB, `labeledTxId` BLOB, PRIMARY KEY(`paymentTxId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`paymentTxId` BLOB NOT NULL, `address` TEXT, `amountDuffs` INTEGER, `refundTxId` BLOB, `isNamed` INTEGER NOT NULL, `labeledTxId` BLOB, PRIMARY KEY(`paymentTxId`))",
         "fields": [
           {
             "fieldPath": "paymentTxId",
@@ -344,19 +344,25 @@
             "fieldPath": "address",
             "columnName": "address",
             "affinity": "TEXT",
-            "notNull": true
+            "notNull": false
           },
           {
             "fieldPath": "amountDuffs",
             "columnName": "amountDuffs",
             "affinity": "INTEGER",
-            "notNull": true
+            "notNull": false
           },
           {
             "fieldPath": "refundTxId",
             "columnName": "refundTxId",
             "affinity": "BLOB",
             "notNull": false
+          },
+          {
+            "fieldPath": "isNamed",
+            "columnName": "isNamed",
+            "affinity": "INTEGER",
+            "notNull": true
           },
           {
             "fieldPath": "labeledTxId",
@@ -1419,7 +1425,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'ba25d1b4a98eab7464cfaf546b19ce14')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '4e30f35aefb668da2b975320f870c31d')"
     ]
   }
 }

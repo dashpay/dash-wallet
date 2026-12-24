@@ -36,8 +36,9 @@ import javax.inject.Inject
  *
  * The refund address alone doesn't prove a refund: after the SDK cutover orders share it with each other and
  * with the Receive screen until it is paid (https://github.com/dashpay/dash-wallet/issues/1885). So the amount
- * has to fit too, and a payment that fits two orders, or two payments that fit one, are left alone. A refund
- * the provider names ([GiftCardDao.setNamedRefund]) needs no matching.
+ * has to fit too, and a payment that fits two orders, or two payments that fit one, are left alone, also when
+ * the second one arrives after a match. A refund the provider names ([GiftCardDao.setNamedRefund]) needs no
+ * matching.
  */
 class GiftCardRefundReconciler @Inject constructor(
     private val giftCardDao: GiftCardDao,
@@ -58,7 +59,7 @@ class GiftCardRefundReconciler @Inject constructor(
 
     /**
      * @property rowsChanged a title was written
-     * @property complete false when the SDK store isn't open yet, so a payment couldn't be checked
+     * @property complete false when a payment's addresses couldn't be read, so it has to be checked again
      */
     data class Result(val rowsChanged: Boolean, val complete: Boolean)
 
@@ -78,41 +79,62 @@ class GiftCardRefundReconciler @Inject constructor(
 
     private suspend fun matchOpenOrders(): Boolean {
         val open = giftCardDao.getOpenRefunds()
-        if (open.isEmpty()) return true
-        val taken = giftCardDao.getKnownRefunds().mapNotNullTo(HashSet()) { it.refundTxId }
+        val known = giftCardDao.getKnownRefunds()
+        val named = known.filter { it.isNamed }.mapNotNullTo(HashSet()) { it.refundTxId }
         val addresses = HashMap<TxId, List<String>?>()
-        var complete = true
-        val matches = ArrayList<Pair<GiftCardRefund, TxId>>()
+        // orders a payment that may fit could not be checked for
+        val undecided = HashSet<TxId>()
+        val matches = LinkedHashSet<Pair<GiftCardRefund, TxId>>()
 
         for (order in open) {
+            val address = order.address ?: continue
+            val amountDuffs = order.amountDuffs ?: continue
+            // An earlier match still fits, even while its row or its addresses can't be read. Counted again, so
+            // that a payment or an order that arrived since can make it ambiguous.
+            order.refundTxId?.takeIf { it !in named }?.let { matches += order to it }
             // no row: the payment was never sent, or isn't known yet
             val payment = txDisplayCacheDao.getEntriesByIds(listOf(order.paymentTxId.toString())).firstOrNull()
             if (payment == null || payment.hasErrors) continue
             val received = txDisplayCacheDao.getReceivedBetween(
-                minDuffs = (order.amountDuffs - MAX_REFUND_FEE_DUFFS).coerceAtLeast(1),
-                maxDuffs = order.amountDuffs,
+                minDuffs = (amountDuffs - MAX_REFUND_FEE_DUFFS).coerceAtLeast(1),
+                maxDuffs = amountDuffs,
                 sinceMs = payment.time - TIME_SLACK_MS
             )
             for (row in received) {
                 val txId = TxId.wrap(row.rowId)
-                if (txId in taken) continue
-                if (txId !in addresses) {
-                    addresses[txId] = outputAddresses(txId)
-                    // ask again only for a store that isn't open: one that is signals when it learns more
-                    if (addresses[txId] == null && sdkTxMetadataSource.presenceOf(txId) == SdkTxPresence.UNAVAILABLE) {
-                        complete = false
-                    }
+                if (txId in named || txId == order.refundTxId) continue
+                if (txId !in addresses) addresses[txId] = outputAddresses(txId)
+                val paidTo = addresses[txId]
+                if (paidTo == null) {
+                    // only a store that is open and doesn't hold the payment has answered
+                    if (sdkTxMetadataSource.presenceOf(txId) != SdkTxPresence.ABSENT) undecided += order.paymentTxId
+                } else if (address in paidTo) {
+                    matches += order to txId
                 }
-                if (addresses[txId]?.contains(order.address) == true) matches += order to txId
             }
         }
 
-        for ((order, txId) in unambiguousRefunds(matches)) {
-            if (giftCardDao.setMatchedRefund(order.paymentTxId, txId) > 0) {
-                log.info("{} refunds the gift card order paid by {}", txId, order.paymentTxId)
-            }
+        val fits = unambiguousRefunds(matches.toList()).associate { (order, txId) -> order.paymentTxId to txId }
+        for (order in open) {
+            val refundTxId = fits[order.paymentTxId]
+            if (refundTxId == order.refundTxId) continue
+            if (refundTxId != null && order.paymentTxId in undecided) continue
+            setMatchedRefund(order, refundTxId)
         }
-        return complete
+        // a card was delivered after all
+        val openIds = open.mapTo(HashSet()) { it.paymentTxId }
+        known.filter { !it.isNamed && it.refundTxId != null && it.paymentTxId !in openIds }
+            .forEach { setMatchedRefund(it, null) }
+        return undecided.isEmpty()
+    }
+
+    private suspend fun setMatchedRefund(order: GiftCardRefund, refundTxId: TxId?) {
+        if (giftCardDao.setMatchedRefund(order.paymentTxId, refundTxId) == 0) return
+        if (refundTxId != null) {
+            log.info("{} refunds the gift card order paid by {}", refundTxId, order.paymentTxId)
+        } else {
+            log.info("{} no longer counts as the refund of the order paid by {}", order.refundTxId, order.paymentTxId)
+        }
     }
 
     /** The addresses [txId] pays, from the SDK store or else the dashj wallet; null when neither can say. */
