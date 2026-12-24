@@ -30,6 +30,10 @@ import org.dash.wallet.common.InteractionAwareActivity;
 
 import java.util.concurrent.TimeUnit;
 
+import kotlinx.coroutines.flow.MutableStateFlow;
+import kotlinx.coroutines.flow.StateFlow;
+import kotlinx.coroutines.flow.StateFlowKt;
+
 public class AutoLogout {
 
     private static final long LOCK_TIMER_TICK_MS = TimeUnit.SECONDS.toMillis(5);
@@ -47,6 +51,8 @@ public class AutoLogout {
 
     public boolean deviceWasLocked = false;
 
+    private final MutableStateFlow<Long> lockCount = StateFlowKt.MutableStateFlow(0L);
+
     @SuppressWarnings("FieldCanBeLocal")
     private SharedPreferences.OnSharedPreferenceChangeListener configListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
         @Override
@@ -61,6 +67,19 @@ public class AutoLogout {
     public AutoLogout(Configuration config) {
         this.config = config;
         this.config.registerOnSharedPreferenceChangeListener(configListener);
+    }
+
+    /**
+     * Changes each time the lock screen of any activity goes up (or is updated while up). Unlike
+     * {@link #shouldLogout()}, it still tells of a lock after the timer was reset.
+     */
+    public StateFlow<Long> getLockCount() {
+        return lockCount;
+    }
+
+    /** Main thread only. */
+    public void countLock() {
+        lockCount.setValue(lockCount.getValue() + 1);
     }
 
     public void setup() {

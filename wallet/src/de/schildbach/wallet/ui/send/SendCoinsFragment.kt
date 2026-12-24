@@ -123,6 +123,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     private fun onSessionLocked() {
         reachedWhileLocked = true
         userAuthorizedDuring = false
+        clearMaxBehindPin()
         // Without a view (not created yet, or destroyed) there is nothing revealed to hide.
         if (view != null) {
             hideBalance()
@@ -131,29 +132,30 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     }
 
     /**
-     * Calls [onSessionLocked] for each lock of the session from now on while the fragment exists,
-     * stopped or not: the auto-logout timer also locks this activity in the background, and
-     * [LockScreenActivity] then shows it unlocked again on start if it keeps unlocked. The locks
-     * are counted, so none is missed because the wallet already read locked or was unlocked at
-     * once. A lock that another activity's lock screen handled while this one was stopped is seen
-     * by the unlock that ended it.
+     * Calls [onSessionLocked] for each lock of the session, in any activity, from now on while the
+     * fragment exists, stopped or not. The locks are counted, so none is missed because the wallet
+     * already read locked, was unlocked at once, or reads unlocked after a reset of the timer.
      */
     private fun observeSessionLocks() {
-        val lockScreenActivity = requireActivity() as LockScreenActivity
-        val locksBefore = lockScreenActivity.walletLockGeneration
+        val lockCount = (requireActivity() as LockScreenActivity).walletApplication.autoLogout.lockCount
+        val locksBefore = lockCount.value
         lifecycleScope.launch {
-            lockScreenActivity.walletLockCount
-                .filter { it != locksBefore }
-                .collect { onSessionLocked() }
-        }
-        lifecycleScope.launch {
-            lockScreenBroadcaster.unlocked.collect { onSessionLocked() }
+            lockCount.filter { it != locksBefore }.collect { onSessionLocked() }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         observeSessionLocks()
+    }
+
+    /** Takes back the amount Max entered, and closes a confirmation of it, whose total is the balance. */
+    private fun clearMaxBehindPin() {
+        if (enterAmountFragment?.clearMaxBehindPin() == true) {
+            requireActivity().supportFragmentManager.fragments
+                .filterIsInstance<ConfirmTransactionDialog>()
+                .forEach { it.dismissAllowingStateLoss() }
+        }
     }
 
     /** Hides a balance revealed behind the PIN; the next PIN on this screen allows it again. */
@@ -216,6 +218,8 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
             enterAmountFragment = childFragmentManager.findFragmentById(
                 R.id.enter_amount_fragment_placeholder
             ) as EnterAmountFragment
+            // The PIN is not saved, so neither is what it uncovered.
+            if (!userAuthorizedDuring) clearMaxBehindPin()
         }
 
         binding.paymentHeader.setTitle(getString(R.string.send_coins_fragment_button_send))

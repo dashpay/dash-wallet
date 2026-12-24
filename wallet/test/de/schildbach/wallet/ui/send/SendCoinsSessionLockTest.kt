@@ -38,6 +38,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import io.mockk.spyk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +54,7 @@ import org.dash.wallet.common.services.LockScreenBroadcaster
 import org.dash.wallet.common.ui.PaymentHeaderView
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.dialogs.PaymentOutcomeUnknownWarning
+import org.dash.wallet.common.ui.enter_amount.AmountView
 import org.dash.wallet.common.ui.enter_amount.EnterAmountFragment
 import org.dash.wallet.common.ui.enter_amount.EnterAmountViewModel
 import org.junit.After
@@ -123,7 +125,8 @@ class SendCoinsSessionLockTest {
     private val logoutListener = slot<AutoLogout.OnLogoutListener>()
     private var sessionTimedOut = false
     private var autoLogoutEnabled = true
-    private val autoLogout = mockk<AutoLogout>(relaxed = true) {
+    private val autoLogout = spyk(AutoLogout(mockk(relaxed = true))) {
+        keepLockedUntilPinEntered = false
         every { shouldLogout() } answers { sessionTimedOut }
         every { setOnLogoutListener(capture(logoutListener)) } returns Unit
     }
@@ -223,15 +226,16 @@ class SendCoinsSessionLockTest {
         every { basePaymentIntent } returns PaymentIntent.fromAddress(ADDRESS, null)
         every { submitPayment(any(), any(), any(), any()) } returns true
     }
-    private val enterAmountViewModel by lazy {
-        EnterAmountViewModel(
-            SavedStateHandle(),
-            mockk { every { observeExchangeRate(any()) } returns emptyFlow() },
-            mockk(relaxed = true) {
-                every { observe(any<Preferences.Key<String>>()) } returns emptyFlow()
-            }
-        )
-    }
+    private var amountState = SavedStateHandle()
+    private var enterAmountViewModel = enterAmountViewModelOf(amountState)
+
+    private fun enterAmountViewModelOf(state: SavedStateHandle) = EnterAmountViewModel(
+        state,
+        mockk { every { observeExchangeRate(any()) } returns emptyFlow() },
+        mockk(relaxed = true) {
+            every { observe(any<Preferences.Key<String>>()) } returns emptyFlow()
+        }
+    )
 
     private lateinit var controller: ActivityController<HostActivity>
     private lateinit var activity: HostActivity
@@ -374,6 +378,20 @@ class SendCoinsSessionLockTest {
     private fun tapMax() = click(enterAmount.requireView().findViewById(CommonR.id.max_button))
     private fun tapConfirm() = click(confirmation!!.requireView().findViewById(R.id.confirm_payment))
 
+    private val amountShown: String
+        get() = enterAmount.requireView().findViewById<AmountView>(CommonR.id.amount_view).input
+
+    private fun assertAmountCleared() {
+        assertEquals(NeutralCoin.ZERO, enterAmountViewModel.amount.value)
+        assertEquals(NeutralCoin.ZERO, NeutralCoin.parseCoin(amountShown))
+        assertFalse(enterAmount.maxSelected)
+    }
+
+    private fun assertAmountIs(amount: NeutralCoin) {
+        assertEquals(amount, enterAmountViewModel.amount.value)
+        assertEquals(amount, NeutralCoin.parseCoin(amountShown))
+    }
+
     /** The auto-logout timer fires: it calls the last started activity, stopped or not. */
     private fun timerLocks() {
         sessionTimedOut = true
@@ -487,7 +505,11 @@ class SendCoinsSessionLockTest {
         tapBalanceEye()
 
         leave()
-        lockScreenBroadcaster.notifyUnlocked()
+        sessionTimedOut = true
+        val other = buildHost(keepUnlocked = false).create().start().resume()
+        assertTrue(other.get().lockScreenDisplayed)
+        unlock(on = other.get())
+        other.pause().stop().destroy()
         comeBack()
 
         assertFalse(balanceRevealed)
@@ -920,5 +942,208 @@ class SendCoinsSessionLockTest {
         assertTrue(balanceRevealed)
         assertEquals(insufficientFunds, errorShown)
         assertPinPrompts(1)
+    }
+
+    /** [otherIsGone]: the last activity to listen for the timer is destroyed when it fires. */
+    private fun lockedByTheTimerOnAnotherScreen(otherKeepsUnlocked: Boolean, otherIsGone: Boolean = false) {
+        open(quickScan = false)
+        tapBalanceEye()
+        leave()
+        val other = buildHost(otherKeepsUnlocked).create().start().resume()
+        assertFalse(other.get().lockScreenDisplayed)
+        if (otherIsGone) other.pause().stop().destroy()
+
+        timerLocks()
+        // A widget scan: its scanner stops the timer, which resets it.
+        sessionTimedOut = false
+        if (!otherIsGone) other.pause().stop().destroy()
+        assertTrue("before the screen is back", !enterAmount.didAuthorize && !balanceRevealed)
+        comeBack()
+
+        assertFalse(balanceRevealed)
+        tapSend()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun aLockOnAnotherScreen_thenATimerReset_endsThePin() =
+        lockedByTheTimerOnAnotherScreen(otherKeepsUnlocked = false)
+
+    @Test
+    fun aLockOnAnotherScreenThatKeepsUnlocked_thenATimerReset_endsThePin() =
+        lockedByTheTimerOnAnotherScreen(otherKeepsUnlocked = true)
+
+    @Test
+    fun aLockWithTheOtherScreenGone_thenATimerReset_endsThePin() =
+        lockedByTheTimerOnAnotherScreen(otherKeepsUnlocked = false, otherIsGone = true)
+
+    @Test
+    fun anUnlockedOtherScreen_doesNotEndThePin() {
+        open(quickScan = false)
+        tapBalanceEye()
+        leave()
+        buildHost(keepUnlocked = false).create().start().resume().pause().stop().destroy()
+        comeBack()
+
+        assertTrue(balanceRevealed)
+        assertPinPrompts(1)
+    }
+
+    @Test
+    fun aLock_clearsMax() {
+        open(quickScan = false)
+        tapMax()
+        assertAmountIs(NeutralCoin.COIN)
+
+        timerLocks()
+        assertAmountCleared()
+        unlock()
+
+        assertAmountCleared()
+        verify { sendViewModel.setAmount(Coin.ZERO) }
+    }
+
+    @Test
+    fun aLockOnAnotherScreen_clearsMax_andClosesItsConfirmation_whileTheScreenIsStopped() {
+        open(quickScan = false)
+        tapMax()
+        tapSend()
+        assertNotNull(confirmation)
+        leave()
+        buildHost(keepUnlocked = false).create().start().resume()
+
+        timerLocks()
+
+        assertAmountCleared()
+        assertNull(confirmation)
+    }
+
+    @Test
+    fun comingBackToAQuickScan_clearsMax_andClosesItsConfirmation() {
+        open(quickScan = true)
+        tapMax()
+        tapSend()
+        assertNotNull(confirmation)
+
+        leave()
+        comeBack()
+
+        assertAmountCleared()
+        assertNull(confirmation)
+        verify { sendViewModel.setAmount(Coin.ZERO) }
+        assertSubmitted(0)
+    }
+
+    @Test
+    fun aTypedAmount_staysAfterALockAndAReturn() {
+        open(quickScan = true)
+        tapBalanceEye()
+        timerLocks()
+        unlock()
+        assertAmountIs(NeutralCoin.CENT)
+
+        leave()
+        comeBack()
+
+        assertAmountIs(NeutralCoin.CENT)
+    }
+
+    @Test
+    fun max_staysOnAnUnlockedSession() {
+        open(quickScan = false)
+        tapMax()
+        tapSend()
+
+        leave()
+        comeBack()
+
+        assertAmountIs(NeutralCoin.COIN)
+        assertTrue(enterAmount.maxSelected)
+        tapConfirm()
+        assertSubmitted(1)
+    }
+
+    @Test
+    fun max_staysAfterALock_whereItAsksForNoPin() {
+        open(quickScan = false, keepUnlocked = false)
+        tapMax()
+        assertPinPrompts(0)
+
+        timerLocks()
+        unlock()
+
+        assertAmountIs(NeutralCoin.COIN)
+        assertTrue(enterAmount.maxSelected)
+    }
+
+    @Test
+    fun aLockWhileTheScreenHasNoView_clearsMax() {
+        open(quickScan = false)
+        tapMax()
+
+        recreateView {
+            timerLocks()
+            unlock()
+        }
+
+        assertAmountCleared()
+    }
+
+    /**
+     * The system destroys the stopped activity, with [meanwhile] after its state was saved, and
+     * restores it, with the amount's view model.
+     */
+    private fun destroyAndRestore(meanwhile: () -> Unit = {}) {
+        val state = Bundle()
+        controller.pause().stop().saveInstanceState(state)
+        val savedAmount = SavedStateHandle(amountState.keys().associateWith { amountState.get<Any>(it) })
+        meanwhile()
+        controller.destroy()
+        amountState = savedAmount
+        enterAmountViewModel = enterAmountViewModelOf(savedAmount)
+        controller = buildHost(keepUnlocked = true)
+        activity = controller.get()
+        controller.create(state)
+        screen = activity.supportFragmentManager.findFragmentById(CONTAINER_ID) as SendCoinsFragment
+        controller.start().restoreInstanceState(state).resume().visible()
+        idle()
+    }
+
+    @Test
+    fun aRestoredScreen_doesNotBringMaxBack_norItsConfirmation() {
+        open(quickScan = false)
+        tapMax()
+        tapSend()
+
+        destroyAndRestore()
+
+        assertAmountCleared()
+        assertNull(confirmation)
+        tapBalanceEye()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun aLockAfterTheStateWasSaved_doesNotBringMaxBack() {
+        open(quickScan = false)
+        tapMax()
+
+        destroyAndRestore {
+            timerLocks()
+            sessionTimedOut = false
+        }
+
+        assertAmountCleared()
+    }
+
+    @Test
+    fun aRestoredScreen_keepsATypedAmount() {
+        open(quickScan = false)
+        tapBalanceEye()
+
+        destroyAndRestore()
+
+        assertAmountIs(NeutralCoin.CENT)
+        assertFalse(balanceRevealed)
     }
 }

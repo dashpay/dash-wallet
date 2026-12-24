@@ -38,9 +38,8 @@ class LockScreenBroadcaster {
     private val _unlocked = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     /**
-     * Emits once the lock screen has been passed: its activity's content is visible again, or that
-     * activity is finishing (it left for the backup reminder). Unlike [deactivatingLockScreen],
-     * every collector receives it, and it is not replayed.
+     * Emits once the lock screen has been dismissed and the content is visible again. Unlike
+     * [deactivatingLockScreen], every collector receives it, and it is not replayed.
      */
     val unlocked: SharedFlow<Unit> = _unlocked.asSharedFlow()
 
