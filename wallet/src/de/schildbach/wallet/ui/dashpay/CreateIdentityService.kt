@@ -37,7 +37,6 @@ import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.ShieldedInviteOverageTopUp
 import de.schildbach.wallet.service.platform.sdk.ShieldedUsernameSubmitState
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
-import de.schildbach.wallet.service.platform.work.RestoreIdentityWorker
 import de.schildbach.wallet.service.platform.work.ShieldedInviteOverageWorker
 import de.schildbach.wallet.service.platform.work.contestedNameCandidates
 import de.schildbach.wallet.service.platform.work.contestedNameListsCanMatch
@@ -1416,17 +1415,18 @@ class CreateIdentityService : LifecycleService() {
                 identityRepository.updateIdentityCreationState(blockchainIdentityData, IdentityCreationState.REQUESTED_NAME_CHECKING)
 
 
-                val contenders = platformRepo.getVoteContenders(blockchainIdentityData.username!!)
-
                 blockchainIdentity.currentVotingPeriodStarts = System.currentTimeMillis()
                 blockchainIdentity.currentUsernameRequested = true
 
-                if (contenders.isEmpty()) {
-                    error("${blockchainIdentityData.username} not found because there are no contenders")
-                }
-
-                val documentWithVotes = contenders.map[blockchainIdentity.uniqueIdentifier]
-                    ?: error("${blockchainIdentityData.username} does not have ${blockchainIdentity.uniqueIdentifier} as a contender")
+                // A vote state that cannot be read, or that may not hold every contender,
+                // throws here as unavailable and the step is retried from this same state. It
+                // is neither a name with no contenders nor one this identity does not contend for.
+                val ownRequest = platformRepo.ownContestedRequestOrThrow(
+                    blockchainIdentityData.username!!,
+                    blockchainIdentity.uniqueIdentifier
+                )
+                val contenders = ownRequest.contenders
+                val documentWithVotes = ownRequest.request
 
                 val requestCreatedAt = checkNotNull(documentWithVotes.createdAt) {
                     "${blockchainIdentityData.username} has no readable request for ${blockchainIdentity.uniqueIdentifier}"
@@ -1871,18 +1871,11 @@ class CreateIdentityService : LifecycleService() {
                     if (targetedScan) contestedNamesToCheck.toString() else "(broad scan)"
                 )
 
+                // This is the only walk here, so it is the one that reads the OPEN polls,
+                // where a request that is paid for and still pending would be. It therefore
+                // has no time budget: see broadScanOutOfTime in RestoreIdentityWorker.kt.
                 for (name in contestedNamesToCheck) {
-                    if (!targetedScan &&
-                        scanWatch.elapsed(TimeUnit.MILLISECONDS) > RestoreIdentityWorker.BROAD_SCAN_BUDGET_MS
-                    ) {
-                        log.warn(
-                            "contested-name check (creation): BROAD scan exceeded its {} ms budget after {} — " +
-                                "stopping at '{}'; treating as no contested name so creation can finish",
-                            RestoreIdentityWorker.BROAD_SCAN_BUDGET_MS, scanWatch, name
-                        )
-                        break
-                    }
-                    val voteContenders = platformRepo.recoveryContenders(name)
+                    val voteContenders = platformRepo.recoveryContenders(name, blockchainIdentity.uniqueIdentifier)
                     val winner = voteContenders.winner
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {

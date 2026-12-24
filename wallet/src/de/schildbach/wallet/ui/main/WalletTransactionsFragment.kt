@@ -52,6 +52,7 @@ import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.data.InvitationValidationState
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
+import de.schildbach.wallet.service.platform.sdk.VOTE_STATE_UNAVAILABLE
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
 import de.schildbach.wallet.transactions.TxFilterUiState
 import de.schildbach.wallet.ui.InviteHandlerViewModel
@@ -882,33 +883,23 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                         .create(blockchainIdentityData.userId!!, true)
                         .enqueue()
                 } else {
-                    // Do we need to have the user request a new username
-                    val errorMessage = blockchainIdentityData.creationStateErrorMessage
-                    val needsNewUsername =
-                        (blockchainIdentityData.creationState == IdentityCreationState.USERNAME_REGISTERING ||
-                                blockchainIdentityData.creationState == IdentityCreationState.USERNAME_SECONDARY_REGISTERING) &&
-                                (errorMessage?.contains("Document transitions with duplicate unique properties") == true ||
-                                        errorMessage?.contains("missing domain document for") == true ||
-                                errorMessage?.contains("DuplicateUniqueIndexError") == true ||
-                                // The requested primary was lost to the pre-11.10.52
-                                // wrapper-adoption clobber (S22): the user must re-enter
-                                // it; the claimed-invite retry arm repairs the record.
-                                errorMessage?.contains("primary username was lost") == true)
-                    if (needsNewUsername ||
-                        // do we need this, cause the error could be due to a stale node
-                        blockchainIdentityData.creationState == IdentityCreationState.REQUESTED_NAME_CHECKING &&
-                        (errorMessage?.contains("invalid quorum: quorum not found") != true ||
-                                errorMessage.contains("invalid peer certificate: certificate expired") == true)
+                    when (
+                        failedCreationCardAction(
+                            blockchainIdentityData.creationState,
+                            blockchainIdentityData.creationStateErrorMessage
+                        )
                     ) {
-                        startActivity(
+                        // Nothing was learned about the name: run the step again, the way the
+                        // retry icon does, and do not ask for a different name.
+                        FailedCreationCardAction.RETRY -> retryIdentityCreation(header)
+                        FailedCreationCardAction.NEW_NAME -> startActivity(
                             CreateUsernameActivity.createIntentReuseTransaction(
                                 requireActivity(),
                                 blockchainIdentityData
                             )
                         )
-                    } else {
                         // we don't know what to do in this case? (not good)
-                        Toast.makeText(
+                        FailedCreationCardAction.SHOW_ERROR -> Toast.makeText(
                             requireContext(),
                             blockchainIdentityData.creationStateErrorMessage,
                             Toast.LENGTH_LONG
@@ -939,6 +930,47 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
     private fun onJoinDashPayClicked() {
         viewModel.logEvent(AnalyticsConstants.UsersContacts.JOIN_DASHPAY)
         viewModel.joinDashPay()
+    }
+}
+
+/** What a tap on the home tile does for an identity whose creation stopped with an error. */
+internal enum class FailedCreationCardAction { RETRY, NEW_NAME, SHOW_ERROR }
+
+/**
+ * The tile-tap action for a creation that stopped at [creationState] with [errorMessage], once the
+ * routes [identityRetryRoute] decides (a name-only retry, a restore) are ruled out. Pure,
+ * host-testable.
+ *
+ * An error that begins with [VOTE_STATE_UNAVAILABLE] comes first: the vote state of the requested
+ * name could not be read, so nothing says the name is gone. Asking for a new name there would send
+ * the owner of a request that is registered and paid for to pick, and pay for, another one.
+ */
+internal fun failedCreationCardAction(
+    creationState: IdentityCreationState,
+    errorMessage: String?
+): FailedCreationCardAction {
+    if (errorMessage?.contains(VOTE_STATE_UNAVAILABLE) == true) {
+        return FailedCreationCardAction.RETRY
+    }
+    val registeringAName = creationState == IdentityCreationState.USERNAME_REGISTERING ||
+        creationState == IdentityCreationState.USERNAME_SECONDARY_REGISTERING
+    val nameIsTaken = registeringAName && errorMessage != null && (
+        errorMessage.contains("Document transitions with duplicate unique properties") ||
+            errorMessage.contains("missing domain document for") ||
+            errorMessage.contains("DuplicateUniqueIndexError") ||
+            // The requested primary was lost to the pre-11.10.52 wrapper-adoption clobber
+            // (S22): the user must re-enter it; the claimed-invite retry arm repairs the record.
+            errorMessage.contains("primary username was lost")
+        )
+    // do we need this, cause the error could be due to a stale node
+    val requestCheckFailed = creationState == IdentityCreationState.REQUESTED_NAME_CHECKING && (
+        errorMessage?.contains("invalid quorum: quorum not found") != true ||
+            errorMessage.contains("invalid peer certificate: certificate expired")
+        )
+    return if (nameIsTaken || requestCheckFailed) {
+        FailedCreationCardAction.NEW_NAME
+    } else {
+        FailedCreationCardAction.SHOW_ERROR
     }
 }
 

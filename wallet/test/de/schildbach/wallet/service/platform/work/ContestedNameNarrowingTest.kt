@@ -215,4 +215,53 @@ class ContestedNameNarrowingTest {
             contestedNameListsCanMatch(targetedScan = false, ownCandidateNames = emptySet())
         )
     }
+
+    // ---- the broad scan's time budget ------------------------------------------------------
+
+    private val overBudget = RestoreIdentityWorker.BROAD_SCAN_BUDGET_MS + 1
+
+    /**
+     * A request that is paid for and still pending can only be in an open poll. If the walk that
+     * reads the open polls could give up on its time budget, the worker would go on as if this
+     * identity had no contested name, park it and send its owner to pick another name. So that
+     * walk never stops early, however long it has run: it reads every poll, or a read throws and
+     * the attempt is retried.
+     */
+    @Test
+    fun `a broad walk that is the one to read the open polls never stops on the time budget`() {
+        assertFalse(
+            broadScanOutOfTime(targetedScan = false, openPollsAlreadyWalked = false, elapsedMs = overBudget)
+        )
+        assertFalse(
+            broadScanOutOfTime(targetedScan = false, openPollsAlreadyWalked = false, elapsedMs = Long.MAX_VALUE)
+        )
+    }
+
+    /**
+     * The walk of contests that have already ended is the long one, and all it can still find is
+     * a name this identity lost or that was locked. It keeps its budget so that an identity with
+     * no name at all can finish restoring.
+     */
+    @Test
+    fun `the broad walk of ended contests stops once it is over the budget`() {
+        assertTrue(
+            broadScanOutOfTime(targetedScan = false, openPollsAlreadyWalked = true, elapsedMs = overBudget)
+        )
+        assertFalse(
+            broadScanOutOfTime(
+                targetedScan = false,
+                openPollsAlreadyWalked = true,
+                elapsedMs = RestoreIdentityWorker.BROAD_SCAN_BUDGET_MS
+            )
+        )
+    }
+
+    @Test
+    fun `a targeted scan never stops on the time budget`() {
+        for (openPollsAlreadyWalked in listOf(true, false)) {
+            assertFalse(
+                broadScanOutOfTime(targetedScan = true, openPollsAlreadyWalked, elapsedMs = Long.MAX_VALUE)
+            )
+        }
+    }
 }
