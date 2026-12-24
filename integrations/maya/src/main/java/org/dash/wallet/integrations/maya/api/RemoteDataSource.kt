@@ -18,13 +18,15 @@
 package org.dash.wallet.integrations.maya.api
 
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
-import org.dash.wallet.common.BuildConfig
+import org.dash.wallet.common.util.CredentialRedactor
+import org.slf4j.LoggerFactory
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import javax.inject.Inject
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
+
+private val log = LoggerFactory.getLogger(RemoteDataSource::class.java)
 
 class RemoteDataSource @Inject constructor() {
     fun <Api> buildApi(
@@ -45,11 +47,8 @@ class RemoteDataSource @Inject constructor() {
             .callTimeout(20.seconds.toJavaDuration())
             .readTimeout(20.seconds.toJavaDuration())
             .also { client ->
-                if (BuildConfig.DEBUG) {
-                    val logging = HttpLoggingInterceptor()
-                    logging.level = HttpLoggingInterceptor.Level.BODY
-                    client.addInterceptor(logging)
-                }
+                // Maya and the rate services are live on every network: request lines only (rule 6.10).
+                client.addInterceptor(CredentialRedactor.httpLoggingInterceptor(fullDetail = false) { log.info(it) })
             }.build()
     }
 }

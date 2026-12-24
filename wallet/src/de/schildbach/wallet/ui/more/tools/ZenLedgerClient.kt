@@ -72,7 +72,8 @@ class ZenLedgerClient @Inject constructor(): ZenLedgerApi {
     override suspend fun getSignupUrl(portfolioRequest: ZenLedgerCreatePortfolioRequest): String? {
         val currentToken = token ?: throw IllegalStateException("ZenLedger token not available; getToken() may have failed")
         val response = zenLedgerService.createPortfolio("Bearer $currentToken", portfolioRequest)
-        log.info("create portfolio response: {}", response)
+        // Never the response: its signup link and aggcode import the addresses for whoever opens them.
+        log.info("create portfolio: signup link received={}", response?.data?.signupUrl != null)
         return response?.data?.signupUrl
     }
 }
