@@ -1112,7 +1112,11 @@ internal fun planL1DisplaySync(
     // txid ([AssetLockKind.isShieldSend]), read app-side before this pure planner runs. A
     // txid is present only when its read SUCCEEDED: a row whose recipient is absent keeps
     // the pill it shows.
-    shieldRecipientByTxid: Map<String, String?> = emptyMap()
+    shieldRecipientByTxid: Map<String, String?> = emptyMap(),
+    // The txids that refund a gift card order. The refund title is a decoration of a
+    // plain "Received" row ([de.schildbach.wallet.service.GiftCardRefundReconciler]),
+    // so such a row takes every correction a plain one does and keeps its title.
+    refundTxids: Set<String> = emptySet()
 ): L1DisplaySyncPlan {
     val inserts = mutableListOf<TxDisplayCacheEntry>()
     val updates = mutableListOf<TxDisplayCacheEntry>()
@@ -1151,7 +1155,13 @@ internal fun planL1DisplaySync(
             lockStatusRaw = lockStatusByTxid[record.txidHex],
             shieldRecipientAddress = shieldRecipientByTxid[record.txidHex]
         )
-        val existing = existingByRowId[record.txidHex]
+        val cached = existingByRowId[record.txidHex]
+        // A titled refund is planned as the plain received row under its title.
+        val receivedTitle = resolve(R.string.transaction_row_status_received)
+        val refundTitle = cached?.title?.takeIf {
+            record.txidHex in refundTxids && cached.valueSatoshis > 0 && it !in plainDirectionTitles
+        }
+        val existing = if (refundTitle != null) cached.copy(title = receivedTitle) else cached
 
         if (existing == null) {
             // Build-time metadata join (renderEntry parity): memo, service and the
@@ -1263,7 +1273,7 @@ internal fun planL1DisplaySync(
                 withoutCachedFee(redated, record, contact)
             }
             val rated = withStoredRate(kept, storedRateByTxid[record.txidHex])
-            if (rated != existing) updates += rated
+            if (rated != existing) updates += if (refundTitle != null) rated.copy(title = refundTitle) else rated
             continue
         }
         // A service-CLASSIFIED row is only half-rich. The service column is a
@@ -1561,7 +1571,10 @@ internal fun planL1DisplaySync(
                 }
             }
         }
-        if (updated != existing) updates += updated
+        if (updated != existing) {
+            val stillReceived = updated.title == receivedTitle && updated.valueSatoshis > 0
+            updates += if (refundTitle != null && stillReceived) updated.copy(title = refundTitle) else updated
+        }
     }
     return L1DisplaySyncPlan(inserts, updates, notify)
 }
@@ -2988,6 +3001,8 @@ class CutoverUiDataService internal constructor(
      */
     private val resolveStoredRates: suspend (Collection<String>) -> Map<String, TxStoredRate> =
         { emptyMap() },
+    /** The display txids that refund a gift card order ([planL1DisplaySync]'s `refundTxids`). */
+    private val resolveRefundTxids: suspend () -> Set<String> = { emptySet() },
     /**
      * The engine's instant tx feed ([L1ShadowSyncService.txEvents]) —
      * mempool detections and IS locks, consumed by [txPipeline] ahead of
@@ -3217,6 +3232,7 @@ class CutoverUiDataService internal constructor(
         sdkTxContactResolver: SdkTxContactResolver,
         transactionMetadataDao: de.schildbach.wallet.database.dao.TransactionMetadataDao,
         instantSendLockDao: de.schildbach.wallet.database.dao.InstantSendLockDao,
+        giftCardDao: org.dash.wallet.features.exploredash.data.explore.GiftCardDao,
         dashPayBackfillGate: DashPayBackfillGate,
         dashPaySyncStatus: de.schildbach.wallet.service.DashPaySyncStatus,
         sdkBindRetryService: SdkBindRetryService,
@@ -3267,6 +3283,7 @@ class CutoverUiDataService internal constructor(
                     ?.let { row.txId.toString() to it.copy(timestampMs = row.timestamp) }
             }.toMap()
         },
+        resolveRefundTxids = { giftCardDao.getRefunds().mapTo(HashSet()) { it.refundTxId.toString() } },
         clearContactResolutionCaches = { sdkTxContactResolver.clearNegativeCache() },
         txEvents = l1ShadowSyncService.txEvents,
         isTxFeedTapActive = { l1ShadowSyncService.isTapActive },
@@ -6741,6 +6758,15 @@ class CutoverUiDataService internal constructor(
                 emptyMap()
             }
 
+            // Fail-soft too: without them a titled refund is left as it is this pass.
+            val refundTxids = try {
+                resolveRefundTxids()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                log.warn("gift card refund read failed; titled refunds are not corrected this pass", t)
+                emptySet()
+            }
+
             val plan = planL1DisplaySync(
                 records, existing, grouped, resolveString, nowMs(),
                 incomingFiatCode = fiat?.currencyCode,
@@ -6752,7 +6778,8 @@ class CutoverUiDataService internal constructor(
                 storedRateByTxid = storedRateByTxid,
                 restampFromDefinitiveRecord = !fromEngineEvent,
                 lockStatusByTxid = lockStatusByTxid,
-                shieldRecipientByTxid = shieldRecipientByTxid
+                shieldRecipientByTxid = shieldRecipientByTxid,
+                refundTxids = refundTxids
             )
             // Rows whose planned update was left for the next pass (see below).
             var skippedRowIds: Set<String> = emptySet()

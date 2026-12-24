@@ -1685,6 +1685,39 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun syncPlan_refundTitleKeepsTheRowCorrectable() {
+        val received = resolve(R.string.transaction_row_status_received)
+        val titled = cacheEntry(rowId = displayHex(9), title = "Refund · Acme").copy(
+            valueSatoshis = 100L,
+            iconType = TxDisplayCacheEntry.ICON_RECEIVED,
+            iconBgType = TxDisplayCacheEntry.BG_RECEIVED,
+            filterFlags = TxDisplayCacheEntry.FLAG_RECEIVED,
+            statusText = ""
+        )
+        fun plan(row: TxDisplayCacheEntry, net: Long, direction: Int, refunds: Set<String> = setOf(row.rowId)) =
+            planL1DisplaySync(
+                listOf(record(firstByte = 9, net = net, context = 3, direction = direction)),
+                mapOf(row.rowId to row), emptySet(), resolve, now, refundTxids = refunds
+            ).updates
+
+        // the amount is corrected and the title kept; once right, nothing is written
+        val corrected = plan(titled, net = 49_990_000, direction = 0).single()
+        assertEquals(49_990_000L, corrected.valueSatoshis)
+        assertEquals("Refund · Acme", corrected.title)
+        assertTrue(plan(corrected, net = 49_990_000, direction = 0).isEmpty())
+
+        // a row that turns out to be a send loses it
+        val sent = plan(titled, net = -300, direction = 1).single()
+        assertEquals(resolve(R.string.transaction_row_status_sent), sent.title)
+        assertTrue(sent.valueSatoshis < 0)
+
+        // any other custom title is still never touched, nor is a refund reset to its plain title
+        assertTrue(plan(titled, net = 49_990_000, direction = 0, refunds = emptySet()).isEmpty())
+        val plain = plan(titled.copy(title = received), net = 49_990_000, direction = 0).single()
+        assertEquals(received, plain.title)
+    }
+
+    @Test
     fun syncPlan_definitiveRestampSkipsEveryRicherRow() {
         // A definitive OUTGOING record whose amount disagrees with every cached row
         // below — none of them may be re-stamped by the plain path.

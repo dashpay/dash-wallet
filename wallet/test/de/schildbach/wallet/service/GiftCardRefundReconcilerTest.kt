@@ -86,7 +86,7 @@ class GiftCardRefundReconcilerTest {
         row(otherIncoming)
         assertFalse(titleRows())
 
-        db.giftCardDao().insertRefund(GiftCardRefund(payment, incoming))
+        db.giftCardDao().recordRefund(payment, incoming)
         assertTrue(titleRows())
         assertEquals("Refund Acme", title(incoming))
         assertEquals("Received", title(otherIncoming))
@@ -100,7 +100,7 @@ class GiftCardRefundReconcilerTest {
     @Test
     fun `a refund named before its row exists is titled when the row arrives`() = runBlocking {
         order()
-        db.giftCardDao().insertRefund(GiftCardRefund(payment, incoming))
+        db.giftCardDao().recordRefund(payment, incoming)
         assertFalse(titleRows())
 
         row(incoming)
@@ -113,10 +113,10 @@ class GiftCardRefundReconcilerTest {
         order()
         row(incoming)
         row(otherIncoming)
-        db.giftCardDao().insertRefund(GiftCardRefund(payment, incoming))
+        db.giftCardDao().recordRefund(payment, incoming)
         titleRows()
 
-        db.giftCardDao().updateRefund(payment, otherIncoming)
+        db.giftCardDao().recordRefund(payment, otherIncoming)
         assertTrue(titleRows())
         assertEquals("Received", title(incoming))
         assertEquals("Refund Acme", title(otherIncoming))
@@ -127,7 +127,7 @@ class GiftCardRefundReconcilerTest {
     fun `a title a rewrite of the row reset is written again`() = runBlocking {
         order()
         row(incoming)
-        db.giftCardDao().insertRefund(GiftCardRefund(payment, incoming))
+        db.giftCardDao().recordRefund(payment, incoming)
         titleRows()
         row(incoming)
 
@@ -139,8 +139,20 @@ class GiftCardRefundReconcilerTest {
     fun `a sent row never takes a refund title`() = runBlocking {
         order()
         row(incoming, duffs = -5L, title = "Sent")
-        db.giftCardDao().insertRefund(GiftCardRefund(payment, incoming))
+        db.giftCardDao().recordRefund(payment, incoming)
         assertFalse(titleRows())
         assertEquals("Sent", title(incoming))
+    }
+
+    @Test
+    fun `a second refund named for an order replaces the first and keeps its label`() = runBlocking {
+        val dao = db.giftCardDao()
+        dao.recordRefund(payment, incoming)
+        dao.setRefundLabeled(payment, incoming)
+        dao.recordRefund(payment, incoming)
+        assertEquals(GiftCardRefund(payment, incoming, incoming), dao.getRefund(payment))
+
+        dao.recordRefund(payment, otherIncoming)
+        assertEquals(GiftCardRefund(payment, otherIncoming, incoming), dao.getRefund(payment))
     }
 }

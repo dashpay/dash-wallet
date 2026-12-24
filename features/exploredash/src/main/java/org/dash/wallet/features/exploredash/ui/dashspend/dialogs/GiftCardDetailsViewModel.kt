@@ -37,7 +37,6 @@ import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
-import org.dash.wallet.common.data.entity.GiftCardRefund
 import org.dash.wallet.common.getTransactionHex
 import org.dash.wallet.common.money.TxIds
 import org.dash.wallet.common.services.TransactionMetadataProvider
@@ -961,13 +960,7 @@ class GiftCardDetailsViewModel @Inject constructor(
     private suspend fun recordRefund(txid: String, giftCard: GiftCardInfo) {
         val refundTxId = giftCard.namedRefund() ?: return
         try {
-            val paymentTxId = TxId.wrap(txid)
-            val stored = giftCardDao.getRefund(paymentTxId)
-            if (stored == null) {
-                giftCardDao.insertRefund(GiftCardRefund(paymentTxId, refundTxId))
-            } else if (stored.refundTxId != refundTxId) {
-                giftCardDao.updateRefund(paymentTxId, refundTxId)
-            }
+            giftCardDao.recordRefund(TxId.wrap(txid), refundTxId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

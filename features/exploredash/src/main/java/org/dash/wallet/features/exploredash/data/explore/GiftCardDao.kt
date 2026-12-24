@@ -21,6 +21,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import com.google.zxing.BarcodeFormat
 import kotlinx.coroutines.flow.Flow
@@ -65,11 +66,20 @@ interface GiftCardDao {
 
     // Refunds of gift card orders
 
+    /** Records the refund the provider names, over another it named before. */
+    @Transaction
+    suspend fun recordRefund(paymentTxId: TxId, refundTxId: TxId) {
+        if (insertRefund(GiftCardRefund(paymentTxId, refundTxId)) == -1L) updateRefund(paymentTxId, refundTxId)
+    }
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertRefund(refund: GiftCardRefund): Long
 
-    @Query("UPDATE gift_card_refunds SET refundTxId = :refundTxId WHERE paymentTxId = :paymentTxId")
-    suspend fun updateRefund(paymentTxId: TxId, refundTxId: TxId)
+    @Query(
+        "UPDATE gift_card_refunds SET refundTxId = :refundTxId " +
+            "WHERE paymentTxId = :paymentTxId AND refundTxId != :refundTxId"
+    )
+    suspend fun updateRefund(paymentTxId: TxId, refundTxId: TxId): Int
 
     @Query("SELECT * FROM gift_card_refunds WHERE paymentTxId = :paymentTxId")
     suspend fun getRefund(paymentTxId: TxId): GiftCardRefund?
