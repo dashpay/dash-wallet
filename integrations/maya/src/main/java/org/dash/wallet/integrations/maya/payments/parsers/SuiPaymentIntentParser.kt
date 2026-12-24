@@ -57,7 +57,7 @@ open class SuiPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as SUI address: '{}'", input)
+        log.info("cannot classify as SUI address input of {} characters", input.length)
         throw PaymentIntentParserException(
             IllegalArgumentException(input),
             ResourceString(R.string.error, listOf(input))

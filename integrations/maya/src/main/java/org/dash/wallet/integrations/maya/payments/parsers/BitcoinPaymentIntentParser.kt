@@ -65,7 +65,7 @@ class BitcoinPaymentIntentParser : MayaPaymentIntentParser("BTC", "bitcoin", "BT
             }
         }
 
-        log.info("cannot classify: '{}'", input)
+        log.info("cannot classify input of {} characters", input.length)
         throw PaymentIntentParserException(
             IllegalArgumentException(input),
             ResourceString(

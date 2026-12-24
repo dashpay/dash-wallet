@@ -54,7 +54,7 @@ class XrdPaymentIntentParser : MayaPaymentIntentParser("XRD", "radix", "XRD.XRD"
             // bech32 may be scanned all-caps; lowercase is the canonical form
             return@withContext createPaymentIntent(input.lowercase())
         }
-        log.info("cannot classify: '{}'", input)
+        log.info("cannot classify input of {} characters", input.length)
         throw PaymentIntentParserException(
             IllegalArgumentException(input),
             ResourceString(R.string.error, listOf(input))
