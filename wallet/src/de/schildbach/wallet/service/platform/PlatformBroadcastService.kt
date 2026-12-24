@@ -24,7 +24,10 @@ import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyWrites
+import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
+import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import de.schildbach.wallet.service.platform.sdk.WalletUnlock
@@ -90,7 +93,9 @@ class PlatformDocumentBroadcastService @Inject constructor(
     val sdkDashPayWrites: SdkDashPayWrites,
     val sdkIdentityVerifyWrites: SdkIdentityVerifyWrites,
     val sdkWalletBinder: SdkWalletBinder,
-    val sdkMasternodeQueries: SdkMasternodeQueries
+    val sdkMasternodeQueries: SdkMasternodeQueries,
+    val profileWriteLock: DashPayProfileWriteLock,
+    val sdkProfileQueries: SdkProfileQueries
 ) : PlatformBroadcastService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformDocumentBroadcastService::class.java)
@@ -409,8 +414,33 @@ class PlatformDocumentBroadcastService @Inject constructor(
         return votes
     }
 
+    /**
+     * The whole write — the create-or-update decision, the SDK write and the local reconcile —
+     * runs under [DashPayProfileWriteLock], so the automatic shielded address publish (MO-1243)
+     * never interleaves its read-modify-write with it.
+     *
+     * Kotlin SDK only, with no dashj-platform call: the SDK write merges onto the document on
+     * Platform and keeps the fields Edit Profile does not edit (the shielded, core and platform
+     * payment addresses), which a dashj write would not carry. A write the SDK did not submit
+     * ([SdkWriteResult.NotBroadcast]) fails the save; there is no fallback.
+     *
+     * Create or update: a profile document is never deleted, so a known createdAt (the
+     * caller's, or the local row's) proves it exists and the save updates, with no Platform
+     * read. Only when neither knows one does one read of the profile from Platform
+     * ([SdkProfileQueries.currentOwnProfile]) decide: the shielded address publish may have
+     * created the document without the local row learning of it (a failed read-back, a process
+     * death). A read that fails fails the save; nothing is written.
+     */
     @Throws(Exception::class)
     override suspend fun broadcastUpdatedProfile(
+        dashPayProfile: DashPayProfile,
+        encryptionKey: KeyParameter,
+        avatarBytes: ByteArray?
+    ): DashPayProfile = profileWriteLock.withLock {
+        broadcastUpdatedProfileLocked(dashPayProfile, encryptionKey, avatarBytes)
+    }
+
+    private suspend fun broadcastUpdatedProfileLocked(
         dashPayProfile: DashPayProfile,
         encryptionKey: KeyParameter,
         avatarBytes: ByteArray?
@@ -419,94 +449,177 @@ class PlatformDocumentBroadcastService @Inject constructor(
         val blockchainIdentity = identityRepository.blockchainIdentity
             ?: throw IllegalStateException("blockchain identity not available; ensure identity is loaded before calling PlatformBroadcastService.broadcastUpdatedProfile")
 
+        // A profile document is never deleted: a known createdAt (the caller's or the local
+        // row's) proves it exists, so update without asking Platform. With neither, the shielded
+        // address publish may still have created the document and not reconciled the local row
+        // (its read-back failed, the process died), and creating again fails on Platform, so
+        // Platform decides. That read throws on failure: unknown is not "none".
+        val localProfile = identityRepository.getLocalUserProfile()
+        val createdAtKnown = dashPayProfile.createdAt != 0L || (localProfile?.createdAt ?: 0L) != 0L
+        var remoteProfile: OwnProfileRead? = null
+        val isCreate = if (createdAtKnown) {
+            false
+        } else {
+            remoteProfile = try {
+                sdkProfileQueries.currentOwnProfile(blockchainIdentity.uniqueIdString)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                log.warn("could not read the profile from Platform; the profile save fails", e)
+                throw e
+            }
+            remoteProfile?.let { remote ->
+                // The local row missed a profile created elsewhere: take Platform's now, so it
+                // has the createdAt even if the write below fails. Best-effort; the write
+                // reconciles too.
+                try {
+                    platformRepo.updateDashPayProfile(
+                        DashPayProfile.fromDocument(remote.document, dashPayProfile.username)
+                    )
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    log.warn("could not reconcile the local profile row from Platform", e)
+                }
+            }
+            remoteProfile == null
+        }
+
         val displayName = if (dashPayProfile.displayName.isNotEmpty()) dashPayProfile.displayName else null
         val publicMessage = if (dashPayProfile.publicMessage.isNotEmpty()) dashPayProfile.publicMessage else null
         val avatarUrl = if (dashPayProfile.avatarUrl.isNotEmpty()) dashPayProfile.avatarUrl else null
+        val ownId = blockchainIdentity.uniqueIdString
 
-        // Phase 3f: opportunistic background (re)bind while the decrypt key
-        // is in scope — see sendContactRequest. Fire-and-forget; inert
-        // unless a USE_KOTLIN_SDK_* flag is on.
-        sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(encryptionKey))
+        // The SDK computes avatarHash / avatarFingerprint only from the raw avatar bytes. An
+        // update whose avatarUrl is unchanged may go without them (the stored hashes stay); a
+        // changed one without them the SDK refuses before signing, with an untyped error that
+        // reads as "may have been submitted". So refuse that case here, where it is provably
+        // nothing submitted. The caller downloads the bytes of a changed avatar, so this is
+        // only a download that failed.
+        if (!isCreate && avatarUrl != null && avatarBytes == null) {
+            val currentAvatarUrl = when {
+                remoteProfile != null -> remoteProfile.avatarUrl
+                localProfile != null -> localProfile.avatarUrl.takeIf { it.isNotEmpty() }
+                else -> try {
+                    sdkProfileQueries.currentOwnProfile(ownId)?.avatarUrl
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    log.warn("could not read the profile from Platform; the profile save fails", e)
+                    throw e
+                }
+            }
+            if (currentAvatarUrl != avatarUrl) {
+                throw ProfileNotSubmittedException(
+                    "the avatar changed but its image could not be read, so its hashes cannot be computed"
+                )
+            }
+        }
 
-        // Phase 3e (docs/kotlin-sdk-migration-plan.md): profile write via
-        // the Kotlin SDK behind USE_KOTLIN_SDK_DASHPAY_WRITES (default off).
-        // NotBroadcast → run the dashj path below unchanged; Broadcast →
-        // fetch the committed document and update the database, do NOT run
-        // dashj; Ambiguous → surface like a dashj broadcast failure, never
-        // retry via dashj in the same call. A profile carrying an avatar
-        // hash/fingerprint needs the RAW avatar bytes — the SDK recomputes both
-        // digests Rust-side and takes no precomputed pair — so the caller
-        // fetches them from the same avatar URL the digests were computed over;
-        // without them such a profile still comes back NotBroadcast and takes
-        // the dashj path, which carries the precomputed digest.
+        // The (re)bind while the decrypt key is in scope — see sendContactRequest — and,
+        // unlike there, waited for: the profile write has no fallback, and its preflight needs
+        // the wallet bound. The bind runs on the binder's own scope, so a bind that fails or is
+        // inert (flags off) completes the job without throwing here; the write's preflight then
+        // fails with its reason. Only this caller's own cancellation is thrown.
+        sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(encryptionKey)).join()
+
+        // The profile write, through the Kotlin SDK only. Broadcast → read the committed
+        // document back and update the database; Ambiguous → surface the error (it may have
+        // been written; never retried here); NotBroadcast → nothing was submitted: the save
+        // fails with the reason.
+        val timer = AnalyticsTimer(
+            analytics,
+            log,
+            if (isCreate) {
+                AnalyticsConstants.Process.PROCESS_PROFILE_CREATE
+            } else {
+                AnalyticsConstants.Process.PROCESS_PROFILE_UPDATE
+            }
+        )
         val sdkResult = sdkDashPayWrites.createOrUpdateProfile(
-            ownUserId = blockchainIdentity.uniqueIdString,
+            ownUserId = ownId,
             displayName = displayName,
             publicMessage = publicMessage,
             avatarUrl = avatarUrl,
             avatarBytes = avatarBytes,
-            hasAvatarDigest = dashPayProfile.avatarHash != null || dashPayProfile.avatarFingerprint != null,
-            doCreate = dashPayProfile.createdAt == 0L
+            doCreate = isCreate
         )
         when (sdkResult) {
             is SdkWriteResult.Broadcast -> {
+                timer.logTiming()
                 log.info("profile broadcast via Kotlin SDK; reconciling from platform")
-                // The SDK write waits for platform confirmation, so the new
-                // revision is committed and a plain read returns it.
-                val document = platform.profiles.get(blockchainIdentity.uniqueIdString)
-                    ?: throw IllegalStateException(
-                        "profile was broadcast via the Kotlin SDK but could not be retrieved from " +
-                            "platform; local state will reconcile on the next profile sync"
-                    )
-                val updatedDashPayProfile = DashPayProfile.fromDocument(document, dashPayProfile.username)
-                platformRepo.updateDashPayProfile(updatedDashPayProfile)
-                return updatedDashPayProfile
+                return reconcileAfterWrite(ownId, dashPayProfile, localProfile, sdkResult.value)
             }
             is SdkWriteResult.Ambiguous -> {
-                log.error(
-                    "SDK profile broadcast outcome ambiguous (may be broadcast); surfacing error " +
-                        "without dashj retry"
-                )
+                log.error("SDK profile broadcast outcome ambiguous (may be broadcast); surfacing the error")
                 throw sdkResult.cause as? Exception ?: RuntimeException(sdkResult.cause)
             }
             is SdkWriteResult.NotBroadcast -> {
-                // Fall through to the unchanged dashj path.
+                log.warn("SDK profile write not submitted: {}", sdkResult.reason, sdkResult.cause)
+                throw ProfileNotSubmittedException(sdkResult.reason, sdkResult.cause)
             }
         }
+    }
 
-        // Legacy Profiles.create/replace sign with the identity's HIGH key through
-        // WalletSignerCallback → AuthenticationKeyChain.findKeyFromPubKey, which only knows
-        // ISSUED chain keys — backfill any missing ones (SDK-created identities restored
-        // into dashj have none); no-op for legacy-created identities.
-        platformRepo.ensureIdentityChainKeys(blockchainIdentity.identity, encryptionKey)
-
-        //Create Contact Request
-        val timer: AnalyticsTimer
-        val createdProfile = if (dashPayProfile.createdAt == 0L) {
-            timer = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_PROFILE_CREATE)
-            blockchainIdentity.registerProfile(displayName,
-                publicMessage,
-                avatarUrl,
-                dashPayProfile.avatarHash,
-                dashPayProfile.avatarFingerprint,
-                encryptionKey)
-        } else {
-            timer = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_PROFILE_UPDATE)
-            blockchainIdentity.updateProfile(displayName,
-                publicMessage,
-                avatarUrl,
-                dashPayProfile.avatarHash,
-                dashPayProfile.avatarFingerprint,
-                encryptionKey)
+    /**
+     * The local row after a confirmed SDK profile write. The SDK waits for Platform, so the
+     * write landed: nothing here fails the save.
+     * - The profile read back from Platform, when that read works.
+     * - Otherwise the merged profile the write returned ([writtenJson], see
+     *   [SdkProfileMapping.writtenProfileFromJson]): what Platform now holds, including a field
+     *   this save sent as null, which the SDK kept. createdAt from the local row, else the
+     *   caller's (one that stays 0 after a create makes the next save ask Platform); updatedAt
+     *   now.
+     * - Neither: the local row is not written (the next profile sync corrects it) and is
+     *   returned as it is, or the caller's profile when there is none.
+     */
+    private suspend fun reconcileAfterWrite(
+        ownId: String,
+        written: DashPayProfile,
+        localProfile: DashPayProfile?,
+        writtenJson: String?
+    ): DashPayProfile {
+        val readBack = try {
+            sdkProfileQueries.currentOwnProfile(ownId)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            log.warn("profile written, but reading it back from Platform failed", e)
+            null
         }
-        timer.logTiming()
-        log.info("profile broadcast")
-
-        // TODO: Verify that the Contact Request was seen on the network?
-
-        log.info("updated profile: $createdProfile")
-        val updatedDashPayProfile = DashPayProfile.fromDocument(createdProfile, dashPayProfile.username)
-        platformRepo.updateDashPayProfile(updatedDashPayProfile) //update the database since the cr was accepted
-        return updatedDashPayProfile
+        val updated = if (readBack != null) {
+            DashPayProfile.fromDocument(readBack.document, written.username)
+        } else {
+            val merged = SdkProfileMapping.writtenProfileFromJson(writtenJson)
+            if (merged == null) {
+                log.warn(
+                    "profile written, but neither the read-back nor the write's result says what " +
+                        "it holds; the local row waits for the next profile sync"
+                )
+                return localProfile ?: written
+            }
+            log.info("profile written; the local row takes the merged profile the write returned")
+            DashPayProfile(
+                userId = ownId,
+                username = written.username,
+                displayName = merged.displayName.orEmpty(),
+                publicMessage = merged.publicMessage.orEmpty(),
+                avatarUrl = merged.avatarUrl.orEmpty(),
+                avatarHash = merged.avatarHash,
+                avatarFingerprint = merged.avatarFingerprint,
+                createdAt = localProfile?.createdAt?.takeIf { it != 0L } ?: written.createdAt,
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+        try {
+            platformRepo.updateDashPayProfile(updated)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            log.warn("profile written, but the local row could not be updated", e)
+        }
+        return updated
     }
 }
+
+/**
+ * A profile save that submitted nothing: the Kotlin SDK refused the write before broadcasting
+ * it ([SdkWriteResult.NotBroadcast]), or Edit Profile refused it first. Safe to try again.
+ */
+class ProfileNotSubmittedException(reason: String, cause: Throwable? = null) :
+    IllegalStateException("profile not saved, nothing was submitted: $reason", cause)

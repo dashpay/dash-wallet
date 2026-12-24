@@ -261,6 +261,9 @@ private fun splitNoteKeys(bytes: ByteArray): List<ByteBuffer>? {
 /** Bech32m type byte marking an Orchard payload (DIP-0018). */
 private const val ORCHARD_TYPE_BYTE = 0x10
 
+/** Size of a raw Orchard payment address: 11-byte diversifier + 32-byte pk_d. */
+internal const val ORCHARD_RAW_ADDRESS_SIZE = 43
+
 /** DIP-0018 HRP: `dash` on mainnet, `tdash` everywhere else. */
 internal fun shieldedHrp(network: Network): String =
     if (network == Network.MAINNET) "dash" else "tdash"
@@ -1048,11 +1051,12 @@ interface ShieldedSource {
 
     /**
      * Prove the shielded account of the wallet identity [identityId] for this session
-     * (`prepareShieldedIdentityAddress`; idempotent, publishes nothing, moves no funds). Until
-     * it has run, [identityShieldedBalance] reads `Unverified`. Requires a prior bind. Default
-     * throws: only the production source (and fakes that exercise it) need it.
+     * (`prepareShieldedIdentityAddress`; idempotent, publishes nothing, moves no funds) and
+     * return the account's raw 43-byte default address. Until it has run,
+     * [identityShieldedBalance] reads `Unverified`. Requires a prior bind. Default throws: only
+     * the production source (and fakes that exercise it) need it.
      */
-    suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): Unit =
+    suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): ByteArray =
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
 
     /**
@@ -1299,9 +1303,8 @@ internal class DashSdkShieldedSource(
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
 
-    override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray) {
+    override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): ByteArray =
         manager().prepareShieldedIdentityAddress(walletId, identityId)
-    }
 
     override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
         manager().shieldedIdentityBalance(walletId, identityId)
@@ -2869,6 +2872,16 @@ class ShieldedBalanceServiceImpl internal constructor(
                     .map { notes -> creditsToDash(walletAccountCredits(notes)) }
             }
         }
+
+    override suspend fun prepareIdentityShieldedAddress(identityIdBase58: String): PreparedIdentityShieldedAddress? {
+        if (!ensureShieldedReady()) return null
+        val walletIdHex = readyWalletIdHex.value ?: return null
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        val identityId = requireNotNull(decodeIdentityId(identityIdBase58)) { "malformed identity id" }
+        val address = withContext(Dispatchers.IO) { source.prepareIdentityAccount(walletId, identityId) }
+        check(address.size == ORCHARD_RAW_ADDRESS_SIZE) { "prepared identity address has ${address.size} bytes" }
+        return PreparedIdentityShieldedAddress(walletIdHex, address)
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =

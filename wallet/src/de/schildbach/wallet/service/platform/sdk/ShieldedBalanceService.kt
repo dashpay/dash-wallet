@@ -419,6 +419,16 @@ interface ShieldedBalanceService {
     fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance>
 
     /**
+     * The default shielded address of the registered identity [identityIdBase58]'s own account
+     * on the bound wallet, prepared by the SDK (`prepareShieldedIdentityAddress`: proves the
+     * account, idempotent, publishes nothing, moves no funds) — the address the wallet
+     * publishes on the identity's DashPay profile (MO-1243). The same proof
+     * [observeIdentityShieldedBalance] runs. Null when the shielded runtime is not ready (flag
+     * off, no bound wallet). Throws when the SDK refuses; never a guessed address.
+     */
+    suspend fun prepareIdentityShieldedAddress(identityIdBase58: String): PreparedIdentityShieldedAddress? = null
+
+    /**
      * Live shielded activity timeline, newest first. Emits an empty list
      * until [ensureShieldedReady] succeeds. Entries with an unrecognized
      * status or direction are not surfaced; failed ones are, as

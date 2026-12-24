@@ -77,8 +77,12 @@ class PlatformBroadcastReconcileTest {
         sdkDashPayWrites = sdkDashPayWrites,
         sdkIdentityVerifyWrites = mockk(relaxed = true),
         sdkWalletBinder = mockk(relaxed = true),
-        sdkMasternodeQueries = mockk(relaxed = true)
+        sdkMasternodeQueries = mockk(relaxed = true),
+        profileWriteLock = profileWriteLock,
+        sdkProfileQueries = mockk(relaxed = true)
     )
+
+    private val profileWriteLock = DashPayProfileWriteLock()
 
     @Test
     fun reconcileFetchFailure_isNonFatal_andDefersToContactSync() = runTest {
