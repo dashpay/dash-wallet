@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.more.connections.sign
 
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
+import de.schildbach.wallet.ui.more.connections.IdentityKeyChanges
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -29,6 +30,7 @@ import org.dashfoundation.dashsdk.identity.ContractBounds
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
 import org.dashfoundation.dashsdk.identity.KeyType
+import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.dashfoundation.dashsdk.identity.StateTransitionParser
@@ -42,16 +44,18 @@ import org.dashfoundation.dashsdk.identity.AppTransitionException as SdkExceptio
 
 /** [AppTransitionSigner] over the Kotlin SDK's `PlatformWalletManager.appTransitions`. */
 class SdkAppTransitionSigner @Inject constructor(
-    private val service: DashSdkService
+    private val service: DashSdkService,
+    private val keyChanges: IdentityKeyChanges
 ) : AppTransitionSigner {
     private companion object {
         private val log = LoggerFactory.getLogger(SdkAppTransitionSigner::class.java)
     }
 
     override suspend fun review(transition: ByteArray): TransitionReview = refusing(transition) {
-        withWallet { manager, handle ->
+        withWallet { manager, handle, walletId ->
             val review = manager.appTransitions.review(handle, transition)
             TransitionReview(
+                walletId = walletId,
                 identityId = Base58.encode(review.ownerId),
                 transition = review.summary,
                 hash = review.transitionHash,
@@ -61,23 +65,26 @@ class SdkAppTransitionSigner @Inject constructor(
                     review.signingKey.securityLevel,
                     review.signingKey.keyType
                 ),
-                disabledKeys = disabledKeys(manager, handle, review)
+                namedKeys = namedKeys(manager, handle, review)
             )
         }
     }
 
+    override suspend fun parse(transition: ByteArray): ParsedStateTransition = StateTransitionParser.parse(transition)
+
     override suspend fun sign(transition: ByteArray, reviewed: TransitionReview): SignedTransition =
         refusing(transition) {
-            withWallet { manager, handle ->
+            withWallet { manager, handle, walletId ->
+                if (walletId != reviewed.walletId) throw AppTransitionException.WalletChanged()
                 val signed = manager.appTransitions.sign(handle, transition, reviewed.key.id, reviewed.hash)
                 SignedTransition(signed.signedBytes, signed.transactionId.toHex())
             }
         }
 
-    override suspend fun submit(signedBytes: ByteArray, mayHaveBeenSent: Boolean): SubmitOutcome {
+    override suspend fun submit(walletId: String, signedBytes: ByteArray, mayHaveBeenSent: Boolean): SubmitOutcome {
         // Only up to and including the SDK's own error does a failure mean that nothing was sent;
         // anything else is left to the caller, which treats it as pending.
-        val (manager, handle) = try {
+        val (manager, handle, boundWalletId) = try {
             wallet()
         } catch (e: CancellationException) {
             throw e
@@ -85,17 +92,21 @@ class SdkAppTransitionSigner @Inject constructor(
             log.warn("dashpay sign: no wallet to submit with: {}", e.javaClass.simpleName)
             return SubmitOutcome.NotSent
         }
+        if (boundWalletId != walletId) return SubmitOutcome.NotSent
         val outcome = outcomeOf { manager.appTransitions.submit(handle, signedBytes, mayHaveBeenSent) }
         if (outcome == SubmitOutcome.Confirmed) refreshUpdatedIdentity(manager, handle, signedBytes)
         return outcome
     }
 
-    /** Every key the review disables, from the wallet's copy of the identity, or a failure. */
-    private suspend fun disabledKeys(
+    /** Every key the review names by id, from the wallet's copy of the identity. An unknown disabled one fails. */
+    private suspend fun namedKeys(
         manager: PlatformWalletManager,
         handle: Long,
         review: AppTransitionReview
     ): List<IdentityPubkey> {
+        (transitionFields(review.summary.serialized) as? TransitionFields.KeyLimits)?.let { limits ->
+            return storedKeys(review.ownerId, listOf(limits.keyId.toInt())).orEmpty()
+        }
         val ids = (review.summary.kind as? ParsedStateTransitionKind.IdentityUpdate)?.disablePublicKeyIds.orEmpty()
         if (ids.isEmpty()) return emptyList()
         storedKeys(review.ownerId, ids)?.let { return it }
@@ -113,9 +124,13 @@ class SdkAppTransitionSigner @Inject constructor(
     /** The wallet's own copy of an identity follows a confirmed key change. Never changes the outcome. */
     private suspend fun refreshUpdatedIdentity(manager: PlatformWalletManager, handle: Long, signedBytes: ByteArray) {
         try {
-            val kind = StateTransitionParser.parse(signedBytes).kind
-            if (kind is ParsedStateTransitionKind.IdentityUpdate) {
-                manager.identityUpdates.refreshIdentity(handle, kind.identityId)
+            val parsed = StateTransitionParser.parse(signedBytes)
+            val changesKeys = parsed.kind is ParsedStateTransitionKind.IdentityUpdate ||
+                parsed.kindName == KIND_KEY_LIMITS_UPDATE
+            val identityId = parsed.ownerId
+            if (changesKeys && identityId != null) {
+                manager.identityUpdates.refreshIdentity(handle, identityId)
+                keyChanges.onKeysChanged(identityId)
             }
         } catch (e: Exception) {
             // A cancellation from inside the SDK is a failed refresh; only our own ends the work.
@@ -124,22 +139,24 @@ class SdkAppTransitionSigner @Inject constructor(
         }
     }
 
-    private suspend fun <T> withWallet(block: suspend (PlatformWalletManager, Long) -> T): T {
-        val (manager, handle) = wallet()
-        return block(manager, handle)
+    private suspend fun <T> withWallet(block: suspend (PlatformWalletManager, Long, String) -> T): T {
+        val (manager, handle, walletId) = wallet()
+        return block(manager, handle, walletId)
     }
 
-    private suspend fun wallet(): Pair<PlatformWalletManager, Long> {
+    private suspend fun wallet(): Triple<PlatformWalletManager, Long, String> {
         service.ensureStarted()
         val manager = checkNotNull(service.walletManagerOrNull()) { "No SDK wallet manager" }
         // One app wallet; more than one entry is a leftover of a reset wallet.
-        val wallet = checkNotNull(manager.wallets.value.values.singleOrNull()) { "No single bound SDK wallet" }
-        return manager to wallet.handle
+        val (walletId, wallet) = checkNotNull(manager.wallets.value.entries.singleOrNull()) { "No single bound SDK wallet" }
+        return Triple(manager, wallet.handle, walletId)
     }
 
     private suspend fun <T> refusing(transition: ByteArray, block: suspend () -> T): T = try {
         block()
     } catch (e: CancellationException) {
+        throw e
+    } catch (e: AppTransitionException) {
         throw e
     } catch (e: Exception) {
         throw refusalOf(e) { ownerOrNull(transition) }
@@ -155,6 +172,7 @@ class SdkAppTransitionSigner @Inject constructor(
 }
 
 private const val BOUNDS_GROUP = 3
+private const val KIND_KEY_LIMITS_UPDATE = "IdentityKeyLimitsUpdate"
 
 /** The key a row of the SDK's store describes, or null when any of it is unknown or damaged. */
 internal fun storedKey(row: PublicKeyEntity): IdentityPubkey? {

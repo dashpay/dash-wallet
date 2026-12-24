@@ -38,6 +38,7 @@ import de.schildbach.wallet.service.platform.sdk.PARITY_BREAKDOWN_REPORT_TIMEOUT
 import de.schildbach.wallet.service.platform.sdk.ReportParityBreakdown
 import de.schildbach.wallet.service.platform.sdk.parityBreakdownReportSection
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import de.schildbach.wallet.ui.more.connections.sign.SignRecordStore
 import de.schildbach.wallet.util.CrashReporter
 import de.schildbach.wallet.util.NativeLogBridge
 import de.schildbach.wallet.util.StartupBreadcrumbs
@@ -159,14 +160,19 @@ internal fun reportSectionFailureLine(name: String, failureClass: String): Strin
  */
 internal fun sdkLastBlockSeen(height: Long, tipUnixSeconds: Long): String {
     val block = if (height > 0) height.toString() else "unknown"
-    val time = if (tipUnixSeconds > 0) {
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US)
-            .apply { timeZone = TimeZone.getTimeZone("UTC") }
-            .format(Date(tipUnixSeconds * 1000))
-    } else {
-        "unknown"
-    }
+    val time = if (tipUnixSeconds > 0) utcTime(tipUnixSeconds * 1000) else "unknown"
     return "$block, tip time $time"
+}
+
+private fun utcTime(millis: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US)
+    .apply { timeZone = TimeZone.getTimeZone("UTC") }
+    .format(Date(millis))
+
+/** How many `dashpay://sign` requests still wait for their outcome, and when each was sent; null for none. */
+internal fun pendingSignRequestsLine(sentAtMillis: List<Long>): String? = when (sentAtMillis.size) {
+    0 -> null
+    1 -> "1 pending sign request, sent at ${utcTime(sentAtMillis.single())}"
+    else -> "${sentAtMillis.size} pending sign requests, sent at ${sentAtMillis.sorted().joinToString { utcTime(it) }}"
 }
 
 /**
@@ -246,7 +252,8 @@ class ContactSupportViewModel @Inject constructor(
     private val dashPayConfig: DashPayConfig,
     private val dashjDiagnosticSyncState: DashjDiagnosticSyncState,
     private val l1ShadowSyncService: L1ShadowSyncService,
-    private val sdkService: DashSdkService
+    private val sdkService: DashSdkService,
+    private val signRecords: SignRecordStore
 ) : ViewModel() {
     companion object {
         private val log = LoggerFactory.getLogger(ContactSupportViewModel::class.java)
@@ -431,6 +438,10 @@ class ContactSupportViewModel @Inject constructor(
             text.append("\n\n\n=== application info ===\n\n")
             val applicationInfo: CharSequence = collectApplicationInfo()
             text.append(applicationInfo)
+        }
+
+        reportSection("sign requests", noteFailure("sign requests")) {
+            pendingSignRequestsLine(signRecords.pendingSince())?.let { text.append("\n").append(it).append("\n") }
         }
 
         reportSection("stack trace", noteFailure("stack trace")) {

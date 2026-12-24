@@ -47,10 +47,11 @@ import androidx.navigation.NavController
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.ui.LockScreenActivity
+import de.schildbach.wallet.ui.more.connections.ConnectAuthenticator
+import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
 import de.schildbach.wallet.ui.more.connections.awaitUnlockedConnectionDialog
 import de.schildbach.wallet.ui.more.connections.connectionCallbackDialog
 import de.schildbach.wallet.ui.more.connections.protocol.DashPaySignUri
-import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.DialogComposeContainerBinding
 import kotlinx.coroutines.Job
@@ -58,17 +59,19 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import javax.inject.Inject
 
 /**
- * Opens [input] in the sign screen when it is a `dashpay://sign` request. False for any other code,
- * which the caller handles as before.
+ * Opens [input] in the sign screen when it is a `dashpay://sign` request, unless another request is open,
+ * whose sheet then says so. False for any other code, which the caller handles as before.
  */
 fun NavController.openSignRequest(input: String, openedFromUrl: Boolean = false): Boolean {
     if (!DashPaySignUri.isSignUri(input.trim())) return false
+    if (!ConnectRequestGate.admits()) return true
     navigate(
         R.id.signRequestFragment,
         bundleOf(SignRequestViewModel.ARG_URI to input, SignRequestViewModel.ARG_OPENED_FROM_URL to openedFromUrl)
@@ -81,6 +84,10 @@ fun NavController.openSignRequest(input: String, openedFromUrl: Boolean = false)
 class SignRequestFragment : Fragment() {
     @Inject
     lateinit var authManager: AuthenticationManager
+
+    @Inject
+    lateinit var config: Configuration
+    private val authenticator by lazy { ConnectAuthenticator(authManager, config) }
     private val viewModel: SignRequestViewModel by viewModels()
     private var approval: Job? = null
 
@@ -116,6 +123,19 @@ class SignRequestFragment : Fragment() {
         }
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                // The sheet says it while it is there; the question about returning has no room for it.
+                combine(viewModel.uiState, ConnectRequestGate.refused) { state, refused ->
+                    refused && state.declinedReturnUrl != null
+                }.collect { isUnsaid ->
+                    if (isUnsaid && isUnlocked) {
+                        Toast.makeText(requireContext(), R.string.dash_connect_another_request, Toast.LENGTH_LONG).show()
+                        ConnectRequestGate.onRefusalShown()
+                    }
+                }
+            }
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 combine(viewModel.uiState, host.walletLocked) { state, locked ->
                     state.declinedReturnUrl?.takeUnless { locked }
                 }.distinctUntilChanged().collectLatest { url ->
@@ -140,20 +160,16 @@ class SignRequestFragment : Fragment() {
         // A dismissed biometric error never answers, so a new tap replaces the previous prompt.
         approval?.cancel()
         approval = viewLifecycleOwner.lifecycleScope.launch {
-            if (authManager.authenticate(requireActivity()) == null) return@launch
-            viewModel.approve { isUnlocked }
+            val needed = viewModel.approval() ?: return@launch
+            if (!authenticator.authenticate(requireActivity(), needed.amount, needed.needsPin)) return@launch
+            // What was authenticated is what is approved: the sheet can change behind the prompt.
+            if (viewModel.approval() == needed) viewModel.approve { isUnlocked }
         }
     }
 
     internal fun returnToApp() {
         viewModel.returnUrl()?.let(::open)
         close()
-    }
-
-    internal fun buyCredits() {
-        viewLifecycleOwner.lifecycleScope.launch {
-            if (viewModel.canBuyCredits()) SendCoinsActivity.startBuyCredits(requireActivity())
-        }
     }
 
     private fun open(url: String) {
@@ -197,6 +213,7 @@ class SignRequestDialog : OffsetDialogFragment(R.layout.dialog_compose_container
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val state by viewModel.uiState.collectAsState()
+                val anotherArrived by ConnectRequestGate.refused.collectAsState()
                 LaunchedEffect(state.canClose) {
                     isCancelable = state.canClose
                     closeButton?.isEnabled = state.canClose
@@ -208,7 +225,9 @@ class SignRequestDialog : OffsetDialogFragment(R.layout.dialog_compose_container
                         onDeny = viewModel::dismiss,
                         onRetry = viewModel::retry,
                         onReturn = { owner?.returnToApp() },
-                        onBuyCredits = { owner?.buyCredits() },
+                        onSwitchIdentity = viewModel::switchIdentity,
+                        onSelectSource = viewModel::selectSource,
+                        onNoticeShown = ConnectRequestGate::onRefusalShown,
                         onClose = viewModel::dismiss
                     )
                 }
@@ -217,7 +236,12 @@ class SignRequestDialog : OffsetDialogFragment(R.layout.dialog_compose_container
                     // rest is visible; cap the content there to keep the buttons on screen.
                     val marginTop = dimensionResource(org.dash.wallet.common.R.dimen.offset_dialog_margin_top)
                     BoxWithConstraints(Modifier.navigationBarsPadding()) {
-                        SignRequestSheet(state, actions, Modifier.heightIn(max = maxHeight - marginTop))
+                        SignRequestSheet(
+                            state,
+                            actions,
+                            Modifier.heightIn(max = maxHeight - marginTop),
+                            anotherArrived
+                        )
                     }
                 }
             }

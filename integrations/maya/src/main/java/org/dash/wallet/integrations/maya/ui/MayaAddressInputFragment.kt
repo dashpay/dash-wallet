@@ -37,6 +37,7 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.services.DashConnectLinks
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.ui.address_input.AddressInputViewModel
 import org.dash.wallet.common.ui.components.DashWalletTheme
@@ -47,6 +48,7 @@ import org.dash.wallet.common.util.safeNavigate
 import org.dash.wallet.integrations.maya.R
 import org.dash.wallet.integrations.maya.payments.MayaCurrencyList
 import org.slf4j.LoggerFactory
+import javax.inject.Inject
 import org.dash.wallet.common.R as CommonR
 
 /**
@@ -74,12 +76,17 @@ class MayaAddressInputFragment : Fragment() {
     // while this screen is open (AddressInputViewModel listens for primary-clip changes).
     private var hadClipboardText: Boolean? = null
 
+    @Inject
+    lateinit var dashConnectLinks: DashConnectLinks
+
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)?.let { scanned ->
-                viewModel.setInput(normalizeCase(scanned.trim()))
+                if (!dashConnectLinks.open(requireContext(), scanned)) {
+                    viewModel.setInput(normalizeCase(scanned.trim()))
+                }
             }
         }
     }
@@ -235,7 +242,7 @@ class MayaAddressInputFragment : Fragment() {
     }
 
     private fun onContinue() {
-        if (uiState.isLoading) {
+        if (uiState.isLoading || dashConnectLinks.open(requireContext(), uiState.address)) {
             return
         }
 
@@ -245,7 +252,7 @@ class MayaAddressInputFragment : Fragment() {
                 viewModel.parsePaymentIntent(input)
                 viewModel.setAddressResult(input)
             } catch (ex: Exception) {
-                log.error("problem processing $input", ex)
+                log.error("problem processing the entered address", ex)
                 // Address-format error: also restores the correct copy after a previous,
                 // valid-format attempt replaced it with a swap-specific message.
                 setInlineError(getString(CommonR.string.not_valid_address, viewModel.currency))

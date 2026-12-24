@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -36,8 +37,10 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
+import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import de.schildbach.wallet_test.R
+import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dashfoundation.dashsdk.identity.KeyPurpose
 import org.dashfoundation.dashsdk.identity.KeyType
@@ -56,6 +59,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowChoreographer
+import java.math.BigInteger
 import java.time.Duration
 
 /** Draws the sheet as the smallest supported screen shows it, 720 x 1280 pixels. */
@@ -69,7 +73,9 @@ class SignRequestSheetTest {
         SignEnd.Pending,
         SignEnd.NotSent,
         SignEnd.Stale,
-        SignEnd.NotEnoughCredits,
+        SignEnd.NotEnoughCredits(),
+        SignEnd.NotEnoughCredits(OFFER, SendBalance.CORE),
+        SignEnd.TopUpUnknown,
         SignEnd.Rejected("The document already exists"),
         SignEnd.Expired,
         SignEnd.TooFarAhead,
@@ -77,7 +83,7 @@ class SignRequestSheetTest {
         SignEnd.Invalid,
         SignEnd.Unsupported,
         SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY),
-        SignEnd.WrongIdentity(OWNER, null),
+        SignEnd.OtherIdentity(OWNER, "alice"),
         SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, "alice", "bob"),
         SignEnd.NotHeld(OWNER),
         SignEnd.NoEligibleKey,
@@ -110,7 +116,8 @@ class SignRequestSheetTest {
         state: SignRequestUIState,
         actions: SignSheetActions = SignSheetActions(),
         fontScale: Float = 1f,
-        dark: Boolean = false
+        dark: Boolean = false,
+        anotherArrived: Boolean = false
     ): Drawn {
         controller.close()
         RuntimeEnvironment.setQualifiers(if (dark) "+night" else "+notnight")
@@ -119,7 +126,7 @@ class SignRequestSheetTest {
         val view = ComposeView(controller.get())
         view.setContent {
             // The box takes the size of the screen, so that the sheet can be smaller.
-            DashWalletTheme { Box { SignRequestSheet(state, actions, Modifier.heightIn(max = SHEET.dp)) } }
+            DashWalletTheme { Box { SignRequestSheet(state, actions, Modifier.heightIn(max = SHEET.dp), anotherArrived) } }
         }
         controller.get().setContentView(view)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
@@ -133,7 +140,14 @@ class SignRequestSheetTest {
         val density = view.resources.displayMetrics.density
         val width = view.width.toFloat()
         val texts get() = nodes.filter { it.text != null }
-        val buttons get() = nodes.filter { SemanticsActions.OnClick in it.config }
+
+        /** Rows that open on a tap have more than one text, and a choice is no button. */
+        val buttons get() = nodes.filter {
+            SemanticsActions.OnClick in it.config &&
+                it.config.getOrNull(SemanticsProperties.Role) != Role.RadioButton &&
+                it.descendants().count { child -> child.text != null } == 1
+        }
+        val choices get() = nodes.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton }
 
         fun text(text: String) = texts.single { it.text == text }
         fun has(text: String) = texts.any { it.text == text }
@@ -170,7 +184,8 @@ class SignRequestSheetTest {
                 draw(state, dark = true)
                 val drawn = draw(state, fontScale = 2f)
                 assertButtonsShowAllOfTheirText(drawn)
-                assertEquals(host, state.returnHost != null, drawn.has(string(R.string.dashpay_sign_return_to, host)))
+                val offersReturn = state.returnHost != null && end.status != null
+                assertEquals(host, offersReturn, drawn.has(string(R.string.dashpay_sign_return_to, host)))
             }
         }
     }
@@ -251,9 +266,8 @@ class SignRequestSheetTest {
                 "Sign in to the app as bob and try again." in message(named, null)
         )
         assertTrue(
-            message(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY), host).any { OWNER in it && OTHER_IDENTITY in it }
+            message(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY), host).any { "2GbdA" in it && "64VKC" in it }
         )
-        assertTrue(message(SignEnd.WrongIdentity(OWNER, null), host).any { OWNER in it })
         fun buttons(returnHost: String?) =
             draw(SignRequestUIState(end = named, returnHost = returnHost)).buttons.map { it.label.text }
         val stay = string(R.string.dashpay_sign_stay_in_wallet)
@@ -271,40 +285,110 @@ class SignRequestSheetTest {
 
     @Test
     fun `a kind without its own description is named in words`() {
-        for (kind in listOf(
-            "IdentityCreditWithdrawal",
-            "MasternodeVote",
-            "IdentityCreditTransferToAddresses",
-            "ShieldFromIdentity",
-            "IdentityKeyLimitsUpdate"
-        )) {
+        for (kind in listOf("MasternodeVote", "ContractUserModeration", "ContractFeeClaim")) {
             val drawn = draw(SignRequestUIState(review = plainReview(kind)))
-            assertTrue(drawn.has(string(R.string.dashpay_sign_action)))
-            assertFalse(kind, drawn.has(kind))
+            assertFalse(kind, drawn.has(string(R.string.dashpay_sign_do_other)))
         }
         assertTrue(draw(SignRequestUIState(review = plainReview("NewKind"))).has("NewKind"))
     }
 
-    /** Without the warnings, so that the first screen shows the action. */
-    private fun plainReview(kind: String) = review().copy(
-        summary = SignSummary(
-            listOf(SignEffect.Other(kind)),
-            emptyList(),
-            0,
-            addsMasterKey = false,
-            disablesMasterKey = false
-        ),
-        key = ReviewedKey(1, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1),
-        keyChanged = false
+    @Test
+    fun `a risky request says why, and that it needs the PIN`() {
+        fun drawnWith(vararg effects: SignEffect) = draw(SignRequestUIState(review = plainReview(*effects)))
+        fun Drawn.hasPart(id: Int) = texts.any { string(id) in it.text!! }
+
+        val critical = drawnWith(SignEffect.KeyAdded(KEY.copy(securityLevel = SecurityLevel.MASTER)))
+        assertTrue(critical.has(string(R.string.dashpay_sign_risk_critical)))
+        assertTrue(critical.hasPart(R.string.dashpay_sign_master_message))
+        assertTrue(critical.has(string(R.string.dashpay_sign_risk_adds_master)))
+        assertTrue(critical.has(string(R.string.dashpay_sign_risk_pin)))
+
+        val high = drawnWith(SignEffect.Shield(BigInteger.TEN))
+        assertTrue(high.has(string(R.string.dashpay_sign_risk_high)))
+        assertFalse(high.hasPart(R.string.dashpay_sign_master_message))
+
+        val normal = drawnWith(SignEffect.CreditTransfer(BigInteger.TEN, OTHER_IDENTITY))
+        assertFalse(normal.has(string(R.string.dashpay_sign_risk_pin)))
+    }
+
+    @Test
+    fun `a shortfall names what is missing and offers only the balances that can pay it`() {
+        val selected = mutableListOf<SendBalance>()
+        val actions = SignSheetActions(onSelectSource = { selected += it })
+        val end = SignEnd.NotEnoughCredits(OFFER, SendBalance.CORE)
+        val drawn = draw(SignRequestUIState(end = end), actions)
+        assertTrue(drawn.has("Your identity needs 0.49 DASH more"))
+        assertEquals(listOf(true, false), drawn.choices.map { it.config[SemanticsProperties.Selected] })
+        assertTrue(drawn.has(string(R.string.dashpay_sign_top_up_send)))
+        drawn.choices.last().config[SemanticsActions.OnClick].action!!()
+        assertEquals(listOf(SendBalance.SHIELDED), selected)
+
+        val broke = draw(SignRequestUIState(end = SignEnd.NotEnoughCredits(OFFER.copy(sources = emptyList()))))
+        assertTrue(broke.choices.isEmpty())
+        assertFalse(broke.has(string(R.string.dashpay_sign_pay_from)))
+        assertFalse(broke.has(string(R.string.dashpay_sign_top_up_send)))
+    }
+
+    @Test
+    fun `approving says when it also tops up, and waits for the whole request to be read`() {
+        fun approve(review: SignReviewState, label: Int) =
+            SemanticsProperties.Disabled !in
+                draw(SignRequestUIState(review = review)).button(string(label)).config
+        val short = review().copy(topUp = OFFER, source = SendBalance.CORE)
+        assertTrue(approve(short, R.string.dashpay_sign_top_up_approve))
+        assertFalse(approve(short.copy(isSeen = false), R.string.dashpay_sign_top_up_approve))
+        assertTrue(approve(review(), R.string.dash_connect_approve))
+        val broke = short.copy(topUp = OFFER.copy(sources = emptyList()), source = null)
+        assertFalse(approve(broke, R.string.dash_connect_approve))
+    }
+
+    @Test
+    fun `a top-up is said to stay only when the request did not use it`() {
+        val text = string(R.string.dashpay_sign_topped_up, "0.4906")
+        val saysSo = ends.filter { draw(SignRequestUIState(end = it, toppedUp = OFFER.amount)).has(text) }
+        assertTrue(SignEnd.Stale in saysSo && SignEnd.Expired in saysSo)
+        assertFalse(SignEnd.Confirmed in saysSo || SignEnd.AlreadyDone in saysSo || SignEnd.Pending in saysSo)
+    }
+
+    @Test
+    fun `another identity of this wallet is named on the button that switches to it`() {
+        var switched = 0
+        val state = SignRequestUIState(end = SignEnd.OtherIdentity(OWNER, "alice"), returnHost = host)
+        val drawn = draw(state, SignSheetActions(onSwitchIdentity = { switched++ }))
+        drawn.button(string(R.string.dashpay_sign_switch_to, "alice")).config[SemanticsActions.OnClick].action!!()
+        assertEquals(1, switched)
+    }
+
+    @Test
+    fun `another request that arrives is announced on every state of the open sheet`() {
+        val text = string(R.string.dash_connect_another_request)
+        listOf(
+            SignRequestUIState(),
+            SignRequestUIState(review = review()),
+            SignRequestUIState(review = review(), step = SignStep.SENDING),
+            SignRequestUIState(end = SignEnd.Confirmed)
+        ).forEach { state ->
+            assertTrue(draw(state, anotherArrived = true).has(text))
+            assertFalse(draw(state).has(text))
+        }
+    }
+
+    /** Without the other warnings, so that the first screen shows the action. */
+    private fun plainReview(vararg effects: SignEffect) = review().copy(
+        summary = summary(effects.toList()),
+        key = ReviewedKey(1, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1)
     )
 
+    private fun plainReview(kind: String) = plainReview(SignEffect.Other(kind))
+
+    private fun summary(effects: List<SignEffect>, fields: List<String> = emptyList(), feeIncrease: Int = 0) =
+        SignSummary(effects, fields, feeIncrease, signCost(effects, 100, feeIncrease))
+
     private fun review() = SignReviewState(
-        summary = SignSummary(
-            listOf(SignEffect.CreditTransfer("0.001", OTHER_IDENTITY)),
+        summary = summary(
+            listOf(SignEffect.CreditTransfer(BigInteger("100000000"), OTHER_IDENTITY), SignEffect.KeyAdded(KEY)),
             listOf("field: 1"),
-            10,
-            addsMasterKey = true,
-            disablesMasterKey = true
+            feeIncrease = 10
         ),
         identityId = OWNER,
         username = "alice",
@@ -312,13 +396,19 @@ class SignRequestSheetTest {
         claimedAppId = OTHER_IDENTITY,
         expiresAt = 2_000_000_000L,
         minutesLeft = 10,
-        keyChanged = true,
+        claimedHost = host,
+        people = mapOf(OTHER_IDENTITY to SignPerson("olivia", isContact = true)),
         isSeen = true
     )
 
     private companion object {
         /** What the dialog leaves of the 640 dp for the sheet. */
         const val SHEET = 560
+        val OFFER = TopUpOffer(Dash(49_000_000), Dash(49_060_000), listOf(SendBalance.CORE, SendBalance.SHIELDED))
+        val KEY = KeyDetails(
+            9, KeyPurpose.AUTHENTICATION, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1, "02".repeat(33), null,
+            budgetCredits = null, expiresAt = null, readOnly = false
+        )
         val FRAME: Duration = Duration.ofMillis(16)
     }
 }

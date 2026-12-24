@@ -92,9 +92,20 @@ class ConnectLinkManifestTest {
             assertTrue(link, matches(link).contains("de.schildbach.wallet.ui.main.MainActivity"))
             assertFalse(link, matches(link).contains("de.schildbach.wallet.ui.InviteHandlerActivity"))
         }
-        val invite = matches("dashpay://invite?du=alice&assetlocktx=a0&pk=b&islock=c")
-        assertTrue(invite.contains("de.schildbach.wallet.ui.InviteHandlerActivity"))
-        assertFalse(invite.contains("de.schildbach.wallet.ui.main.MainActivity"))
+        // Also for a link of a later version, which the wallet answers with "update the app".
+        listOf("dashpay://vote?v=3", "dashpay:vote", "DASHPAY://SIGN?v=2").forEach { link ->
+            assertTrue(link, matches(link).contains("de.schildbach.wallet.ui.main.MainActivity"))
+        }
+        val invite = Intent(Intent.ACTION_VIEW, Uri.parse("dashpay://invite?du=alice&assetlocktx=a0&pk=b&islock=c"))
+            .addCategory(Intent.CATEGORY_BROWSABLE).setPackage(context.packageName)
+        val handlers = context.packageManager.queryIntentActivities(invite, PackageManager.MATCH_DEFAULT_ONLY)
+            .filter { it.activityInfo.exported }
+        // Android opens the one with the highest priority without asking.
+        val best = handlers.maxOf { it.priority }
+        assertEquals(
+            listOf("de.schildbach.wallet.ui.InviteHandlerActivity"),
+            handlers.filter { it.priority == best }.map { it.activityInfo.name }.distinct()
+        )
         // the dash-key/dash-st filter must keep matching host-less opaque URIs
         assertTrue(matches("dash-key:abc?n=d&v=2").contains("de.schildbach.wallet.ui.main.MainActivity"))
         assertTrue(matches("dash-st:abc?n=d&v=1").contains("de.schildbach.wallet.ui.main.MainActivity"))

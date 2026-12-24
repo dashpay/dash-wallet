@@ -87,6 +87,7 @@ class ConnectionsViewModelTest {
         applicationScope.cancel()
         Constants.SUPPORTS_PLATFORM = originalSupportsPlatform
         ConnectAvailability.resetForTest()
+        ConnectRequestGate.resetForTest()
         Dispatchers.resetMain()
     }
 
@@ -441,7 +442,45 @@ class ConnectionsViewModelTest {
         coEvery { repository.approvePreparedLogin(any(), any()) } returns mockk(relaxed = true)
         model.approvePendingRequest()
         dispatcher.scheduler.advanceUntilIdle()
-        assertNotNull(model.callbackOffer.value)
+        assertEquals("https://example.org/return?ac=ok", model.callbackOffer.value)
+    }
+
+    @Test fun `the callback keeps what the app wrote byte for byte`() {
+        val callback = "https://example.org/return?q=a+b%20c&empty=&x#top"
+        coEvery { repository.parseQr(any()) } returns DashConnectQr(
+            request.copy(appConnect = request.appConnect!!.copy(callback = java.net.URI(callback)))
+        )
+        scan(openedFromUrl = true)
+        coEvery { repository.approvePreparedLogin(any(), any()) } returns mockk(relaxed = true)
+        model.approvePendingRequest()
+        dispatcher.scheduler.advanceUntilIdle()
+        assertEquals("https://example.org/return?q=a+b%20c&empty=&x&ac=ok#top", model.callbackOffer.value)
+    }
+
+    @Test fun `while a request is open another one is not taken and is announced`() {
+        scan(openedFromUrl = true)
+        val open = model.uiState.value.pendingRequest
+        assertNotNull(open)
+        assertFalse(ConnectRequestGate.refused.value)
+        scan(openedFromUrl = true)
+        assertSame(open, model.uiState.value.pendingRequest)
+        assertTrue(ConnectRequestGate.refused.value)
+        coVerify(exactly = 1) { repository.parseQr(any()) }
+        model.denyPendingRequest()
+        dispatcher.scheduler.advanceUntilIdle()
+        assertTrue(ConnectRequestGate.admits())
+    }
+
+    @Test fun `a connect code is not taken while a sign request is open`() {
+        val sheet = Any()
+        ConnectRequestGate.open(sheet)
+        scan(openedFromUrl = true)
+        assertNull(model.uiState.value.pendingRequest)
+        assertTrue(ConnectRequestGate.refused.value)
+        coVerify(exactly = 0) { repository.parseQr(any()) }
+        ConnectRequestGate.close(sheet)
+        scan(openedFromUrl = true)
+        assertNotNull(model.uiState.value.pendingRequest)
     }
 
     @Test fun `initialization error is surfaced without preparing a grant`() {
@@ -869,6 +908,7 @@ class ConnectionsViewModelTest {
                 .put("expiresAt", System.currentTimeMillis() + 60_000)))
         val records = MutableStateFlow(listOf(record))
         every { config.observeGrants() } returns records
+        every { config.observeChangedIdentities() } returns MutableStateFlow(emptySet())
         every { config.observeConnections() } returns MutableStateFlow(emptyList())
         identityFlow.value = null
         model = ConnectionsViewModel(PlatformDashConnectRepository(platform, wallet, identities, config), identities, applicationScope, availability())

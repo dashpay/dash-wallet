@@ -31,11 +31,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.math.BigInteger
 
 class SignSummaryTest {
     private val id1 = ByteArray(32) { 1 }
     private val id2 = ByteArray(32) { 2 }
     private val id3 = ByteArray(32) { 3 }
+
+    private fun credits(dash: Long) = BigInteger.valueOf(dash * 100_000_000_000)
 
     private fun document(action: String, amount: ULong? = null, complete: Boolean = true, details: String? = null) =
         ParsedBatchedTransition.Document(id1, "note", id2, action, amount, id3, complete, details)
@@ -44,7 +47,7 @@ class SignSummaryTest {
     fun `a transfer names the exact amount and recipient`() {
         val summary = describe(transfer(amount = 123_456_789uL))
         val effect = summary.effects.single() as SignEffect.CreditTransfer
-        assertEquals("0.00123456789", effect.dash)
+        assertEquals(BigInteger.valueOf(123_456_789), effect.credits)
         assertEquals(Base58.encode(id2), effect.recipientId)
         assertTrue(summary.decodedFields.isEmpty())
         assertEquals(0, summary.feeIncreasePercent)
@@ -53,7 +56,7 @@ class SignSummaryTest {
     @Test
     fun `an amount above the signed range is not negative`() {
         val effect = describe(transfer(amount = ULong.MAX_VALUE)).effects.single() as SignEffect.CreditTransfer
-        assertEquals("184467440.73709551615", effect.dash.replace(",", ""))
+        assertEquals(BigInteger("18446744073709551615"), effect.credits)
     }
 
     @Test
@@ -79,8 +82,8 @@ class SignSummaryTest {
             parsed(update),
             listOf(key(2, SecurityLevel.MASTER, null), key(1, SecurityLevel.HIGH, ContractBounds.SingleContract(id2)))
         )
-        assertTrue(summary.disablesMasterKey)
-        assertTrue(summary.addsMasterKey)
+        assertTrue(summary.changesMasterKey)
+        assertTrue(summary.risks.containsAll(listOf(SignRisk.ADDS_MASTER_KEY, SignRisk.DISABLES_MASTER_KEY)))
         val added = summary.effects.filterIsInstance<SignEffect.KeyAdded>().map { it.key }
         assertEquals(listOf(4, 5, 6, 7), added.map { it.id })
         assertEquals(
@@ -92,14 +95,14 @@ class SignSummaryTest {
             ),
             added.map { it.bounds }
         )
-        assertEquals("1", added.first().budgetDash)
+        assertEquals(BigInteger.valueOf(100_000_000_000), added.first().budgetCredits)
         assertEquals("00".repeat(33), added.first().data)
         assertEquals(5L, added.first().expiresAt)
         val disabled = summary.effects.filterIsInstance<SignEffect.KeyDisabled>().map { it.key }
         assertEquals(listOf(1, 2), disabled.map { it.id })
         assertEquals(KeyBounds.Contract(Base58.encode(id2)), disabled.first().bounds)
         assertEquals(SecurityLevel.MASTER, disabled.last().securityLevel)
-        assertFalse(describe(transfer()).addsMasterKey || describe(transfer()).disablesMasterKey)
+        assertFalse(describe(transfer()).changesMasterKey)
     }
 
     @Test
@@ -113,9 +116,9 @@ class SignSummaryTest {
 
     @Test
     fun `approving needs the end of the request on the screen`() {
-        assertFalse(isRequestSeen(signerEnd = null, viewportEnd = 900))
-        assertFalse(isRequestSeen(signerEnd = 901, viewportEnd = 900))
-        assertTrue(isRequestSeen(signerEnd = 900, viewportEnd = 900))
+        assertFalse(isRequestSeen(lastEnd = null, viewportEnd = 900))
+        assertFalse(isRequestSeen(lastEnd = 901, viewportEnd = 900))
+        assertTrue(isRequestSeen(lastEnd = 900, viewportEnd = 900))
     }
 
     @Test
@@ -132,9 +135,9 @@ class SignSummaryTest {
             )
         )
         val effects = describe(parsed(batch)).effects
-        assertEquals("2", (effects[0] as SignEffect.Document).dash)
-        assertEquals("7" to null, (effects[1] as SignEffect.Token).let { it.units to it.dash })
-        assertEquals("9" to "3", (effects[2] as SignEffect.Token).let { it.units to it.dash })
+        assertEquals(credits(2), (effects[0] as SignEffect.Document).credits)
+        assertEquals("7" to null, (effects[1] as SignEffect.Token).let { it.units to it.credits })
+        assertEquals("9" to credits(3), (effects[2] as SignEffect.Token).let { it.units to it.credits })
     }
 
     @Test
@@ -145,6 +148,16 @@ class SignSummaryTest {
         val other = describe(parsed(ParsedStateTransitionKind.Other, false, "all of it", kindName = "MasternodeVote"))
         assertEquals(listOf(SignEffect.Other("MasternodeVote")), other.effects)
         assertEquals(listOf("all of it"), other.decodedFields)
+    }
+
+    @Test
+    fun `the ids a request names are listed once each`() {
+        val batch = ParsedStateTransitionKind.Batch(id1, listOf(document("Transfer"), document("Transfer")))
+        val summary = describe(parsed(batch, kindName = "DocumentsBatch([Transfer, Transfer])"))
+        assertEquals(listOf(Base58.encode(id1)), summary.contractIds)
+        assertEquals(listOf(Base58.encode(id3)), summary.recipientIds)
+        assertEquals("Batch", summary.kindName)
+        assertEquals("Unknown", describe(parsed(transfer().kind, kindName = "Kind of 5")).kindName)
     }
 
     @Test

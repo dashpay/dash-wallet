@@ -19,7 +19,7 @@ package de.schildbach.wallet.ui.more.connections.sign
 
 import android.content.Context
 import androidx.datastore.preferences.core.stringPreferencesKey
-import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
+import de.schildbach.wallet.service.platform.sdk.OwnIdentityWithdrawals
 import org.bitcoinj.core.Base58
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.BaseConfig
@@ -35,6 +35,9 @@ enum class SignRecordState {
     /** Signed and stored. No node has a copy: nothing was sent, or every attempt was turned away. */
     SIGNED,
 
+    /** Platform refused the signed bytes for lack of credits. Sending the same bytes again is safe. */
+    LOW_BALANCE,
+
     /** Handed to the network at least once. It may have landed, so it must never be signed again. */
     SENT,
 
@@ -42,8 +45,11 @@ enum class SignRecordState {
     CONFIRMED
 }
 
+/** Where a record belongs. [chain] tells devnets apart, which all have the same selector in a link. */
+data class SignScope(val chain: String, val walletId: String)
+
 class SignRecord(
-    val network: DashConnectNetwork,
+    val scope: SignScope,
     /** SHA-256 of the unsigned transition, as hex. */
     val hash: String,
     /** Base58 id of the identity that signed. */
@@ -57,7 +63,7 @@ class SignRecord(
     val updatedAt: Long
 ) {
     fun with(state: SignRecordState, process: String, now: Long) = SignRecord(
-        network,
+        scope,
         hash,
         identityId,
         transactionId,
@@ -68,18 +74,18 @@ class SignRecord(
     )
 
     /**
-     * Whether a copy could be out. [SignRecordState.SIGNED] says no only to the run of the app that
-     * wrote it: after a restart the store may be an older copy of itself.
+     * Whether a copy could be out. [SignRecordState.SIGNED] and [SignRecordState.LOW_BALANCE] say no only
+     * to the run of the app that wrote them: after a restart the store may be an older copy of itself.
      */
-    fun mayHaveBeenSent(currentProcess: String): Boolean =
-        state != SignRecordState.SIGNED || process != currentProcess
+    fun mayHaveBeenSent(currentProcess: String): Boolean = process != currentProcess ||
+        state != SignRecordState.SIGNED && state != SignRecordState.LOW_BALANCE
 
     override fun toString(): String = "SignRecord(state=$state)"
 }
 
-/** The signed-request records, one per network and unsigned transition. An unreadable store throws. */
+/** The signed-request records, one per wallet, network and unsigned transition. An unreadable store throws. */
 interface SignRecordStore {
-    suspend fun find(network: DashConnectNetwork, hash: String): SignRecord?
+    suspend fun find(scope: SignScope, hash: String): SignRecord?
 
     /** Adds [record], or returns the one already stored for the same request and changes nothing. */
     suspend fun addIfAbsent(record: SignRecord): SignRecord
@@ -94,7 +100,10 @@ interface SignRecordStore {
      */
     suspend fun refuse(record: SignRecord, result: SubmitResult)
 
-    fun refusal(network: DashConnectNetwork, hash: String): Refusal?
+    fun refusal(scope: SignScope, hash: String): Refusal?
+
+    /** When each request whose outcome is still unknown was last sent, for a support report. */
+    suspend fun pendingSince(): List<Long>
 }
 
 /**
@@ -106,27 +115,58 @@ interface SignRecordStore {
 class DashPaySignConfig @Inject constructor(
     context: Context,
     walletDataProvider: WalletDataProvider
-) : BaseConfig(context, PREFERENCES_NAME, walletDataProvider), SignRecordStore {
+) : BaseConfig(context, PREFERENCES_NAME, walletDataProvider),
+    SignRecordStore,
+    ActiveSignerStore,
+    OwnIdentityWithdrawals {
 
     companion object {
         const val PREFERENCES_NAME = "dashpay_sign"
-        private val RECORDS = stringPreferencesKey("records")
+        private val RECORDS = stringPreferencesKey("wallet_records")
+        private val ACTIVE_SIGNERS = stringPreferencesKey("active_signers")
+        private val OWN_WITHDRAWALS = stringPreferencesKey("own_withdrawals")
 
         /** Confirmed records only answer "already done", so the oldest can go. Others are never dropped. */
         private const val MAX_CONFIRMED = 200
     }
 
-    override suspend fun find(network: DashConnectNetwork, hash: String): SignRecord? =
-        decode(getPreservingErrors(RECORDS)).firstOrNull { it.network == network && it.hash == hash }
+    override suspend fun find(scope: SignScope, hash: String): SignRecord? =
+        decode(getPreservingErrors(RECORDS)).firstOrNull { it.scope == scope && it.hash == hash }
 
-    private val refusals = ConcurrentHashMap<Pair<DashConnectNetwork, String>, Refusal>()
+    override suspend fun pendingSince(): List<Long> =
+        decode(getPreservingErrors(RECORDS)).filter { it.state == SignRecordState.SENT }.map { it.updatedAt }
+
+    override suspend fun activeSigner(scope: SignScope): String? =
+        JSONObject(getPreservingErrors(ACTIVE_SIGNERS) ?: "{}").optString(scope.key).takeIf { it.isNotEmpty() }
+
+    override suspend fun setActiveSigner(scope: SignScope, identityId: String?) = editPreferences { preferences ->
+        preferences[ACTIVE_SIGNERS] =
+            JSONObject(preferences[ACTIVE_SIGNERS] ?: "{}").put(scope.key, identityId).toString()
+    }
+
+    private val SignScope.key: String get() = "$chain/$walletId"
+
+    override suspend fun add(address: String) = editPreferences { preferences ->
+        preferences[OWN_WITHDRAWALS] =
+            JSONArray((addresses(preferences[OWN_WITHDRAWALS]) + address).toList()).toString()
+    }
+
+    override suspend fun includesAny(addresses: Collection<String>): Boolean {
+        val own = addresses(getPreservingErrors(OWN_WITHDRAWALS))
+        return addresses.any { it in own }
+    }
+
+    private fun addresses(raw: String?): Set<String> =
+        JSONArray(raw ?: "[]").let { array -> (0 until array.length()).map { array.getString(it) }.toSet() }
+
+    private val refusals = ConcurrentHashMap<Pair<SignScope, String>, Refusal>()
 
     public override suspend fun onWalletWiped() {
         super.onWalletWiped()
         refusals.clear()
     }
 
-    override fun refusal(network: DashConnectNetwork, hash: String): Refusal? = refusals[network to hash]
+    override fun refusal(scope: SignScope, hash: String): Refusal? = refusals[scope to hash]
 
     override suspend fun addIfAbsent(record: SignRecord): SignRecord {
         var stored = record
@@ -136,7 +176,7 @@ class DashPaySignConfig @Inject constructor(
             stored = existing ?: record
             if (existing == null) preferences[RECORDS] = encode(records + record)
         }
-        refusals.remove(record.network to record.hash)
+        refusals.remove(record.scope to record.hash)
         return stored
     }
 
@@ -161,12 +201,12 @@ class DashPaySignConfig @Inject constructor(
         val records = decode(preferences[RECORDS])
         // Inside the edit, so a wallet reset comes either before all of this or after it.
         if (records.any { it.matches(record) }) {
-            refusals[record.network to record.hash] = Refusal(record.identityId, result)
+            refusals[record.scope to record.hash] = Refusal(record.identityId, result)
             preferences[RECORDS] = encode(records.filterNot { it.matches(record) })
         }
     }
 
-    private fun SignRecord.matches(other: SignRecord) = network == other.network && hash == other.hash
+    private fun SignRecord.matches(other: SignRecord) = scope == other.scope && hash == other.hash
 
     private fun encode(records: List<SignRecord>): String {
         val dropped = records.filter { it.state == SignRecordState.CONFIRMED }
@@ -186,7 +226,8 @@ class DashPaySignConfig @Inject constructor(
 private val HEX_32 = Regex("[0-9a-f]{64}")
 
 internal fun encodeSignRecord(record: SignRecord): JSONObject = JSONObject()
-    .put("network", record.network.code)
+    .put("chain", record.scope.chain)
+    .put("wallet", record.scope.walletId)
     .put("hash", record.hash)
     .put("identity", record.identityId)
     .put("transaction", record.transactionId)
@@ -206,7 +247,7 @@ internal fun decodeSignRecord(json: JSONObject): SignRecord {
     require(Base58.decode(identity).size == 32) { "Malformed sign record" }
     require(state == SignRecordState.CONFIRMED || bytes.isNotEmpty()) { "Malformed sign record" }
     return SignRecord(
-        network = requireNotNull(DashConnectNetwork.fromCode(json.getString("network"))) { "Malformed sign record" },
+        scope = SignScope(json.getString("chain"), json.getString("wallet")),
         hash = hash,
         identityId = identity,
         transactionId = transaction,

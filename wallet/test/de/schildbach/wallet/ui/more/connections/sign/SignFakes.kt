@@ -17,18 +17,24 @@
 
 package de.schildbach.wallet.ui.more.connections.sign
 
-import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
+import de.schildbach.wallet.service.platform.sdk.MissingKeys
+import de.schildbach.wallet.service.platform.sdk.SendBalance
+import org.dash.wallet.common.money.Dash
+import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
 import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
+import java.math.BigInteger
 
 internal val TRANSITION = byteArrayOf(1, 2, 3)
 internal val SIGNED_BYTES = byteArrayOf(1, 2, 3, 4)
 internal const val PROCESS = "another run"
 internal const val TX_ID = "a8c688dd1dbec19609467b54b041ee8f6f32fc47968fab346d630273c7bdde9e"
 internal const val OWNER = "2GbdAouQuca93htg2Vd1baGfTvD5rrHYH9grazrk1s65"
+internal const val WALLET = "0b"
+internal val SCOPE = SignScope("testnet", WALLET)
 internal const val OTHER_IDENTITY = "64VKCEsdQnHvaKxVobZ2x4u93JJzuWi1SSDFdsCbVR9s"
 
 internal fun transfer(
@@ -56,6 +62,7 @@ internal class FakeSigner : AppTransitionSigner {
     var transition: ParsedStateTransition = transfer()
     var key = ReviewedKey(3, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1)
     var hash = byteArrayOf(7)
+    var namedKeys: List<IdentityPubkey> = emptyList()
     var reviewError: Exception? = null
     var signError: Exception? = null
     var outcome: () -> SubmitOutcome = { SubmitOutcome.Confirmed }
@@ -66,14 +73,18 @@ internal class FakeSigner : AppTransitionSigner {
     val signedWith = mutableListOf<Int>()
     val signedHashes = mutableListOf<ByteArray>()
 
+    val submittedFor = mutableListOf<String>()
+
     /** Each submission's bytes and its "may have been sent" flag. */
     val submissions = mutableListOf<Pair<List<Byte>, Boolean>>()
 
     override suspend fun review(transition: ByteArray): TransitionReview {
         reviews++
         reviewError?.let { throw it }
-        return TransitionReview(identityId, this.transition, hash, key)
+        return TransitionReview(WALLET, identityId, this.transition, hash, key, namedKeys)
     }
+
+    override suspend fun parse(transition: ByteArray): ParsedStateTransition = this.transition
 
     override suspend fun sign(transition: ByteArray, reviewed: TransitionReview): SignedTransition {
         signError?.let { throw it }
@@ -83,7 +94,8 @@ internal class FakeSigner : AppTransitionSigner {
         return SignedTransition(SIGNED_BYTES, TX_ID)
     }
 
-    override suspend fun submit(signedBytes: ByteArray, mayHaveBeenSent: Boolean): SubmitOutcome {
+    override suspend fun submit(walletId: String, signedBytes: ByteArray, mayHaveBeenSent: Boolean): SubmitOutcome {
+        submittedFor += walletId
         submissions += signedBytes.toList() to mayHaveBeenSent
         onSubmit()
         return outcome()
@@ -97,17 +109,17 @@ internal class FakeStore : SignRecordStore {
     var readError: Exception? = null
     var writeError: (SignRecordState?) -> Exception? = { null }
 
-    override suspend fun find(network: DashConnectNetwork, hash: String): SignRecord? {
+    override suspend fun find(scope: SignScope, hash: String): SignRecord? {
         readError?.let { throw it }
-        return records.firstOrNull { it.network == network && it.hash == hash }
+        return records.firstOrNull { it.scope == scope && it.hash == hash }
     }
 
     override suspend fun addIfAbsent(record: SignRecord): SignRecord {
         writeError(record.state)?.let { throw it }
-        return find(record.network, record.hash) ?: record.also {
+        return find(record.scope, record.hash) ?: record.also {
             records += it
             states += it.state
-            refusals.remove(it.hash)
+            refusals.remove(it.scope to it.hash)
         }
     }
 
@@ -118,25 +130,105 @@ internal class FakeStore : SignRecordStore {
         now: Long
     ): SignRecord? {
         writeError(state)?.let { throw it }
-        val existing = find(record.network, record.hash) ?: return null
+        val existing = find(record.scope, record.hash) ?: return null
         records -= existing
         states += state
         return existing.with(state, process, now).also { records += it }
     }
 
-    private val refusals = mutableMapOf<String, Refusal>()
+    private val refusals = mutableMapOf<Pair<SignScope, String>, Refusal>()
 
     override suspend fun refuse(record: SignRecord, result: SubmitResult) {
         writeError(null)?.let { throw it }
-        if (records.removeAll { it.network == record.network && it.hash == record.hash }) {
-            refusals[record.hash] = Refusal(record.identityId, result)
+        if (records.removeAll { it.scope == record.scope && it.hash == record.hash }) {
+            refusals[record.scope to record.hash] = Refusal(record.identityId, result)
         }
     }
 
-    override fun refusal(network: DashConnectNetwork, hash: String): Refusal? = refusals[hash]
+    override fun refusal(scope: SignScope, hash: String): Refusal? = refusals[scope to hash]
+
+    override suspend fun pendingSince() = records.filter { it.state == SignRecordState.SENT }.map { it.updatedAt }
 
     fun reset() {
         records.clear()
         refusals.clear()
+    }
+}
+
+internal class FakeHistory : SignHistory {
+    val added = mutableListOf<SignRecord>()
+    val topUps = mutableListOf<Dash>()
+    var error: Exception? = null
+
+    override suspend fun add(record: SignRecord) {
+        error?.let { throw it }
+        added += record
+    }
+
+    override suspend fun addTopUp(amount: Dash) {
+        topUps += amount
+    }
+}
+
+internal class FakeWallet : SignWallet {
+    var scope = SCOPE
+    var available: Boolean? = true
+    var active: String? = OWNER
+    val held = mutableListOf(OWNER)
+    val names = mutableMapOf(OWNER to "bob")
+    val contacts = mutableSetOf<String>()
+
+    /** In credits; plenty unless a test says otherwise. */
+    var balance: BigInteger? = BigInteger.TEN.pow(15)
+    var beforeActive: suspend () -> Unit = {}
+
+    override suspend fun isAvailable() = available
+    override suspend fun scope() = scope
+    override suspend fun activeIdentityId(): String? {
+        beforeActive()
+        return active
+    }
+
+    override suspend fun switchTo(identityId: String) {
+        check(identityId in held)
+        active = identityId
+    }
+
+    override suspend fun username(identityId: String) = names[identityId]
+    override suspend fun people(identityIds: List<String>) =
+        identityIds.associateWith { SignPerson(names[it], it in contacts) }
+
+    override suspend fun balance(identityId: String) = balance
+}
+
+/** Offers what a real top-up would, from [sources], and pays by raising the balance of [wallet]. */
+internal class FakeTopUp(private val wallet: FakeWallet) : SignTopUp {
+    var sources = listOf(SendBalance.CORE, SendBalance.SHIELDED)
+    var result = TopUpResult.ARRIVED
+    var onPay: suspend () -> Unit = {}
+    val paid = mutableListOf<Pair<SendBalance, Dash>>()
+
+    override suspend fun offer(cost: SignCost, balance: BigInteger) =
+        topUpAmounts(cost, balance)?.let { (shortfall, amount) -> TopUpOffer(shortfall, amount, sources) }
+
+    override suspend fun pay(
+        walletId: String,
+        identityId: String,
+        source: SendBalance,
+        amount: Dash,
+        needed: BigInteger
+    ): TopUpResult {
+        paid += source to amount
+        onPay()
+        if (result == TopUpResult.ARRIVED) wallet.balance = needed
+        return result
+    }
+}
+
+internal class FakeMissingKeys : MissingKeys {
+    val requested = mutableListOf<String>()
+
+    override suspend fun request(identityIdBase58: String) {
+        requested += identityIdBase58
     }
 }

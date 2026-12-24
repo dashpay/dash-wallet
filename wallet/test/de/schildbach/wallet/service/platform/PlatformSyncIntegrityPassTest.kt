@@ -21,12 +21,16 @@ import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.service.platform.sdk.CutoverState
+import de.schildbach.wallet.service.platform.sdk.MissingKeys
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.bitcoinj.core.Base58
@@ -117,6 +121,9 @@ class PlatformSyncIntegrityPassTest {
         coEvery { getProfileDocumentsOrNull(any()) } returns emptyList()
     }
 
+    private var cutoverState: String? = null
+    private val missingKeys = mockk<MissingKeys>(relaxed = true)
+
     private fun service() = PlatformSynchronizationService(
         platform = platform,
         platformRepo = platformRepo,
@@ -131,7 +138,9 @@ class PlatformSyncIntegrityPassTest {
         },
         dashPayProfileDao = profileDao,
         dashPayContactRequestDao = contactRequestDao,
-        dashPayConfig = mockk(relaxed = true),
+        dashPayConfig = mockk(relaxed = true) {
+            every { observePreservingErrors(DashPayConfig.CUTOVER_STATE) } answers { flowOf(cutoverState) }
+        },
         giftCardDao = mockk(relaxed = true),
         invitationsDao = mockk(relaxed = true),
         usernameRequestDao = mockk(relaxed = true),
@@ -157,7 +166,8 @@ class PlatformSyncIntegrityPassTest {
         contactRequestNotificationService = mockk(relaxed = true),
         dashPaySyncStatus = de.schildbach.wallet.service.DashPaySyncStatus(),
         shieldedHistoryRowSync = dagger.Lazy { mockk<de.schildbach.wallet.service.platform.sdk.ShieldedHistoryRowSync>(relaxed = true) },
-        transparentUsernameCreation = javax.inject.Provider { mockk(relaxed = true) }
+        transparentUsernameCreation = javax.inject.Provider { mockk(relaxed = true) },
+        missingKeys = dagger.Lazy { missingKeys }
     )
 
     @Test
@@ -207,6 +217,15 @@ class PlatformSyncIntegrityPassTest {
 
         verify(exactly = 1) { platformRepo.getWalletEncryptionKey() }
         coVerify(exactly = 1) { identityRepository.upgradeIdentity(refEq(key)) }
+        coVerify(exactly = 0) { missingKeys.request(any()) }
+    }
+
+    @Test
+    fun aPassAfterTheCutover_addsMissingKeysThroughTheSdkOnly() = runBlocking {
+        cutoverState = CutoverState.CUT_OVER.name
+        withTimeout(30_000) { service().updateContactRequests(initialSync = false) }
+        coVerify(exactly = 1) { missingKeys.request(ownId) }
+        coVerify(exactly = 0) { identityRepository.upgradeIdentity(any()) }
     }
 
     @Test

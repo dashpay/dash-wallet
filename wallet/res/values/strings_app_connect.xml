@@ -54,6 +54,7 @@
     <string name="dash_connect_tab_empty_active">No active connections</string>
     <string name="dash_connect_tab_empty_disconnected">No disconnected connections</string>
     <string name="dash_connect_tab_empty_expired">No expired connections</string>
+    <string name="dash_connect_sign_help">Signing requests never give an app lasting access.</string>
     <string name="dash_connect_status">Status</string>
     <string name="dash_connect_disconnect_action">Disconnect</string>
     <string name="dash_connect_identity_mismatch_title">This request is for a different identity</string>

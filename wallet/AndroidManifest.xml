@@ -153,6 +153,21 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
             </intent-filter>
+
+            <!-- Any other dashpay:// link: the wallet says that a newer version is needed. The lower
+                 priority leaves dashpay://invite to InviteHandlerActivity without a chooser. Android
+                 compares schemes by case, so the usual other spellings are listed too. -->
+            <intent-filter android:priority="-1" tools:ignore="AppLinkUrlError,IntentFilterUniqueDataAttributes">
+                <action android:name="android.intent.action.VIEW" />
+
+                <data android:scheme="dashpay" />
+                <data android:scheme="DASHPAY" />
+                <data android:scheme="DashPay" />
+                <data android:scheme="Dashpay" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+            </intent-filter>
         </activity>
 
         <activity-alias

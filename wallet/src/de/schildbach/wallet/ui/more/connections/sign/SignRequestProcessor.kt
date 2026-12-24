@@ -17,9 +17,9 @@
 
 package de.schildbach.wallet.ui.more.connections.sign
 
-import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -43,11 +43,8 @@ sealed class SubmitResult {
     data class Rejected(val message: String) : SubmitResult()
 }
 
-/** A definite refusal of what [identityId] signed. */
-class Refusal(val identityId: String, val result: SubmitResult) {
-    /** More credits can make the same request succeed; nothing else can. */
-    val canTryAgain: Boolean get() = result == SubmitResult.InsufficientCredits
-}
+/** A definite refusal of what [identityId] signed. Nothing can make the same bytes succeed later. */
+class Refusal(val identityId: String, val result: SubmitResult)
 
 /** SHA-256 of an unsigned transition, as hex: the key of its stored record. */
 internal fun transitionHash(transition: ByteArray): String =
@@ -67,6 +64,7 @@ internal fun transitionHash(transition: ByteArray): String =
 class SignRequestProcessor @Inject constructor(
     private val signer: AppTransitionSigner,
     private val store: SignRecordStore,
+    private val history: SignHistory,
     private val applicationScope: CoroutineScope
 ) {
     companion object {
@@ -82,11 +80,11 @@ class SignRequestProcessor @Inject constructor(
     internal var clock: () -> Long = System::currentTimeMillis
 
     /** The record of an earlier approval of [transition], or null. Throws [RecordsUnreadableException]. */
-    suspend fun find(network: DashConnectNetwork, transition: ByteArray): SignRecord? =
-        find(network, transitionHash(transition))
+    suspend fun find(scope: SignScope, transition: ByteArray): SignRecord? =
+        find(scope, transitionHash(transition))
 
-    private suspend fun find(network: DashConnectNetwork, hash: String): SignRecord? = try {
-        store.find(network, hash)
+    private suspend fun find(scope: SignScope, hash: String): SignRecord? = try {
+        store.find(scope, hash)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -97,31 +95,34 @@ class SignRequestProcessor @Inject constructor(
     fun mayHaveBeenSent(record: SignRecord): Boolean = record.mayHaveBeenSent(process)
 
     /** How the network refused [transition] earlier in this run of the app, or null. */
-    fun refusal(network: DashConnectNetwork, transition: ByteArray): Refusal? =
-        store.refusal(network, transitionHash(transition))
+    fun refusal(scope: SignScope, transition: ByteArray): Refusal? =
+        store.refusal(scope, transitionHash(transition))
 
     /**
-     * Signs [transition] as reviewed and submits it. [checkBeforeSigning] runs immediately before
+     * Signs [transition] as reviewed and submits it. [topUp], when the balance is too low, pays credits
+     * in first, once, for a request that was never signed. [checkBeforeSigning] runs immediately before
      * the signature and refuses by throwing; [checkBeforeStoring] does the same right after it, so a
      * wallet reset or an expiry meanwhile leaves no record behind. [onSigned] is called once the
      * signed bytes are stored. A request that was refused for good is not signed again.
      */
     suspend fun approve(
-        network: DashConnectNetwork,
+        scope: SignScope,
         transition: ByteArray,
         review: TransitionReview,
         checkBeforeSigning: suspend () -> Unit,
         checkBeforeStoring: suspend () -> Unit = {},
-        onSigned: () -> Unit = {}
-    ): SubmitResult = exclusively(network, transitionHash(transition)) { hash ->
-        val record = find(network, hash) ?: run {
-            store.refusal(network, hash)?.takeUnless { it.canTryAgain }?.let { return@exclusively it.result }
+        onSigned: () -> Unit = {},
+        topUp: (suspend () -> Unit)? = null
+    ): SubmitResult = exclusively(scope, transitionHash(transition)) { hash ->
+        val record = find(scope, hash) ?: run {
+            store.refusal(scope, hash)?.let { return@exclusively it.result }
+            topUp?.invoke()
             checkBeforeSigning()
             val signed = signer.sign(transition, review)
             checkBeforeStoring()
             store.addIfAbsent(
                 SignRecord(
-                    network,
+                    scope,
                     hash,
                     review.identityId,
                     signed.transactionId,
@@ -136,11 +137,17 @@ class SignRequestProcessor @Inject constructor(
         submit(record)
     }
 
-    /** Sends the stored bytes of [record] again, or reports what is already known about it. */
-    suspend fun resume(record: SignRecord): SubmitResult = exclusively(record.network, record.hash) { hash ->
+    /** Sends the stored bytes of [record] again, after [topUp] if given, or reports what is already known about it. */
+    suspend fun resume(
+        record: SignRecord,
+        topUp: (suspend () -> Unit)? = null
+    ): SubmitResult = exclusively(record.scope, record.hash) { hash ->
         // Read again under the lock: the outcome may have been settled, or the wallet reset, meanwhile.
-        find(record.network, hash)?.let { submit(it) }
-            ?: store.refusal(record.network, hash)?.result
+        find(record.scope, hash)?.let {
+            if (it.state == SignRecordState.LOW_BALANCE) topUp?.invoke()
+            submit(it)
+        }
+            ?: store.refusal(record.scope, hash)?.result
             // [record] can be older than a send by another screen, so it is no proof that nothing was sent.
             ?: SubmitResult.Pending(record.transactionId)
     }
@@ -154,7 +161,7 @@ class SignRequestProcessor @Inject constructor(
             return SubmitResult.Confirmed(record.transactionId, alreadyDone = true)
         }
         val mayHaveBeenSent = mayHaveBeenSent(record)
-        if (record.state == SignRecordState.SIGNED) {
+        if (record.state != SignRecordState.SENT) {
             // Nothing is sent without a record that says so.
             val sending = try {
                 store.update(record, SignRecordState.SENT, process, clock())
@@ -167,7 +174,7 @@ class SignRequestProcessor @Inject constructor(
             if (sending == null) return unsent(record, mayHaveBeenSent)
         }
         val outcome = try {
-            signer.submit(record.signedBytes, mayHaveBeenSent)
+            signer.submit(record.scope.walletId, record.signedBytes, mayHaveBeenSent)
         } catch (e: Throwable) {
             // A cancellation from inside the SDK is a lost outcome too; only our own ends the work.
             currentCoroutineContext().ensureActive()
@@ -181,6 +188,7 @@ class SignRequestProcessor @Inject constructor(
     private suspend fun settle(record: SignRecord, mayHaveBeenSent: Boolean, outcome: SubmitOutcome): SubmitResult =
         when (outcome) {
             SubmitOutcome.Confirmed -> {
+                record { history.add(record) }
                 record { store.update(record, SignRecordState.CONFIRMED, process, clock()) }
                 SubmitResult.Confirmed(record.transactionId, alreadyDone = false)
             }
@@ -190,7 +198,11 @@ class SignRequestProcessor @Inject constructor(
                 unsent(record, mayHaveBeenSent)
             }
             SubmitOutcome.Stale -> refused(record, SubmitResult.Stale)
-            SubmitOutcome.InsufficientCredits -> refused(record, SubmitResult.InsufficientCredits)
+            // The bytes stay: with more credits they can be sent again without a new signature.
+            SubmitOutcome.InsufficientCredits -> {
+                record { store.update(record, SignRecordState.LOW_BALANCE, process, clock()) }
+                SubmitResult.InsufficientCredits
+            }
             is SubmitOutcome.Rejected -> refused(record, SubmitResult.Rejected(outcome.message))
         }
 
@@ -213,13 +225,25 @@ class SignRequestProcessor @Inject constructor(
         }
     }
 
-    private suspend fun <T> exclusively(
-        network: DashConnectNetwork,
+    /** The work on [transition] that a sheet closed meanwhile left running, or null. */
+    fun running(scope: SignScope, transition: ByteArray): Deferred<SubmitResult>? =
+        running[key(scope, transitionHash(transition))]?.takeIf { it.isActive }
+
+    private val running = ConcurrentHashMap<String, Deferred<SubmitResult>>()
+
+    private fun key(scope: SignScope, hash: String) = "${scope.chain}/${scope.walletId}/$hash"
+
+    private suspend fun exclusively(
+        scope: SignScope,
         hash: String,
-        block: suspend (hash: String) -> T
-    ): T = applicationScope.async {
-        locks.getOrPut("${network.code}:$hash") { Mutex() }.withLock { block(hash) }
-    }.await()
+        block: suspend (hash: String) -> SubmitResult
+    ): SubmitResult {
+        val key = key(scope, hash)
+        val work = applicationScope.async { locks.getOrPut(key) { Mutex() }.withLock { block(hash) } }
+        running[key] = work
+        work.invokeOnCompletion { running.remove(key, work) }
+        return work.await()
+    }
 }
 
 /** Without its records the wallet cannot tell whether a request was sent before. */

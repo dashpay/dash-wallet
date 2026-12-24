@@ -17,8 +17,15 @@
 
 package de.schildbach.wallet.ui.more.connections.sign
 
-import de.schildbach.wallet.ui.more.connections.formatDash
+import de.schildbach.wallet.Constants
+import de.schildbach.wallet.service.platform.sdk.Bech32m
+import de.schildbach.wallet.service.platform.sdk.PLATFORM_P2PKH_TYPE_BYTE
+import de.schildbach.wallet.service.platform.sdk.PLATFORM_P2SH_TYPE_BYTE
+import de.schildbach.wallet.service.platform.sdk.decodeCoreScriptAddress
+import de.schildbach.wallet.service.platform.sdk.platformHrp
 import org.bitcoinj.core.Base58
+import org.bitcoinj.core.NetworkParameters
+import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dashfoundation.dashsdk.identity.ContractBounds
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
@@ -29,9 +36,24 @@ import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 import java.math.BigInteger
 
-/** One thing the request does, as the approval sheet lists it. Ids are full base58; amounts are exact. */
+/** One thing the request does, as the approval sheet lists it. Ids are full base58; amounts are exact, in credits. */
 sealed class SignEffect {
-    data class CreditTransfer(val dash: String, val recipientId: String) : SignEffect()
+    data class CreditTransfer(val credits: BigInteger, val recipientId: String) : SignEffect()
+
+    /** [address] is null when the wallet cannot show one; without a script, the masternode's own address is paid. */
+    data class Withdrawal(val credits: BigInteger, val address: String?, val hasScript: Boolean) : SignEffect()
+
+    /** One output of a transfer to Platform addresses. */
+    data class ToAddress(val credits: BigInteger, val address: String) : SignEffect()
+    data class Shield(val credits: BigInteger) : SignEffect()
+
+    /** New limits of an existing key; a null one stays as it is. [key] is what the wallet knows of the key. */
+    data class KeyLimits(
+        val keyId: Int,
+        val key: KeyDetails?,
+        val budgetCredits: BigInteger?,
+        val expiresAt: Long?
+    ) : SignEffect()
 
     data class KeyAdded(val key: KeyDetails) : SignEffect()
     data class KeyDisabled(val key: KeyDetails) : SignEffect()
@@ -42,8 +64,10 @@ sealed class SignEffect {
         val documentId: String,
         val contractId: String,
         /** A purchase or asking price. */
-        val dash: String?,
-        val recipientId: String?
+        val credits: BigInteger?,
+        val recipientId: String?,
+        /** Set aside for the vote on a contested name. */
+        val votingCredits: BigInteger? = null
     ) : SignEffect()
 
     data class Token(
@@ -53,7 +77,7 @@ sealed class SignEffect {
         /** Tokens moved, in the token's smallest unit: the link does not say how many decimals it has. */
         val units: String?,
         /** The total price of a direct purchase. */
-        val dash: String?,
+        val credits: BigInteger?,
         val recipientId: String?
     ) : SignEffect()
 
@@ -76,11 +100,19 @@ data class KeyDetails(
     val data: String,
     val bounds: KeyBounds?,
     /** What the key may spend in total; null when it has no budget. */
-    val budgetDash: String?,
+    val budgetCredits: BigInteger?,
     /** Block time in milliseconds; null when it never expires. */
     val expiresAt: Long?,
     val readOnly: Boolean
-)
+) {
+    val isMaster: Boolean get() = securityLevel == SecurityLevel.MASTER
+
+    /** An expiry alone does not limit what the key can do until then. */
+    val isUnlimited: Boolean get() = bounds == null && budgetCredits == null
+
+    /** A transfer key, or any key at this level, can move the identity's credits. */
+    val canSpend: Boolean get() = purpose == KeyPurpose.TRANSFER || securityLevel == SecurityLevel.CRITICAL
+}
 
 sealed class KeyBounds {
     data class Contract(val contractId: String) : KeyBounds()
@@ -94,28 +126,55 @@ data class SignSummary(
     val decodedFields: List<String>,
     /** Percent added to the network fee. */
     val feeIncreasePercent: Int,
-    /** A MASTER key is added; it can change every key of the identity. */
-    val addsMasterKey: Boolean,
-    val disablesMasterKey: Boolean
-)
+    val cost: SignCost,
+    /** The SDK's name of the kind, without anything the request itself says. */
+    val kindName: String = ""
+) {
+    val risks: List<SignRisk> = effects.mapNotNull(::riskOf).distinct()
+
+    /** A MASTER key is added or disabled; whoever holds one controls the identity. */
+    val changesMasterKey: Boolean =
+        SignRisk.ADDS_MASTER_KEY in risks || SignRisk.DISABLES_MASTER_KEY in risks
+
+    /** The data contracts the request acts on, by id only: the wallet vouches for no name. */
+    val contractIds: List<String> = effects.mapNotNull {
+        when (it) {
+            is SignEffect.Document -> it.contractId
+            is SignEffect.Token -> it.contractId
+            is SignEffect.Contract -> it.contractId
+            else -> null
+        }
+    }.distinct()
+
+    /** The identities the request names besides the signer. */
+    val recipientIds: List<String> = effects.mapNotNull {
+        when (it) {
+            is SignEffect.CreditTransfer -> it.recipientId
+            is SignEffect.Document -> it.recipientId
+            is SignEffect.Token -> it.recipientId
+            else -> null
+        }
+    }.distinct()
+}
 
 /** The transition cannot be shown in full, so it must not be offered for approval. */
 class IncompleteDescriptionException : Exception("The decoded transition has fields that cannot be shown")
 
-private const val ACTION_DIRECT_PURCHASE = "DirectPurchase"
+internal const val ACTION_DIRECT_PURCHASE = "DirectPurchase"
 
-/** What [transition] does. [disabledKeys] are the keys it disables, which it names only by id. */
+/** What [transition] does. [namedKeys] are the identity's own keys it disables or changes, which it names only by id. */
 internal fun describe(
     transition: ParsedStateTransition,
-    disabledKeys: List<IdentityPubkey> = emptyList()
+    namedKeys: List<IdentityPubkey> = emptyList(),
+    network: NetworkParameters = Constants.NETWORK_PARAMETERS
 ): SignSummary {
     val kind = transition.kind
     val effects = when (kind) {
         is ParsedStateTransitionKind.CreditTransfer ->
-            listOf(SignEffect.CreditTransfer(dash(kind.amount), Base58.encode(kind.recipientId)))
+            listOf(SignEffect.CreditTransfer(credits(kind.amount), Base58.encode(kind.recipientId)))
         is ParsedStateTransitionKind.IdentityUpdate ->
             kind.addPublicKeys.map { SignEffect.KeyAdded(details(it)) } + kind.disablePublicKeyIds.map { id ->
-                val key = disabledKeys.firstOrNull { it.keyId == id } ?: throw IncompleteDescriptionException()
+                val key = namedKeys.firstOrNull { it.keyId == id } ?: throw IncompleteDescriptionException()
                 SignEffect.KeyDisabled(details(key))
             }
         is ParsedStateTransitionKind.Batch -> kind.transitions.map(::batched)
@@ -133,7 +192,8 @@ internal fun describe(
                 kind.contract.documentTypeNames.map(::safeText)
             )
         )
-        ParsedStateTransitionKind.Other -> listOf(SignEffect.Other(safeText(transition.kindName)))
+        ParsedStateTransitionKind.Other -> fieldEffects(transition, namedKeys, network)
+            ?: listOf(SignEffect.Other(safeText(transition.kindName)))
     }
     val rows = (kind as? ParsedStateTransitionKind.Batch)?.transitions.orEmpty()
     val rowMissing = rows.any { !it.complete && it.details.isNullOrBlank() }
@@ -147,9 +207,57 @@ internal fun describe(
         effects = effects,
         decodedFields = fields,
         feeIncreasePercent = transition.userFeeIncrease,
-        addsMasterKey = effects.any { it is SignEffect.KeyAdded && it.key.securityLevel == SecurityLevel.MASTER },
-        disablesMasterKey = effects.any { it is SignEffect.KeyDisabled && it.key.securityLevel == SecurityLevel.MASTER }
+        cost = signCost(effects, transition.serialized.size, transition.userFeeIncrease),
+        kindName = plainKindName(transition)
     )
+}
+
+private val PLAIN_NAME = Regex("[A-Za-z]{1,40}")
+
+/** A batch's own name lists its actions, so it gets a fixed one; any other must be a plain word. */
+private fun plainKindName(transition: ParsedStateTransition): String = when {
+    transition.kind is ParsedStateTransitionKind.Batch -> "Batch"
+    PLAIN_NAME.matches(transition.kindName) -> transition.kindName
+    else -> "Unknown"
+}
+
+/** The effects of a kind the SDK only names, from its bytes, or null when the wallet cannot read them. */
+private fun fieldEffects(
+    transition: ParsedStateTransition,
+    namedKeys: List<IdentityPubkey>,
+    network: NetworkParameters
+): List<SignEffect>? {
+    val owner = transition.ownerId?.let(Base58::encode)
+    val fields = transitionFields(transition.serialized)?.takeIf { it.identityId == owner } ?: return null
+    return when (fields) {
+        is TransitionFields.Withdrawal -> listOf(
+            SignEffect.Withdrawal(
+                fields.credits,
+                fields.outputScript?.let { decodeCoreScriptAddress(it, network) },
+                fields.outputScript != null
+            )
+        )
+        is TransitionFields.ToAddresses ->
+            fields.outputs.map { SignEffect.ToAddress(it.credits, platformAddress(it, network)) }
+        is TransitionFields.Shield -> listOf(SignEffect.Shield(fields.credits))
+        is TransitionFields.KeyLimits -> {
+            val keyId = fields.keyId.toInt()
+            listOf(
+                SignEffect.KeyLimits(
+                    keyId,
+                    namedKeys.firstOrNull { it.keyId == keyId }?.let(::details),
+                    fields.budgetCredits,
+                    fields.expiresAt?.min(BigInteger.valueOf(Long.MAX_VALUE))?.toLong()
+                )
+            )
+        }
+    }
+}
+
+private fun platformAddress(output: AddressOutput, network: NetworkParameters): String {
+    val type = if (output.isScriptHash) PLATFORM_P2SH_TYPE_BYTE else PLATFORM_P2PKH_TYPE_BYTE
+    val hrp = platformHrp(AddressNetwork.fromId(network.id))
+    return Bech32m.encode(hrp, byteArrayOf(type.toByte()) + output.hash) ?: throw IncompleteDescriptionException()
 }
 
 private fun details(key: IdentityPubkey) = KeyDetails(
@@ -165,7 +273,7 @@ private fun details(key: IdentityPubkey) = KeyDetails(
             KeyBounds.DocumentType(Base58.encode(bounds.contractId), safeText(bounds.documentTypeName))
         is ContractBounds.ContractGroup -> KeyBounds.Group(Base58.encode(bounds.contractGroupId))
     },
-    budgetDash = key.totalBudget?.let { formatDash(BigInteger.valueOf(it)) },
+    budgetCredits = key.totalBudget?.let { credits(it.toULong()) },
     expiresAt = key.expiresAt,
     readOnly = key.readOnly
 )
@@ -176,8 +284,9 @@ private fun batched(row: ParsedBatchedTransition): SignEffect = when (row) {
         documentType = safeText(row.documentType),
         documentId = Base58.encode(row.documentId),
         contractId = Base58.encode(row.dataContractId),
-        dash = row.amount?.let(::dash),
-        recipientId = row.recipientId?.let(Base58::encode)
+        credits = row.amount?.let(::credits),
+        recipientId = row.recipientId?.let(Base58::encode),
+        votingCredits = row.details?.let(::votingCredits)
     )
     is ParsedBatchedTransition.Token -> {
         val isPurchase = row.action == ACTION_DIRECT_PURCHASE
@@ -186,7 +295,7 @@ private fun batched(row: ParsedBatchedTransition): SignEffect = when (row) {
             tokenId = Base58.encode(row.tokenId),
             contractId = Base58.encode(row.dataContractId),
             units = (if (isPurchase) row.tokenCount else row.amount)?.toString(),
-            dash = row.amount?.takeIf { isPurchase }?.let(::dash),
+            credits = row.amount?.takeIf { isPurchase }?.let(::credits),
             recipientId = row.recipientId?.let(Base58::encode)
         )
     }
@@ -205,8 +314,14 @@ internal fun inPieces(text: String): List<String> = buildList {
     }
 }
 
-/** Platform credits (a u64) as an exact DASH amount. */
-private fun dash(credits: ULong): String = formatDash(BigInteger(credits.toString()))
+/** Platform credits are a u64. */
+private fun credits(value: ULong): BigInteger = BigInteger(value.toString())
+
+/** The SDK writes this line itself, and escapes the line breaks of everything the request says. */
+private val VOTING_BALANCE = Regex("^prefunded voting balance: (\\d{1,20}) credits for index ", RegexOption.MULTILINE)
+
+private fun votingCredits(details: String): BigInteger? =
+    VOTING_BALANCE.find(details)?.let { BigInteger(it.groupValues[1]) }
 
 /**
  * [value] with every control, format (which includes the bidi overrides), separator and unassigned

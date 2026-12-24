@@ -55,8 +55,9 @@ class PlatformDashConnectRepository internal constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     internal fun observeConnections(now: () -> Long): Flow<List<DAppConnection>> = combine(
-        config.observeGrants(), config.observeConnections(), identityRepository.blockchainIdentityFlow
-    ) { records, legacy, _ -> records to legacy }.transformLatest { (records, legacy) ->
+        config.observeGrants(), config.observeConnections(), identityRepository.blockchainIdentityFlow,
+        config.observeChangedIdentities()
+    ) { records, legacy, _, changed -> Triple(records, legacy, changed) }.transformLatest { (records, legacy, changed) ->
         // A record/identity update cancels the previous expiry schedule.
         while (true) {
             val currentTime = now()
@@ -79,15 +80,19 @@ class PlatformDashConnectRepository internal constructor(
             // Another device can extend a key's expiry or add a key on Platform, so the saved expiry is only a
             // hint: before calling a connection expired, read the identity once for every such connection and
             // judge its keys by Platform time, not the device clock.
-            val candidates = byApp.filterValues { expiredCandidate(it) }.mapValues { (_, grants) -> activeRecords(grants) }
+            // A signed request can also disable a key or change its limits, which no grant records.
+            val keysChanged = identityRepository.blockchainIdentity?.uniqueIdString in changed
+            val candidates = byApp.filterValues { expiredCandidate(it) || (keysChanged && savedExpiries(it).isNotEmpty()) }
+                .mapValues { (_, grants) -> activeRecords(grants) }
             val platform = if (candidates.isNotEmpty()) session.platformAuthorization(scope, candidates) else null
             val verifiedExpiries = candidates.mapValues { (app, _) -> platform?.expiries?.get(app) }
             val current = byApp.map { (app, grants) ->
                 val latest = grants.maxBy { it.optLong("updatedAt") }
                 val authenticationExpiries = savedExpiries(grants)
                 val verified = verifiedExpiries[app]
-                val active = authenticationExpiries.any { it > currentTime } ||
-                    (platform != null && verified.orEmpty().any { it > platform.time })
+                val isDisabled = keysChanged && verified != null && verified.isEmpty()
+                val active = !isDisabled && (authenticationExpiries.any { it > currentTime } ||
+                    (platform != null && verified.orEmpty().any { it > platform.time }))
                 val lastExpiry = authenticationExpiries.maxOrNull()
                 val updatedAt = if (!active && lastExpiry != null && lastExpiry <= currentTime) {
                     maxOf(latest.optLong("updatedAt"), lastExpiry)
@@ -98,6 +103,8 @@ class PlatformDashConnectRepository internal constructor(
                 DAppConnection(app, connectionDisplayName(latest.optString("label")), "",
                     when {
                         active -> ConnectionStatus.ACTIVE
+                        // Platform has none of the app's keys enabled, recorded or not.
+                        isDisabled -> ConnectionStatus.DISCONNECTED
                         // Unverified (Platform unreadable): neither live nor expired is established.
                         expiredCandidate(grants) && verified == null -> ConnectionStatus.APPROVED
                         expiredCandidate(grants) -> ConnectionStatus.EXPIRED

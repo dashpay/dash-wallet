@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.ui.more.connections.sign
 
-import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -41,19 +40,23 @@ import java.io.IOException
 class SignRequestProcessorTest {
     private val signer = FakeSigner()
     private val store = FakeStore()
-    private val network = DashConnectNetwork.TESTNET
+    private val history = FakeHistory()
 
     /** A new processor over the same store, as after a restart. */
-    private fun TestScope.processor() = SignRequestProcessor(signer, store, backgroundScopeOf(this))
+    private fun TestScope.processor() = SignRequestProcessor(signer, store, history, backgroundScopeOf(this))
 
     private fun backgroundScopeOf(scope: TestScope) =
         kotlinx.coroutines.CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob())
 
-    private suspend fun SignRequestProcessor.approve(check: suspend () -> Unit = {}, onSigned: () -> Unit = {}) =
-        approve(network, TRANSITION, signer.review(TRANSITION), check, onSigned = onSigned)
+    private suspend fun SignRequestProcessor.approve(
+        check: suspend () -> Unit = {},
+        onSigned: () -> Unit = {},
+        topUp: (suspend () -> Unit)? = null
+    ) =
+        approve(SCOPE, TRANSITION, signer.review(TRANSITION), check, onSigned = onSigned, topUp = topUp)
 
     private suspend fun stored(state: SignRecordState) = store.addIfAbsent(
-        SignRecord(network, transitionHash(TRANSITION), OWNER, TX_ID, SIGNED_BYTES, state, PROCESS, 1)
+        SignRecord(SCOPE, transitionHash(TRANSITION), OWNER, TX_ID, SIGNED_BYTES, state, PROCESS, 1)
     )
 
     @Test
@@ -105,7 +108,7 @@ class SignRequestProcessorTest {
         signer.outcome = { SubmitOutcome.NotSent }
         val first = processor()
         assertEquals(SubmitResult.NotSent, first.approve())
-        val record = first.find(network, TRANSITION)!!
+        val record = first.find(SCOPE, TRANSITION)!!
         assertFalse(first.mayHaveBeenSent(record))
         first.resume(record)
         assertEquals(listOf(false, false), signer.submissions.map { it.second })
@@ -136,7 +139,7 @@ class SignRequestProcessorTest {
     fun `a wallet reset during the signature leaves no record`() = runTest {
         try {
             processor().approve(
-                network,
+                SCOPE,
                 TRANSITION,
                 signer.review(TRANSITION),
                 checkBeforeSigning = {},
@@ -173,7 +176,7 @@ class SignRequestProcessorTest {
         val processor = processor()
         assertEquals(
             SubmitResult.Confirmed(TX_ID, alreadyDone = false),
-            processor.resume(processor.find(network, TRANSITION)!!)
+            processor.resume(processor.find(SCOPE, TRANSITION)!!)
         )
         assertEquals(listOf(SIGNED_BYTES.toList() to true), signer.submissions)
         assertTrue(signer.signedWith.isEmpty())
@@ -185,7 +188,7 @@ class SignRequestProcessorTest {
         val processor = processor()
         assertEquals(
             SubmitResult.Confirmed(TX_ID, alreadyDone = false),
-            processor.resume(processor.find(network, TRANSITION)!!)
+            processor.resume(processor.find(SCOPE, TRANSITION)!!)
         )
         assertEquals(listOf(SIGNED_BYTES.toList() to true), signer.submissions)
         assertTrue(signer.signedWith.isEmpty())
@@ -231,20 +234,118 @@ class SignRequestProcessorTest {
     }
 
     @Test
-    fun `a request refused for good is never signed again, one without credits can be`() = runTest {
+    fun `a request refused for good is never signed again`() = runTest {
         listOf(
-            Triple(SubmitOutcome.Stale, SubmitResult.Stale, 1),
-            Triple(SubmitOutcome.Rejected("no"), SubmitResult.Rejected("no"), 1),
-            Triple(SubmitOutcome.InsufficientCredits, SubmitResult.InsufficientCredits, 2)
-        ).forEach { (outcome, result, signatures) ->
+            SubmitOutcome.Stale to SubmitResult.Stale,
+            SubmitOutcome.Rejected("no") to SubmitResult.Rejected("no")
+        ).forEach { (outcome, result) ->
             store.reset()
             signer.signedWith.clear()
             signer.outcome = { outcome }
             assertEquals(result, processor().approve())
             assertTrue(store.records.isEmpty())
             assertEquals(result, processor().approve())
-            assertEquals(signatures, signer.signedWith.size)
+            assertEquals(1, signer.signedWith.size)
         }
+    }
+
+    @Test
+    fun `a request refused for its balance keeps its bytes and sends the same ones after a top-up`() = runTest {
+        signer.outcome = { SubmitOutcome.InsufficientCredits }
+        val processor = processor()
+        assertEquals(SubmitResult.InsufficientCredits, processor.approve())
+        val record = store.records.single()
+        assertEquals(SignRecordState.LOW_BALANCE, record.state)
+
+        signer.outcome = { SubmitOutcome.Confirmed }
+        var topUps = 0
+        val result = processor.resume(record) {
+            assertEquals(1, signer.submissions.size)
+            topUps++
+        }
+        assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), result)
+        assertEquals(1, topUps)
+        assertEquals(1, signer.signedWith.size)
+        assertEquals(List(2) { SIGNED_BYTES.toList() to false }, signer.submissions)
+    }
+
+    @Test
+    fun `a stored request whose copy may be out is never topped up`() = runTest {
+        listOf(SignRecordState.SIGNED, SignRecordState.SENT).forEach { state ->
+            store.reset()
+            processor().resume(stored(state)) { fail("nothing says that credits are missing") }
+        }
+    }
+
+    @Test
+    fun `a top-up comes once, before the checks, and only for a request that is not signed yet`() = runTest {
+        val steps = mutableListOf<String>()
+        val processor = processor()
+        processor.approve(check = { steps += "check" }, onSigned = { steps += "signed" }, topUp = { steps += "top-up" })
+        processor.approve(topUp = { steps += "top-up" })
+        assertEquals(listOf("top-up", "check", "signed"), steps)
+    }
+
+    @Test
+    fun `nothing is signed when the top-up fails`() = runTest {
+        try {
+            processor().approve(topUp = { throw IllegalStateException("not paid") })
+            fail()
+        } catch (e: IllegalStateException) {
+            assertTrue(signer.signedWith.isEmpty() && store.records.isEmpty())
+        }
+    }
+
+    @Test
+    fun `what a confirmed request moved is added to the history once, and a failure there changes nothing`() = runTest {
+        val processor = processor()
+        processor.approve()
+        processor.approve()
+        assertEquals(listOf(OWNER), history.added.map { it.identityId })
+        assertTrue("the bytes say what was moved", history.added.single().signedBytes.isNotEmpty())
+
+        store.reset()
+        history.error = IOException("disk full")
+        assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor.approve())
+        assertEquals(SignRecordState.CONFIRMED, store.records.single().state)
+    }
+
+    @Test
+    fun `an outcome other than confirmed adds no history`() = runTest {
+        listOf(
+            SubmitOutcome.Pending,
+            SubmitOutcome.NotSent,
+            SubmitOutcome.Stale,
+            SubmitOutcome.InsufficientCredits,
+            SubmitOutcome.Rejected("no")
+        ).forEach { outcome ->
+            store.reset()
+            signer.outcome = { outcome }
+            processor().approve()
+        }
+        assertTrue(history.added.isEmpty())
+    }
+
+    @Test
+    fun `the bytes go out only for the wallet that signed them`() = runTest {
+        processor().approve()
+        assertEquals(listOf(WALLET), signer.submittedFor)
+    }
+
+    @Test
+    fun `work that a closed sheet left running can be waited for`() = runTest {
+        val broadcast = CompletableDeferred<Unit>()
+        signer.onSubmit = { broadcast.await() }
+        val processor = processor()
+        assertNull(processor.running(SCOPE, TRANSITION))
+        val screen = launch { processor.approve() }
+        runCurrent()
+        screen.cancelAndJoin()
+        val running = processor.running(SCOPE, TRANSITION)!!
+        broadcast.complete(Unit)
+        assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), running.await())
+        runCurrent()
+        assertNull(processor.running(SCOPE, TRANSITION))
     }
 
     @Test
@@ -308,8 +409,9 @@ class SignRequestProcessorTest {
     }
 
     @Test
-    fun `records are kept per network`() = runTest {
+    fun `records are kept per wallet and network`() = runTest {
         stored(SignRecordState.CONFIRMED)
-        assertNull(processor().find(DashConnectNetwork.MAINNET, TRANSITION))
+        assertNull(processor().find(SCOPE.copy(chain = "mainnet"), TRANSITION))
+        assertNull(processor().find(SCOPE.copy(walletId = "0c"), TRANSITION))
     }
 }

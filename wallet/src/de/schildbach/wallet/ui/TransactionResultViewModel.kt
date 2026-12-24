@@ -16,6 +16,8 @@
 
 package de.schildbach.wallet.ui
 
+import de.schildbach.wallet.ui.more.connections.sign.isSignedRowId
+import de.schildbach.wallet.ui.more.connections.sign.signedActivityDetail
 import android.content.Intent
 import androidx.lifecycle.*
 import androidx.work.WorkInfo
@@ -212,6 +214,12 @@ class TransactionResultViewModel @Inject constructor(
     fun loadPlatformActivity(rowId: String) {
         if (platformActivityLoad != null) return
         platformActivityLoad = viewModelScope.launch(Dispatchers.IO) {
+            if (isSignedRowId(rowId)) {
+                // The row is all there is of it, and it never changes.
+                val detail = txDisplayCacheDao.getEntriesByIds(listOf(rowId)).singleOrNull()?.let(::signedActivityDetail)
+                if (detail != null) _platformActivityDetail.value = detail else _platformActivityLoadFailed.value = true
+                return@launch
+            }
             platformActivityDetailFeed(
                 shieldedBalanceService,
                 rowId,

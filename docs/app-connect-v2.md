@@ -17,11 +17,12 @@ not a real user's keys or a pinned production app ID.
   as unavailable (`ConnectAvailability`). The SDK must be configured
   for the actual devnet, not merely for testnet coin derivation.
 - Wallet-owned unbound master and HIGH document-signing keys. New identities also
-  include an unbound CRITICAL authentication key. Existing identities without it
-  require a separate signing-key setup action that discloses the Platform-credit
-  network fee. Setup never purchases tokens; purchase terms are refreshed and
-  require a second, separate approval afterward. Background maintenance excludes
-  CRITICAL authentication keys, including when other default keys are missing.
+  include an unbound CRITICAL authentication key. Existing identities without it get it
+  in the background, with any missing transfer or messaging key
+  (`SdkDashPayKeyProvisioning`, `MissingKeys`): it is paid from the identity's credits, only
+  when it has enough, and tried again on the next sync. A token purchase that comes before that
+  still offers its own signing-key setup, which discloses the fee; purchase terms are refreshed
+  and require a second, separate approval afterward.
   Bound, disabled, expiring or foreign CRITICAL keys do not suppress explicit
   provisioning; the pinned SDK checks wallet ownership and these key properties.
 
@@ -236,25 +237,42 @@ browsable link, capped at 28 KiB. Like `connect`, it is available only after the
   checked again right before the signature, together with the wallet lock, the network and the
   active identity, and once more before the signed bytes are stored. It never blocks bytes that are
   already stored. The signature is bound to the SDK's hash of the review the user saw.
-- A request for an identity that is not the active one is refused. The sheet names both identities, by id
-  when Platform didn't give a name, and asks the user to sign in to the app as the active one. The wallet
-  never switches identities for a request.
+- A request must be for the active identity. For another identity of this wallet the sheet offers
+  "Switch to <name>", which changes the identity that signs requests, for this wallet and network, until the
+  user switches again (`ActiveSignerStore`). Payments and the DashPay profile keep using the wallet's own
+  identity: the app has no other notion of an active one. A request for an identity the wallet does not hold
+  shows "This request is for another identity", or, in a wallet without one, just the id it is for.
 - The sheet lists everything the transition does, and what the summary does not cover as decoded
   fields. Approve is enabled once all of it has been on the screen. A transition that cannot be
-  shown in full is refused. A key it disables is named only by id, so its details come from the SDK's
-  store, refreshed once if needed; an unknown key is refused. Text from the request has its control
-  and direction characters escaped.
+  shown in full is refused. A key it disables or changes is named only by id, so its details come from the
+  SDK's store, refreshed once if needed; an unknown key is refused. Text from the request has its control
+  and direction characters escaped. The SDK only names withdrawals, transfers to Platform addresses, shields
+  and key-limit updates, so `TransitionFields` reads their amounts and recipients from the bytes the SDK
+  checked; if it cannot, only the decoded fields are shown.
+- `SignRisk` classifies what the request does. A High or Critical one shows its own warning and always needs
+  the PIN, and anything that touches a MASTER key shows a red one. Approving a request, and connecting an app,
+  asks for the PIN or biometrics as a payment does (`ConnectAuthenticator`). What the request spends and any
+  top-up count as the amount.
+- When the identity cannot pay what the request spends and the estimated fee (`signCost`), the sheet says how
+  much is missing and offers the balances that can pay it (`SignTopUp`). One approval covers the top-up and
+  the request; the request is signed only once the credits have arrived.
+- One DashConnect request is open at a time (`ConnectRequestGate`). Another one is not taken, and the open
+  sheet says so.
 - "Signed by" shows the name as it was registered, which the SDK reads from Platform, and the identity
   id. Without that answer it shows just the id: the wallet's own copy can be the normalized form
   (`dwmc0mpare`) or a contested name the identity does not hold yet.
-- `DashPaySignConfig` keeps one record per network and SHA-256 of the unsigned transition: `SIGNED`
+- `DashPaySignConfig` keeps one record per wallet, network and SHA-256 of the unsigned transition: `SIGNED`
   before anything is sent, `SENT` before the bytes reach the network, `CONFIRMED` once proved. A
   request with a record is never signed again. Opening the link again resubmits a `SENT` record's
   exact bytes, asks for a tap for a `SIGNED` one (which counts as never sent only in the run of the app
-  that wrote it), and reports a `CONFIRMED` one as done. A definite
-  refusal (stale, not enough credits, rejected) removes the record. It is remembered until the app
-  process ends, so a refusal that comes after the sheet was closed is what the link shows next. Only
-  "not enough credits" can be approved again. A wallet reset removes the records and refusals.
+  that wrote it), and reports a `CONFIRMED` one as done. A refusal for
+  the balance keeps the bytes (`LOW_BALANCE`), which can be sent again after a top-up. A definite
+  refusal (stale, rejected) removes the record. It is remembered until the app process ends, so a refusal
+  that comes after the sheet was closed is what the link shows next. A wallet reset removes the records and
+  refusals.
+- Confirmed money gets Home rows (`SignHistory`). Withdrawals to the wallet's own Core address, and top-ups,
+  are internal transfers. After a confirmed key change the identity is read again and connected apps whose
+  key is gone show as disconnected.
 - `cb` is offered only for a request opened as a link, after the result, with
   `ac=ok|pending|declined|stale|unsupported|invalid|failed` as its last query parameter. A scanned
   request never offers it.

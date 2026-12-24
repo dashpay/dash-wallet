@@ -23,6 +23,9 @@ import io.mockk.coVerify
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.dashfoundation.dashsdk.identity.ContractBounds
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
@@ -41,6 +44,7 @@ import org.junit.Test
  * its own key type, and an identity that already holds a pair is never given
  * a second one.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class SdkDashPayKeyProvisioningTest {
 
     private val walletIdHex = "aa".repeat(32)
@@ -95,6 +99,9 @@ class SdkDashPayKeyProvisioningTest {
         }
         coEvery { storeIdentityPrivateKey(walletIdHex, any(), any()) } just Runs
         coEvery { addIdentityKeys(walletIdHex, identityId, any()) } just Runs
+        coEvery { boundWalletIdOrNull() } returns walletIdHex
+        coEvery { refreshIdentity(walletIdHex, identityId) } just Runs
+        coEvery { balanceCredits(identityId) } returns 1_000_000_000L
     }
 
     private fun provisioning(source: DashPayKeyProvisionSource) =
@@ -201,6 +208,86 @@ class SdkDashPayKeyProvisioningTest {
         assertTrue("must be NotBroadcast, got $result", result is SdkWriteResult.NotBroadcast)
         coVerify(exactly = 0) { source.addIdentityKeys(any(), any(), any()) }
         coVerify(exactly = 0) { source.storeIdentityPrivateKey(any(), any(), any()) }
+    }
+
+    // ── missing keys ─────────────────────────────────────────────────────
+
+    private val pair = listOf(OwnKeyRole.ENCRYPTION, OwnKeyRole.DECRYPTION)
+
+    private fun missing(keys: List<PersistedIdentityKey>, own: Set<Int> = keys.map { it.keyId }.toSet()) =
+        missingKeyRoles(snapshot(keys), own)
+
+    @Test
+    fun `an identity lacks each role that no usable key of this wallet fills`() {
+        assertEquals(pair, missing(legacyLayout))
+        val old = legacyLayout.filter { it.keyId in setOf(0, 2) }
+        assertEquals(OwnKeyRole.entries, missing(old))
+        assertEquals("a key of another wallet", listOf(OwnKeyRole.CRITICAL) + pair, missing(legacyLayout, setOf(0, 2, 3)))
+        val limited = legacyLayout.map { if (it.keyId == 1) it.copy(isLimited = true) else it }
+        assertEquals("a session key", listOf(OwnKeyRole.CRITICAL) + pair, missing(limited))
+        val disabled = legacyLayout.map { if (it.keyId == 3) it.copy(disabled = true) else it }
+        assertEquals(listOf(OwnKeyRole.TRANSFER) + pair, missing(disabled))
+        val half = legacyLayout + persisted(4, purpose = KeyPurpose.DECRYPTION, securityLevel = SecurityLevel.MEDIUM)
+        assertTrue("half a pair is left alone", missing(half).isEmpty())
+        assertTrue("unknown keys are no missing keys", missing(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun `every missing key is added in one update at the next free ids`() = runTest {
+        val source = source(legacyLayout.filter { it.keyId in setOf(0, 2) })
+        val added = slot<List<IdentityPubkey>>()
+        coEvery { source.addIdentityKeys(walletIdHex, identityId, capture(added)) } just Runs
+
+        assertEquals(SdkWriteResult.Broadcast(4), provisioning(source).addMissingKeys(identityId))
+
+        assertEquals(listOf(3, 4, 5, 6), added.captured.map { it.keyId })
+        assertEquals(
+            listOf(KeyPurpose.AUTHENTICATION, KeyPurpose.TRANSFER, KeyPurpose.ENCRYPTION, KeyPurpose.DECRYPTION),
+            added.captured.map { it.purpose }
+        )
+        val signing = added.captured.take(2)
+        assertTrue(signing.all { it.securityLevel == SecurityLevel.CRITICAL && it.contractBounds == null })
+        coVerify(exactly = 4) { source.storeIdentityPrivateKey(any(), any(), any()) }
+        coVerify(exactly = 1) { source.refreshIdentity(walletIdHex, identityId) }
+    }
+
+    @Test
+    fun `nothing is added without enough credits, the MASTER key or a missing key`() = runTest {
+        val poor = source(legacyLayout).also { coEvery { it.balanceCredits(identityId) } returns 13_999_999L }
+        val unknown = source(legacyLayout).also { coEvery { it.balanceCredits(identityId) } returns null }
+        val foreign = source(legacyLayout.map { if (it.keyId == 0) it.copy(publicKeyData = ByteArray(33) { 0x7F }) else it })
+        for (source in listOf(poor, unknown, foreign)) {
+            assertTrue(provisioning(source).addMissingKeys(identityId) is SdkWriteResult.NotBroadcast)
+        }
+        val complete = source(
+            legacyLayout + persisted(4, purpose = KeyPurpose.ENCRYPTION, securityLevel = SecurityLevel.MEDIUM)
+        )
+        assertEquals(SdkWriteResult.Broadcast(0), provisioning(complete).addMissingKeys(identityId))
+        for (source in listOf(poor, unknown, foreign, complete)) {
+            coVerify(exactly = 0) { source.addIdentityKeys(any(), any(), any()) }
+            coVerify(exactly = 0) { source.storeIdentityPrivateKey(any(), any(), any()) }
+        }
+    }
+
+    @Test
+    fun `a request that sent nothing is tried again, a finished one only after the keys change`() = runTest {
+        val source = source(legacyLayout).also { coEvery { it.balanceCredits(identityId) } returns 0L }
+        val keys = SdkDashPayKeyProvisioning(source, backgroundScope)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        val id = org.bitcoinj.core.Base58.encode(identityId)
+        suspend fun requests(times: Int) = repeat(times) {
+            keys.request(id)
+            runCurrent()
+        }
+        requests(2)
+        coVerify(exactly = 2) { source.refreshIdentity(any(), any()) }
+        coEvery { source.balanceCredits(identityId) } returns 1_000_000_000L
+        requests(2)
+        coVerify(exactly = 3) { source.refreshIdentity(any(), any()) }
+        coVerify(exactly = 1) { source.addIdentityKeys(any(), any(), any()) }
+        keys.forget(identityId)
+        requests(1)
+        coVerify(exactly = 4) { source.refreshIdentity(any(), any()) }
     }
 
     private fun assertPair(rows: List<IdentityPubkey>, firstKeyId: Int) {

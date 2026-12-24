@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.more.connections.sign
 
 import android.app.Application
+import de.schildbach.wallet.ui.more.connections.IdentityKeyChanges
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -68,7 +69,8 @@ class SdkAppTransitionSignerTest {
     private val transitions = mockk<AppTransitions>()
     private val updates = mockk<IdentityUpdates>()
     private val keys = mockk<PublicKeyDao>()
-    private var held = mapOf("w" to wallet)
+    private val keyChanges = mockk<IdentityKeyChanges>(relaxed = true)
+    private var held = mapOf(WALLET to wallet)
     private val signer = SdkAppTransitionSigner(
         mockk {
             coEvery { ensureStarted() } returns mockk()
@@ -78,7 +80,8 @@ class SdkAppTransitionSignerTest {
                 every { wallets } answers { MutableStateFlow(held) }
             }
             every { databaseOrNull() } returns mockk { every { publicKeyDao() } returns keys }
-        }
+        },
+        keyChanges
     )
 
     private fun reviewed(summary: ParsedStateTransition) = AppTransitionReview(
@@ -87,6 +90,9 @@ class SdkAppTransitionSignerTest {
         AppTransitionSigningKey(3, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1),
         summary
     )
+
+    private fun signedBy(owner: ByteArray, kindName: String, kind: ParsedStateTransitionKind) =
+        ParsedStateTransition(kindName, owner, true, 0, true, SIGNED_BYTES, null, kind)
 
     private fun row(id: Int, level: Int = 0) = PublicKeyEntity(
         keyId = id,
@@ -108,12 +114,25 @@ class SdkAppTransitionSignerTest {
     }
 
     @Test
+    fun `another wallet than the reviewed one signs nothing`() = runTest {
+        coEvery { transitions.review(handle, TRANSITION) } returns reviewed(transfer())
+        val shown = signer.review(TRANSITION)
+        held = mapOf("0c" to wallet)
+        try {
+            signer.sign(TRANSITION, shown)
+            fail()
+        } catch (e: AppTransitionException.WalletChanged) {
+            coVerify(exactly = 0) { transitions.sign(any(), any(), any(), any()) }
+        }
+    }
+
+    @Test
     fun `a disabled key that is not known here is looked up once more`() = runTest {
         val update = ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0))
         coEvery { transitions.review(handle, TRANSITION) } returns reviewed(parsed(update))
         coEvery { updates.refreshIdentity(handle, owner) } returns Unit
         coEvery { keys.getByIdentityId(OWNER) } returnsMany listOf(listOf(row(1)), listOf(row(1), row(0)))
-        assertEquals(SecurityLevel.MASTER, signer.review(TRANSITION).disabledKeys.single().securityLevel)
+        assertEquals(SecurityLevel.MASTER, signer.review(TRANSITION).namedKeys.single().securityLevel)
         coVerify(exactly = 1) { updates.refreshIdentity(handle, owner) }
 
         coEvery { keys.getByIdentityId(OWNER) } returns listOf(row(1))
@@ -150,15 +169,17 @@ class SdkAppTransitionSignerTest {
     fun `the stored bytes and whether they may be out reach the SDK as they are`() = runTest {
         coEvery { transitions.submit(any(), any(), any()) } returns AppTransitionOutcome.Pending
         listOf(false, true).forEach { mayHaveBeenSent ->
-            assertEquals(SubmitOutcome.Pending, signer.submit(SIGNED_BYTES, mayHaveBeenSent))
+            assertEquals(SubmitOutcome.Pending, signer.submit(WALLET, SIGNED_BYTES, mayHaveBeenSent))
             coVerify(exactly = 1) { transitions.submit(handle, refEq(SIGNED_BYTES), mayHaveBeenSent) }
         }
     }
 
     @Test
-    fun `without a wallet nothing is sent`() = runTest {
-        held = emptyMap()
-        assertEquals(SubmitOutcome.NotSent, signer.submit(SIGNED_BYTES, true))
+    fun `without the wallet that signed nothing is sent`() = runTest {
+        for (wallets in listOf(emptyMap(), mapOf("0c" to wallet), mapOf(WALLET to wallet, "0c" to wallet))) {
+            held = wallets
+            assertEquals(SubmitOutcome.NotSent, signer.submit(WALLET, SIGNED_BYTES, true))
+        }
         coVerify(exactly = 0) { transitions.submit(any(), any(), any()) }
     }
 
@@ -168,15 +189,23 @@ class SdkAppTransitionSignerTest {
         mockkObject(StateTransitionParser)
         try {
             every { StateTransitionParser.parse(SIGNED_BYTES) } returns transfer()
-            assertEquals(SubmitOutcome.Confirmed, signer.submit(SIGNED_BYTES, false))
+            assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false))
             coVerify(exactly = 0) { updates.refreshIdentity(any(), any()) }
+            coVerify(exactly = 0) { keyChanges.onKeysChanged(any()) }
 
             every { StateTransitionParser.parse(SIGNED_BYTES) } returns
-                parsed(ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0)))
+                signedBy(owner, "IdentityUpdate", ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0)))
             coEvery { updates.refreshIdentity(handle, owner) } returns Unit andThenThrows
                 IOException() andThenThrows CancellationException()
-            repeat(3) { assertEquals(SubmitOutcome.Confirmed, signer.submit(SIGNED_BYTES, false)) }
+            repeat(3) { assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false)) }
             coVerify(exactly = 3) { updates.refreshIdentity(handle, owner) }
+            coVerify(exactly = 1) { keyChanges.onKeysChanged(owner) }
+
+            every { StateTransitionParser.parse(SIGNED_BYTES) } returns
+                signedBy(owner, "IdentityKeyLimitsUpdate", ParsedStateTransitionKind.Other)
+            coEvery { updates.refreshIdentity(handle, owner) } returns Unit
+            assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false))
+            coVerify(exactly = 2) { keyChanges.onKeysChanged(owner) }
         } finally {
             unmockkObject(StateTransitionParser)
         }

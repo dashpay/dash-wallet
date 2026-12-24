@@ -44,6 +44,7 @@ class ConnectionExpiryTest {
         every { wallet.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
         every { config.observeGrants() } returns records
         every { config.observeConnections() } returns MutableStateFlow(emptyList())
+        every { config.observeChangedIdentities() } returns MutableStateFlow(emptySet())
         coEvery { config.getGrants() } answers { records.value }
         platform.blockTimeSource = { platformTime() }
         scope = AppConnectSession(platform, { wallet.wallet }, { identities.blockchainIdentity?.uniqueIdString }, config).scope()

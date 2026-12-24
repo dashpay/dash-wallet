@@ -31,6 +31,9 @@ interface AppTransitionSigner {
     /** Checks and describes [transition]. Signs and broadcasts nothing. @throws AppTransitionException */
     suspend fun review(transition: ByteArray): TransitionReview
 
+    /** What [transition] says, without the network or any check. Throws when it cannot be decoded. */
+    suspend fun parse(transition: ByteArray): ParsedStateTransition
+
     /**
      * Signs [transition] as [reviewed]. Fails with [AppTransitionException.KeyChanged] when another
      * key would sign, and with [AppTransitionException.Invalid] when [transition] is not what the
@@ -41,20 +44,23 @@ interface AppTransitionSigner {
     /**
      * Broadcasts exactly [signedBytes] and waits for the result. [mayHaveBeenSent] is true when an
      * earlier copy could have reached a node, so a "duplicate" answer proves nothing by itself.
-     * Anything thrown leaves the result unknown: a failure that sent nothing is [SubmitOutcome.NotSent].
+     * Anything thrown leaves the result unknown: a failure that sent nothing is [SubmitOutcome.NotSent],
+     * which includes [walletId] no longer being the bound wallet.
      */
-    suspend fun submit(signedBytes: ByteArray, mayHaveBeenSent: Boolean): SubmitOutcome
+    suspend fun submit(walletId: String, signedBytes: ByteArray, mayHaveBeenSent: Boolean): SubmitOutcome
 }
 
 class TransitionReview(
+    /** The SDK's id of the wallet that holds the key. Nothing is signed or sent with another one. */
+    val walletId: String,
     /** Base58 id of the identity that signs. */
     val identityId: String,
     val transition: ParsedStateTransition,
     /** The SDK's hash of the transition it described. Handed back to sign it, never computed again. */
     val hash: ByteArray,
     val key: ReviewedKey,
-    /** The identity's own keys that [transition] disables, which it names only by id. */
-    val disabledKeys: List<IdentityPubkey> = emptyList()
+    /** The identity's own keys that [transition] disables or changes, which it names only by id. */
+    val namedKeys: List<IdentityPubkey> = emptyList()
 )
 
 data class ReviewedKey(
@@ -91,6 +97,9 @@ sealed class AppTransitionException(message: String, cause: Throwable? = null) :
     class NoEligibleKey(val identityId: String? = null, cause: Throwable? = null) :
         AppTransitionException("No eligible key", cause)
     class KeyChanged(cause: Throwable? = null) : AppTransitionException("The signing key changed", cause)
+
+    /** Another wallet is bound than the one that was reviewed. */
+    class WalletChanged : AppTransitionException("The wallet changed")
 
     /** The key did not sign: its private key is missing, or a prompt was cancelled. */
     class SigningFailed(cause: Throwable? = null) : AppTransitionException("The key did not sign", cause)

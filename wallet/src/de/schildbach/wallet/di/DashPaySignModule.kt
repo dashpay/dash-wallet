@@ -21,10 +21,22 @@ import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import de.schildbach.wallet.service.platform.sdk.MissingKeys
+import de.schildbach.wallet.service.platform.sdk.OwnIdentityWithdrawals
+import de.schildbach.wallet.service.platform.sdk.SdkDashPayKeyProvisioning
+import de.schildbach.wallet.ui.more.connections.WalletDashConnectLinks
+import de.schildbach.wallet.ui.more.connections.sign.ActiveSignerStore
 import de.schildbach.wallet.ui.more.connections.sign.AppTransitionSigner
 import de.schildbach.wallet.ui.more.connections.sign.DashPaySignConfig
+import de.schildbach.wallet.ui.more.connections.sign.HomeSignHistory
 import de.schildbach.wallet.ui.more.connections.sign.SdkAppTransitionSigner
+import de.schildbach.wallet.ui.more.connections.sign.SdkSignWallet
+import de.schildbach.wallet.ui.more.connections.sign.SignHistory
 import de.schildbach.wallet.ui.more.connections.sign.SignRecordStore
+import de.schildbach.wallet.ui.more.connections.sign.SignTopUp
+import de.schildbach.wallet.ui.more.connections.sign.SignWallet
+import de.schildbach.wallet.ui.more.connections.sign.WalletSignTopUp
+import org.dash.wallet.common.services.DashConnectLinks
 import javax.inject.Singleton
 
 /** Bindings for `dashpay://sign` requests. */
@@ -37,4 +49,25 @@ abstract class DashPaySignModule {
 
     @Binds
     abstract fun bindSignRecordStore(store: DashPaySignConfig): SignRecordStore
+
+    @Binds
+    abstract fun bindActiveSignerStore(store: DashPaySignConfig): ActiveSignerStore
+
+    @Binds
+    abstract fun bindOwnIdentityWithdrawals(store: DashPaySignConfig): OwnIdentityWithdrawals
+
+    @Binds
+    abstract fun bindSignWallet(wallet: SdkSignWallet): SignWallet
+
+    @Binds
+    abstract fun bindSignTopUp(topUp: WalletSignTopUp): SignTopUp
+
+    @Binds
+    abstract fun bindSignHistory(history: HomeSignHistory): SignHistory
+
+    @Binds
+    abstract fun bindDashConnectLinks(links: WalletDashConnectLinks): DashConnectLinks
+
+    @Binds
+    abstract fun bindMissingKeys(keys: SdkDashPayKeyProvisioning): MissingKeys
 }

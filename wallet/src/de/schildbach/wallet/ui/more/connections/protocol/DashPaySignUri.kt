@@ -43,23 +43,25 @@ enum class SignStatus(val code: String) {
     FAILED("failed")
 }
 
+/**
+ * The return link [url] with `ac=<status>` added to its query, before any fragment. Everything else stays
+ * byte for byte as the app wrote it, and `ac` comes last because the last one counts.
+ */
+internal fun withCallbackStatus(url: String, status: String): String {
+    val base = url.substringBefore('#')
+    val fragment = url.substring(base.length)
+    val separator = when {
+        '?' !in base -> "?"
+        base.endsWith("?") || base.endsWith("&") -> ""
+        else -> "&"
+    }
+    return "$base${separator}ac=$status$fragment"
+}
+
 /** A validated `cb` return link: an absolute `https` URL whose [host] is the one a browser opens. */
 class ReturnLink private constructor(private val url: String, val host: String) {
 
-    /**
-     * The link with `ac=<status>` added to its query, before any fragment. Everything else stays as
-     * it was, and `ac` comes last because the last one counts.
-     */
-    fun withStatus(status: SignStatus): String {
-        val base = url.substringBefore('#')
-        val fragment = url.substring(base.length)
-        val separator = when {
-            '?' !in base -> "?"
-            base.endsWith("?") || base.endsWith("&") -> ""
-            else -> "&"
-        }
-        return "$base${separator}ac=${status.code}$fragment"
-    }
+    fun withStatus(status: SignStatus): String = withCallbackStatus(url, status.code)
 
     override fun equals(other: Any?): Boolean = other is ReturnLink && other.url == url
     override fun hashCode(): Int = url.hashCode()

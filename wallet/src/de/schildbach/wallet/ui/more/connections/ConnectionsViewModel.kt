@@ -25,10 +25,13 @@ import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.hasInitializedIdentityScope
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest
+import de.schildbach.wallet.ui.more.connections.protocol.withCallbackStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.filterNotNull
@@ -214,7 +217,12 @@ class ConnectionsViewModel @Inject constructor(
 
     init {
         refreshConnections()
+        uiState.map { it.pendingRequest != null }.distinctUntilChanged().onEach { isOpen ->
+            if (isOpen) ConnectRequestGate.open(this) else ConnectRequestGate.close(this)
+        }.launchIn(viewModelScope)
     }
+
+    override fun onCleared() = ConnectRequestGate.close(this)
 
     fun retryConnections() {
         if (_uiState.value.featureUnavailable || identityRetryJob?.isActive == true) return
@@ -307,7 +315,11 @@ class ConnectionsViewModel @Inject constructor(
             _scanOutcome.value = ScanOutcome.NeedsNewerWallet
             return
         }
-        if (operationInProgress || pendingLoginRequest != null) return
+        if (operationInProgress || pendingLoginRequest != null) {
+            ConnectRequestGate.refuse()
+            return
+        }
+        if (!ConnectRequestGate.admits()) return
         operationInProgress = true
         _uiState.update { it.copy(isLoading = true, error = null) }
         viewModelScope.launch {
@@ -569,12 +581,7 @@ class ConnectionsViewModel @Inject constructor(
     private fun offerCallback(request: DashKeyRequest, status: String, openedFromUrl: Boolean) {
         if (!openedFromUrl) return
         request.appConnect?.callback?.let {
-            val uri = android.net.Uri.parse(it.toASCIIString())
-            val builder = uri.buildUpon().clearQuery()
-            uri.queryParameterNames.filter { name -> name != "ac" }.forEach { name ->
-                uri.getQueryParameters(name).forEach { value -> builder.appendQueryParameter(name, value) }
-            }
-            _callbackOffer.value = builder.appendQueryParameter("ac", status).build().toString()
+            _callbackOffer.value = withCallbackStatus(it.toASCIIString(), status)
         }
     }
 

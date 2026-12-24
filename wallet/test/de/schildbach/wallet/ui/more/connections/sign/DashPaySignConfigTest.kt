@@ -19,7 +19,6 @@ package de.schildbach.wallet.ui.more.connections.sign
 
 import android.app.Application
 import android.content.ContextWrapper
-import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -28,9 +27,11 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -46,8 +47,6 @@ class DashPaySignConfigTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
-    private val network = DashConnectNetwork.TESTNET
-
     private fun store(files: File = temporaryFolder.newFolder()) = DashPaySignConfig(
         object : ContextWrapper(RuntimeEnvironment.getApplication()) {
             override fun getApplicationContext() = this
@@ -57,7 +56,7 @@ class DashPaySignConfigTest {
     )
 
     private fun record(id: Int, state: SignRecordState, at: Long = 1) =
-        SignRecord(network, "%064x".format(id), OWNER, TX_ID, SIGNED_BYTES, SignRecordState.SIGNED, PROCESS, at)
+        SignRecord(SCOPE, "%064x".format(id), OWNER, TX_ID, SIGNED_BYTES, SignRecordState.SIGNED, PROCESS, at)
             .with(state, PROCESS, at)
 
     @Test
@@ -65,7 +64,7 @@ class DashPaySignConfigTest {
         val store = store()
         val signed = record(1, SignRecordState.SIGNED)
         store.addIfAbsent(signed)
-        val read = store.find(network, signed.hash)!!
+        val read = store.find(SCOPE, signed.hash)!!
         assertEquals(OWNER, read.identityId)
         assertEquals(TX_ID, read.transactionId)
         assertArrayEquals(SIGNED_BYTES, read.signedBytes)
@@ -73,12 +72,13 @@ class DashPaySignConfigTest {
         assertEquals(PROCESS, read.process)
 
         store.update(read, SignRecordState.SENT, PROCESS, 2)
-        assertEquals(SignRecordState.SENT, store.find(network, signed.hash)!!.state)
+        assertEquals(SignRecordState.SENT, store.find(SCOPE, signed.hash)!!.state)
         store.update(read, SignRecordState.CONFIRMED, PROCESS, 3)
-        assertEquals(0, store.find(network, signed.hash)!!.signedBytes.size)
-        assertNull(store.find(DashConnectNetwork.MAINNET, signed.hash))
+        assertEquals(0, store.find(SCOPE, signed.hash)!!.signedBytes.size)
+        assertNull(store.find(SCOPE.copy(chain = "mainnet"), signed.hash))
+        assertNull(store.find(SCOPE.copy(walletId = "0c"), signed.hash))
         store.refuse(read, SubmitResult.Stale)
-        assertNull(store.find(network, signed.hash))
+        assertNull(store.find(SCOPE, signed.hash))
     }
 
     @Test
@@ -87,18 +87,18 @@ class DashPaySignConfigTest {
         val sent = record(1, SignRecordState.SENT)
         store.addIfAbsent(sent)
         store.refuse(sent, SubmitResult.Stale)
-        assertEquals(SubmitResult.Stale, store.refusal(network, sent.hash)!!.result)
-        assertEquals(OWNER, store.refusal(network, sent.hash)!!.identityId)
-        assertNull(store.refusal(DashConnectNetwork.MAINNET, sent.hash))
+        assertEquals(SubmitResult.Stale, store.refusal(SCOPE, sent.hash)!!.result)
+        assertEquals(OWNER, store.refusal(SCOPE, sent.hash)!!.identityId)
+        assertNull(store.refusal(SCOPE.copy(walletId = "0c"), sent.hash))
         store.addIfAbsent(sent)
-        assertNull(store.refusal(network, sent.hash))
+        assertNull(store.refusal(SCOPE, sent.hash))
 
         store.refuse(sent, SubmitResult.Stale)
         store.addIfAbsent(record(2, SignRecordState.SENT))
         store.onWalletWiped()
         store.refuse(record(2, SignRecordState.SENT), SubmitResult.Stale)
-        assertNull(store.refusal(network, sent.hash))
-        assertNull("an answer that comes after the reset", store.refusal(network, record(2, SignRecordState.SENT).hash))
+        assertNull(store.refusal(SCOPE, sent.hash))
+        assertNull("an answer that comes after the reset", store.refusal(SCOPE, record(2, SignRecordState.SENT).hash))
     }
 
     @Test
@@ -107,10 +107,10 @@ class DashPaySignConfigTest {
         val sent = record(1, SignRecordState.SENT)
         store.addIfAbsent(sent)
         assertEquals(SignRecordState.SENT, store.addIfAbsent(record(1, SignRecordState.SIGNED)).state)
-        assertEquals(SignRecordState.SENT, store.find(network, sent.hash)!!.state)
+        assertEquals(SignRecordState.SENT, store.find(SCOPE, sent.hash)!!.state)
         store.refuse(sent, SubmitResult.Stale)
         assertNull(store.update(sent, SignRecordState.CONFIRMED, PROCESS, 2))
-        assertNull(store.find(network, sent.hash))
+        assertNull(store.find(SCOPE, sent.hash))
     }
 
     @Test
@@ -118,10 +118,10 @@ class DashPaySignConfigTest {
         val store = store()
         store.addIfAbsent(record(0, SignRecordState.SENT, at = 0))
         (1..201).forEach { store.addIfAbsent(record(it, SignRecordState.CONFIRMED, at = it.toLong())) }
-        assertNotNull(store.find(network, "%064x".format(0)))
-        assertNull(store.find(network, "%064x".format(1)))
-        assertNotNull(store.find(network, "%064x".format(2)))
-        assertNotNull(store.find(network, "%064x".format(201)))
+        assertNotNull(store.find(SCOPE, "%064x".format(0)))
+        assertNull(store.find(SCOPE, "%064x".format(1)))
+        assertNotNull(store.find(SCOPE, "%064x".format(2)))
+        assertNotNull(store.find(SCOPE, "%064x".format(201)))
     }
 
     @Test
@@ -131,7 +131,7 @@ class DashPaySignConfigTest {
         listOf<(JSONObject) -> Unit>(
             { it.put("state", "sent") }, { it.remove("state") }, { it.put("bytes", "") }, { it.put("bytes", "%") },
             { it.put("hash", "00") }, { it.put("transaction", "") }, { it.put("identity", "abc") },
-            { it.put("network", "x") }, { it.remove("updatedAt") }, { it.remove("process") }
+            { it.remove("chain") }, { it.remove("wallet") }, { it.remove("updatedAt") }, { it.remove("process") }
         ).forEach { damage -> assertThrows(Exception::class.java) { decodeSignRecord(json().also(damage)) } }
     }
 
@@ -144,18 +144,18 @@ class DashPaySignConfigTest {
             onSubmit = { File(files, "datastore").copyRecursively(File(leftBehind, "datastore")) }
         }
         val scope = CoroutineScope(SupervisorJob())
-        SignRequestProcessor(signer, store(files), scope)
-            .approve(network, TRANSITION, signer.review(TRANSITION), checkBeforeSigning = {})
+        SignRequestProcessor(signer, store(files), FakeHistory(), scope)
+            .approve(SCOPE, TRANSITION, signer.review(TRANSITION), checkBeforeSigning = {})
 
         signer.onSubmit = {}
         signer.outcome = { SubmitOutcome.Confirmed }
-        val reopened = SignRequestProcessor(signer, store(leftBehind), scope)
-        val record = reopened.find(network, TRANSITION)!!
+        val reopened = SignRequestProcessor(signer, store(leftBehind), FakeHistory(), scope)
+        val record = reopened.find(SCOPE, TRANSITION)!!
         assertEquals(SignRecordState.SENT, record.state)
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), reopened.resume(record))
         assertEquals(listOf(SIGNED_BYTES.toList() to false, SIGNED_BYTES.toList() to true), signer.submissions)
         assertEquals(1, signer.signedWith.size)
-        assertEquals(SignRecordState.CONFIRMED, reopened.find(network, TRANSITION)!!.state)
+        assertEquals(SignRecordState.CONFIRMED, reopened.find(SCOPE, TRANSITION)!!.state)
         scope.cancel()
     }
 
@@ -164,7 +164,38 @@ class DashPaySignConfigTest {
         val files = temporaryFolder.newFolder()
         File(files, "datastore").mkdirs()
         File(files, "datastore/${DashPaySignConfig.PREFERENCES_NAME}.preferences_pb").writeBytes(byteArrayOf(-1, -1, 7))
-        assertThrows(Exception::class.java) { runBlocking { store(files).find(network, "%064x".format(1)) } }
+        assertThrows(Exception::class.java) { runBlocking { store(files).find(SCOPE, "%064x".format(1)) } }
+    }
+
+    @Test
+    fun `the identity that signs is kept per wallet and network and goes with a reset`() = runBlocking {
+        val store = store()
+        val other = SCOPE.copy(walletId = "0c")
+        assertNull(store.activeSigner(SCOPE))
+        store.setActiveSigner(SCOPE, OTHER_IDENTITY)
+        assertEquals(OTHER_IDENTITY, store.activeSigner(SCOPE))
+        assertNull(store.activeSigner(other))
+        store.onWalletWiped()
+        assertNull(store.activeSigner(SCOPE))
+    }
+
+    @Test
+    fun `only the addresses of own withdrawals are recognised`() = runBlocking {
+        val store = store()
+        assertFalse(store.includesAny(listOf("yA")))
+        store.add("yA")
+        store.add("yB")
+        store.add("yA")
+        assertTrue(store.includesAny(listOf("yC", "yA")))
+        assertFalse(store.includesAny(listOf("yC")))
+        assertFalse(store.includesAny(emptyList()))
+    }
+
+    @Test
+    fun `only requests without an outcome count as pending`() = runBlocking {
+        val store = store()
+        SignRecordState.entries.forEachIndexed { id, state -> store.addIfAbsent(record(id, state, at = id.toLong())) }
+        assertEquals(listOf(SignRecordState.SENT.ordinal.toLong()), store.pendingSince())
     }
 
     @Test

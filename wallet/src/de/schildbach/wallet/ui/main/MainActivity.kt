@@ -71,6 +71,7 @@ import de.schildbach.wallet.ui.main.MainActivityExt.setupBottomNavigation
 import de.schildbach.wallet.ui.main.MainActivityExt.showFiatCurrencyChangeDetectedDialog
 import de.schildbach.wallet.ui.main.MainActivityExt.showStaleRatesToast
 import de.schildbach.wallet.ui.more.ContactSupportDialogFragment
+import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
 import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import de.schildbach.wallet.ui.util.InputParser
 import de.schildbach.wallet.ui.widget.UpgradeWalletDisclaimerDialog
@@ -561,10 +562,17 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         // invite, its own destination): a destination still waiting for its cold-start retry is
         // dropped, as the retry itself is, so a recreated screen does not reopen it over this.
         pendingDestination = null
-        // Likewise a DashConnect link still waiting for the cutover read.
-        pendingConnect = null
+        // Likewise a DashConnect link still waiting for the cutover read, but only for an intent that opens
+        // something: returning from the launcher must not lose the link without a word.
+        if (asksForSomething(intent)) pendingConnect = null
         handleIntent(intent)
     }
+
+    /** Whether [intent] opens anything, unlike one that only brings the app to the front. */
+    private fun asksForSomething(intent: Intent): Boolean =
+        intent.data != null || (intent.action != Intent.ACTION_MAIN && intent.action != null) ||
+            intent.hasExtra(EXTRA_NAVIGATION_DESTINATION) || intent.hasExtra(EXTRA_INVITE) ||
+            intent.hasExtra(EXTRA_SCANNED_DASH_CONNECT) || intent.hasExtra(EXTRA_RESET_BLOCKCHAIN)
 
     // BIP44 Wallet Upgrade Dialog Dismissed (Ok button pressed)
     override fun onUpgradeConfirmed() {
@@ -638,8 +646,8 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         val pending = PendingConnect(uri, openedFromUrl).also { pendingConnect = it }
         lifecycleScope.launch {
             val enabled = ConnectAvailability.awaitEnabled()
-            // A newer intent (onNewIntent) is what the user asked for last; it owns pendingConnect.
-            if (intent !== getIntent() || pendingConnect !== pending) return@launch
+            // A newer intent (onNewIntent) that opens something is what the user asked for last.
+            if (pendingConnect !== pending) return@launch
             fun refuse() {
                 pendingConnect = null
                 Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
@@ -647,7 +655,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
             if (enabled) {
                 // Cancels this coroutine (LifecycleDestroyedException) if destroyed while waiting.
                 lifecycle.withResumed {
-                    if (intent === getIntent() && pendingConnect === pending) {
+                    if (pendingConnect === pending) {
                         // The gate is read again: it may have closed while this screen was away.
                         if (ConnectAvailability.isEnabled) navigateToConnections(intent, pending) else refuse()
                     }
@@ -667,6 +675,11 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
      * recreated before the retry still opens it.
      */
     private fun navigateToConnections(intent: Intent, pending: PendingConnect, isRetry: Boolean = false) {
+        // The sheet of the request that is open says that this one was not taken.
+        if (!ConnectRequestGate.admits()) {
+            pendingConnect = null
+            return
+        }
         try {
             val navController = findNavController(R.id.nav_host_fragment)
             if (!navController.openSignRequest(pending.uri, pending.openedFromUrl)) {
@@ -684,7 +697,7 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
                 window.decorView.post {
                     // A newer intent (onNewIntent) is what the user asked for last, and it owns
                     // pendingConnect, so this one is dropped.
-                    if (intent === getIntent() && pendingConnect === pending) {
+                    if (pendingConnect === pending) {
                         navigateToConnections(intent, pending, isRetry = true)
                     }
                 }

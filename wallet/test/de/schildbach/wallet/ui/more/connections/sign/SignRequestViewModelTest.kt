@@ -18,32 +18,32 @@
 package de.schildbach.wallet.ui.more.connections.sign
 
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
-import de.schildbach.wallet.database.entity.DashPayProfile
-import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import de.schildbach.wallet.ui.more.connections.protocol.SignStatus
-import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import org.bitcoinj.core.Base58
+import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dashfoundation.dashsdk.identity.ParsedDataContract
+import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
-import org.dashj.platform.dashpay.BlockchainIdentity
-import org.dashj.platform.dpp.document.Document
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,6 +54,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.IOException
+import java.math.BigInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SignRequestViewModelTest {
@@ -64,41 +65,38 @@ class SignRequestViewModelTest {
     private val expiresAt = 2_000_000_000L
     private val link = "dashpay://sign?v=2&n=t&exp=$expiresAt&st=AQID&app=$OTHER_IDENTITY&cb=https%3A%2F%2Fa.example%2F"
 
-    private var activeId: String? = OWNER
+    private val wallet = FakeWallet()
+    private val topUps = FakeTopUp(wallet)
+    private val history = FakeHistory()
+    private val missingKeys = FakeMissingKeys()
+    private val events = mutableListOf<String>()
+    private val analytics = SignAnalytics(
+        mockk {
+            every { logEvent(any(), any()) } answers {
+                val values = secondArg<Map<AnalyticsConstants.Parameter, Any>>().values
+                events += (listOf(firstArg<String>().removePrefix("dashconnect_sign_")) + values).joinToString(" ")
+            }
+        }
+    )
     private var walletNetwork = network
     private var unlocked = true
     private val startedAt = expiresAt * 1000 - 600_000
     private var clockShift = 0L
 
     @Before
-    fun setUp() = Dispatchers.setMain(dispatcher)
+    fun setUp() {
+        Dispatchers.setMain(dispatcher)
+        ConnectRequestGate.resetForTest()
+    }
 
     @After
-    fun tearDown() = Dispatchers.resetMain()
-
-    private val identityReady = MutableStateFlow<Result<Unit>?>(Result.success(Unit))
-    private val identities = mockk<IdentityRepository>().also { repository ->
-        every { repository.initializationResult } returns identityReady
-        every { repository.blockchainIdentity } answers {
-            activeId?.let { id ->
-                mockk<BlockchainIdentity> {
-                    every { uniqueIdString } returns id
-                    every { uniqueIdentifier } returns mockk()
-                }
-            }
-        }
-        coEvery { repository.getUsername() } returns "al1ce"
-        coEvery { repository.getLocalUserProfile() } returns null
+    fun tearDown() {
+        ConnectRequestGate.resetForTest()
+        Dispatchers.resetMain()
     }
-    private val usernames = mockk<SdkUsernameQueries>().also { queries ->
-        coEvery { queries.getDomainDocumentsByOwnerOrNull(OWNER) } answers { registeredNames?.map(::domain) }
-    }
-    private var registeredNames: List<String>? = listOf("bob", "alice")
-
-    private fun domain(label: String): Document = mockk { every { data } returns mapOf("label" to label) }
 
     /** The app's one processor, which outlives every screen. */
-    private val processor = SignRequestProcessor(signer, store, CoroutineScope(dispatcher + SupervisorJob()))
+    private val processor = SignRequestProcessor(signer, store, history, CoroutineScope(dispatcher + SupervisorJob()))
 
     private fun viewModel(uri: String = link, openedFromUrl: Boolean = true) = SignRequestViewModel(
         SavedStateHandle(
@@ -106,8 +104,10 @@ class SignRequestViewModelTest {
         ),
         signer,
         processor,
-        identities,
-        usernames
+        wallet,
+        topUps,
+        analytics,
+        missingKeys
     ).also { viewModel ->
         // The expiry watch waits in virtual time, so the device clock follows it.
         viewModel.clock = { startedAt + clockShift + dispatcher.scheduler.currentTime }
@@ -119,7 +119,7 @@ class SignRequestViewModelTest {
     private fun test(block: suspend kotlinx.coroutines.test.TestScope.() -> Unit) = runTest(dispatcher) { block() }
 
     private fun store(state: SignRecordState) {
-        store.records += SignRecord(network, transitionHash(TRANSITION), OWNER, TX_ID, SIGNED_BYTES, state, PROCESS, 1)
+        store.records += SignRecord(SCOPE, transitionHash(TRANSITION), OWNER, TX_ID, SIGNED_BYTES, state, PROCESS, 1)
     }
 
     /** A request on the sheet that the user has read to its end. */
@@ -155,7 +155,7 @@ class SignRequestViewModelTest {
         val viewModel = reviewing()
         val review = viewModel.state.review!!
         assertEquals(OWNER, review.identityId)
-        assertEquals("alice", review.username)
+        assertEquals("bob", review.username)
         assertEquals(OTHER_IDENTITY, review.claimedAppId)
         assertEquals(10, review.minutesLeft)
         assertEquals("a.example", viewModel.state.returnHost)
@@ -163,29 +163,6 @@ class SignRequestViewModelTest {
         advanceTimeBy(60_001)
         assertEquals(9, viewModel.state.review!!.minutesLeft)
         viewModel.dismiss()
-    }
-
-    @Test
-    fun `the signer's name is the registered one, never its normalized form`() = test {
-        fun shownName(): String? {
-            val viewModel = reviewing()
-            return viewModel.state.review!!.username.also { viewModel.dismiss() }
-        }
-        assertEquals("alice", shownName())
-        registeredNames = emptyList()
-        assertNull(shownName())
-        registeredNames = null
-        assertNull(shownName())
-        coEvery { identities.getLocalUserProfile() } returns DashPayProfile(OTHER_IDENTITY, "olivia")
-        assertNull(shownName())
-        coEvery { identities.getLocalUserProfile() } returns DashPayProfile(OWNER, "alice")
-        assertNull(shownName())
-        registeredNames = listOf("alice")
-        assertEquals("alice", shownName())
-        for (error in listOf(IOException(), CancellationException())) {
-            coEvery { usernames.getDomainDocumentsByOwnerOrNull(any()) } throws error
-            assertNull(shownName())
-        }
     }
 
     @Test
@@ -219,23 +196,63 @@ class SignRequestViewModelTest {
     }
 
     @Test
-    fun `an identity that is not the active one is refused and never switched to`() = test {
-        activeId = OTHER_IDENTITY
-        assertEquals(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, requestedName = "bob"), ended())
-        activeId = null
-        assertEquals(SignEnd.WrongIdentity(OWNER, null, requestedName = "bob"), ended())
+    fun `another identity of this wallet is offered and used only after the user switches`() = test {
+        wallet.held += OTHER_IDENTITY
+        wallet.active = OTHER_IDENTITY
+        val viewModel = viewModel()
+        assertEquals(SignEnd.OtherIdentity(OWNER, "bob"), ended(viewModel))
+        assertEquals(OTHER_IDENTITY, wallet.active)
+        viewModel.switchIdentity()
+        runCurrent()
+        assertEquals(OWNER, wallet.active)
+        assertEquals(listOf(OWNER), missingKeys.requested)
+        assertNotNull(viewModel.state.review)
+        assertNull(viewModel.state.end)
+        viewModel.dismiss()
+        assertEquals("declining does not switch back", OWNER, wallet.active)
+    }
+
+    @Test
+    fun `an identity that cannot be switched to is not used`() = test {
+        wallet.active = OTHER_IDENTITY
+        val viewModel = viewModel()
+        ended(viewModel)
+        wallet.held.clear()
+        viewModel.switchIdentity()
+        runCurrent()
+        assertEquals(SignEnd.Unavailable, viewModel.state.end)
+        assertEquals(OTHER_IDENTITY, wallet.active)
     }
 
     @Test
     fun `a request for an identity the wallet does not hold names both identities`() = test {
         signer.reviewError = AppTransitionException.NotHeld(OTHER_IDENTITY)
-        coEvery { usernames.getDomainDocumentsByOwnerOrNull(OTHER_IDENTITY) } returns listOf(domain("olivia"))
-        assertEquals(SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, "olivia", "alice"), ended())
+        wallet.names[OTHER_IDENTITY] = "olivia"
+        assertEquals(SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, "olivia", "bob"), ended())
         // Without the names the two ids are left.
-        coEvery { usernames.getDomainDocumentsByOwnerOrNull(any()) } throws IOException()
+        wallet.names.clear()
         assertEquals(SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER), ended())
-        activeId = null
+        wallet.active = null
         assertEquals(SignEnd.NotHeld(OTHER_IDENTITY), ended())
+    }
+
+    @Test
+    fun `a missing key is asked for only for the active identity`() = test {
+        signer.reviewError = AppTransitionException.NoEligibleKey(OTHER_IDENTITY)
+        ended()
+        assertTrue(missingKeys.requested.isEmpty())
+        signer.reviewError = AppTransitionException.NoEligibleKey(OWNER)
+        assertEquals(SignEnd.NoEligibleKey, ended())
+        assertEquals(listOf(OWNER), missingKeys.requested)
+    }
+
+    @Test
+    fun `a network without DashConnect refuses, one that does not answer does not`() = test {
+        wallet.available = false
+        assertEquals(SignEnd.Unsupported, ended())
+        assertEquals(0, signer.reviews)
+        wallet.available = null
+        reviewing().dismiss()
     }
 
     @Test
@@ -243,12 +260,13 @@ class SignRequestViewModelTest {
         mapOf(
             AppTransitionException.Unsupported() to SignEnd.Unsupported,
             AppTransitionException.Invalid() to SignEnd.Invalid,
-            AppTransitionException.NotHeld(OWNER) to SignEnd.NotHeld(OWNER),
+            AppTransitionException.NotHeld(OTHER_IDENTITY) to
+                SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, activeName = "bob"),
             AppTransitionException.NoEligibleKey() to SignEnd.NoEligibleKey,
             AppTransitionException.SigningFailed() to SignEnd.SigningFailed,
             AppTransitionException.NoEligibleKey(OWNER) to SignEnd.NoEligibleKey,
             AppTransitionException.NoEligibleKey(OTHER_IDENTITY) to
-                SignEnd.WrongIdentity(OTHER_IDENTITY, OWNER, activeName = "alice"),
+                SignEnd.OtherIdentity(OTHER_IDENTITY),
             AppTransitionException.Unavailable() to SignEnd.Unavailable,
             IllegalStateException() to SignEnd.Unavailable
         ).forEach { (error, end) ->
@@ -303,13 +321,13 @@ class SignRequestViewModelTest {
     @Test
     fun `the checks run again right before the signature`() = test {
         val changes = listOf<Pair<() -> Unit, SignEnd>>(
-            { activeId = OTHER_IDENTITY } to SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, requestedName = "bob"),
+            { wallet.active = OTHER_IDENTITY } to SignEnd.OtherIdentity(OWNER, "bob"),
             { walletNetwork = DashConnectNetwork.MAINNET } to
                 SignEnd.WrongNetwork(network, DashConnectNetwork.MAINNET),
             { clockShift = 700_000 } to SignEnd.Expired
         )
         changes.forEach { (change, end) ->
-            activeId = OWNER
+            wallet.active = OWNER
             walletNetwork = network
             clockShift = 0
             val viewModel = reviewing()
@@ -332,16 +350,231 @@ class SignRequestViewModelTest {
         assertTrue(store.records.isEmpty() && signer.submissions.isEmpty())
     }
 
+    private val lowBalance = BigInteger.valueOf(100_000_000_000)
+
     @Test
-    fun `credits are bought only for the identity that signs`() = test {
-        store(SignRecordState.SENT)
+    fun `an identity that cannot pay is offered a top-up from the balances that can`() = test {
+        wallet.balance = lowBalance
+        val viewModel = reviewing()
+        val review = viewModel.state.review!!
+        val offer = review.topUp!!
+        assertEquals(Dash(8_000), offer.shortfall)
+        assertEquals(SendBalance.CORE, review.source)
+        assertEquals("what it spends and the top-up", 100_000_000 + offer.amount.duffs, review.approval.amount.duffs)
+        viewModel.selectSource(SendBalance.PLATFORM)
+        assertEquals("one that cannot pay cannot be selected", SendBalance.CORE, viewModel.state.review!!.source)
+        viewModel.selectSource(SendBalance.SHIELDED)
+        viewModel.approve { true }
+        assertEquals(SignStep.TOPPING_UP, viewModel.state.step)
+        runCurrent()
+        assertEquals(SignEnd.Confirmed, viewModel.state.end)
+        assertEquals(listOf(SendBalance.SHIELDED to offer.amount), topUps.paid)
+        assertEquals(offer.amount, viewModel.state.toppedUp)
+        assertEquals(1, signer.signedWith.size)
+    }
+
+    @Test
+    fun `without a balance that can pay, a request that is too expensive cannot be approved`() = test {
+        wallet.balance = lowBalance
+        topUps.sources = emptyList()
+        val viewModel = reviewing()
+        assertFalse(viewModel.state.review!!.canApprove)
+        assertNull(viewModel.approval())
+        viewModel.approve { true }
+        runCurrent()
+        assertTrue(topUps.paid.isEmpty() && signer.signedWith.isEmpty())
+        viewModel.dismiss()
+    }
+
+    @Test
+    fun `a balance that is not known is left to the network`() = test {
+        wallet.balance = null
+        val viewModel = reviewing()
+        assertNull(viewModel.state.review!!.topUp)
+        assertTrue(viewModel.state.review!!.canApprove)
+        viewModel.dismiss()
+    }
+
+    @Test
+    fun `nothing is signed when the top-up is not paid, and the user can try again`() = test {
+        wallet.balance = lowBalance
+        topUps.result = TopUpResult.NOT_SENT
+        val viewModel = reviewing()
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignNote.TOP_UP_NOT_SENT, viewModel.state.note)
+        assertEquals(SignStep.REVIEW, viewModel.state.step)
+        assertTrue(signer.signedWith.isEmpty())
+        topUps.result = TopUpResult.ARRIVED
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.Confirmed, viewModel.state.end)
+        assertNull(viewModel.state.note)
+    }
+
+    @Test
+    fun `nothing is signed while the credits have not arrived, and trying again does not pay twice`() = test {
+        wallet.balance = lowBalance
+        topUps.result = TopUpResult.UNKNOWN
+        val viewModel = reviewing()
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.TopUpUnknown, viewModel.state.end)
+        assertTrue(signer.signedWith.isEmpty())
+        wallet.balance = BigInteger.TEN.pow(15)
+        viewModel.retry()
+        runCurrent()
+        assertNull(viewModel.state.review!!.topUp)
+        assertEquals(1, topUps.paid.size)
+        viewModel.dismiss()
+    }
+
+    @Test
+    fun `one approval covers the top-up and the request, which can expire meanwhile`() = test {
+        wallet.balance = lowBalance
+        topUps.onPay = { unlocked = false }
+        val locked = reviewing()
+        locked.approve { unlocked }
+        runCurrent()
+        assertEquals(SignEnd.Confirmed, locked.state.end)
+
+        store.reset()
+        wallet.balance = lowBalance
+        topUps.onPay = { clockShift = 700_000 }
+        val expired = reviewing()
+        expired.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.Expired, expired.state.end)
+        assertEquals("the credits stay on the identity", expired.state.review!!.topUp!!.amount, expired.state.toppedUp)
+        assertEquals(1, signer.signedWith.size)
+    }
+
+    @Test
+    fun `nothing is paid when the wallet locks or the identity changes before the top-up`() = test {
+        wallet.balance = lowBalance
+        val viewModel = reviewing()
+        viewModel.approve { unlocked.also { unlocked = false } }
+        runCurrent()
+        assertEquals(SignStep.REVIEW, viewModel.state.step)
+        wallet.active = OTHER_IDENTITY
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.OtherIdentity(OWNER, "bob"), viewModel.state.end)
+        assertTrue(topUps.paid.isEmpty())
+    }
+
+    @Test
+    fun `a request refused for its balance is sent again, not signed again, after a new top-up`() = test {
         signer.outcome = { SubmitOutcome.InsufficientCredits }
+        val viewModel = reviewing()
+        viewModel.approve { wallet.balance = lowBalance; true }
+        runCurrent()
+        val end = viewModel.state.end as SignEnd.NotEnoughCredits
+        assertEquals(SendBalance.CORE, end.source)
+        assertEquals("https://a.example/?ac=failed", viewModel.returnUrl())
+        assertEquals(SignApproval(end.topUp!!.amount, needsPin = false), viewModel.approval())
+        viewModel.selectSource(SendBalance.SHIELDED)
+
+        signer.outcome = { SubmitOutcome.Confirmed }
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.Confirmed, viewModel.state.end)
+        assertEquals(listOf(SendBalance.SHIELDED to end.topUp!!.amount), topUps.paid)
+        assertEquals(1, signer.signedWith.size)
+        assertEquals(List(2) { SIGNED_BYTES.toList() to false }, signer.submissions)
+    }
+
+    @Test
+    fun `a reopened request without enough credits keeps its bytes and needs no expiry`() = test {
+        store(SignRecordState.LOW_BALANCE)
+        wallet.balance = lowBalance
+        clockShift = 10_000_000
         val viewModel = viewModel()
-        assertEquals(SignEnd.NotEnoughCredits, ended(viewModel))
-        assertTrue(viewModel.canBuyCredits())
-        activeId = OTHER_IDENTITY
-        assertFalse(viewModel.canBuyCredits())
-        assertEquals(SignEnd.WrongIdentity(OWNER, OTHER_IDENTITY, requestedName = "bob"), viewModel.state.end)
+        val end = ended(viewModel) as SignEnd.NotEnoughCredits
+        assertNotNull(end.topUp)
+        assertTrue(signer.submissions.isEmpty())
+
+        topUps.result = TopUpResult.NOT_SENT
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(end, viewModel.state.end)
+        assertEquals(SignNote.TOP_UP_NOT_SENT, viewModel.state.note)
+        assertTrue(signer.submissions.isEmpty())
+
+        viewModel.retry()
+        runCurrent()
+        assertEquals("without a top-up the same bytes go out", SignEnd.Confirmed, viewModel.state.end)
+        assertTrue(signer.signedWith.isEmpty())
+    }
+
+    @Test
+    fun `an ordinary request may use biometrics by its amount, a risky one always needs the PIN`() = test {
+        val ordinary = reviewing()
+        assertEquals(SignApproval(Dash(100_000_000), needsPin = false), ordinary.approval())
+        ordinary.dismiss()
+        assertNull("nothing is left to approve", ordinary.approval())
+        signer.transition = parsed(
+            ParsedStateTransitionKind.DataContractUpdate(ParsedDataContract(ByteArray(32), ByteArray(32), emptyList()))
+        )
+        val risky = reviewing()
+        assertEquals(SignApproval(Dash(0), needsPin = true), risky.approval())
+        risky.dismiss()
+    }
+
+    @Test
+    fun `the people a request names come with what the wallet knows of them`() = test {
+        val recipient = Base58.encode(ByteArray(32) { 2 })
+        wallet.names[recipient] = "carol"
+        wallet.contacts += recipient
+        val viewModel = reviewing()
+        assertEquals(mapOf(recipient to SignPerson("carol", true)), viewModel.state.review!!.people)
+        viewModel.dismiss()
+    }
+
+    @Test
+    fun `the open sheet holds the gate until its view model is cleared`() = test {
+        val store = ViewModelStore()
+        val viewModel = viewModel()
+        store.put("sign", viewModel)
+        assertFalse(ConnectRequestGate.admits())
+        assertTrue(ConnectRequestGate.refused.value)
+        store.clear()
+        assertFalse(ConnectRequestGate.refused.value)
+        assertTrue(ConnectRequestGate.admits())
+    }
+
+    @Test
+    fun `each step is counted once and says nothing about the request`() = test {
+        val approved = reviewing()
+        approved.approve { true }
+        runCurrent()
+        reviewing(viewModel(openedFromUrl = false).also { store.reset() }).dismiss()
+        ended(viewModel("dashpay://sign?v=2"))
+        assertEquals(
+            listOf(
+                "received link", "shown Kind true false", "approved false", "result confirmed",
+                "received scan", "shown Kind true false", "declined",
+                "received link", "refused invalid"
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun `a sheet that opens while the request is still being sent waits for its outcome`() = test {
+        val broadcast = CompletableDeferred<Unit>()
+        signer.onSubmit = { broadcast.await() }
+        val closed = reviewing()
+        closed.approve { true }
+        runCurrent()
+        closed.dismiss()
+        val reopened = viewModel()
+        assertNull(ended(reopened))
+        assertTrue(reopened.state.isResuming)
+        broadcast.complete(Unit)
+        runCurrent()
+        assertEquals(SignEnd.Confirmed, reopened.state.end)
+        assertEquals(1, signer.submissions.size)
     }
 
     @Test
@@ -360,12 +593,13 @@ class SignRequestViewModelTest {
     @Test
     fun `a wallet that locks while the identity loads signs nothing and goes back to the review`() = test {
         val viewModel = reviewing()
-        identityReady.value = null
+        val identity = CompletableDeferred<Unit>()
+        wallet.beforeActive = { identity.await() }
         viewModel.approve { unlocked }
         runCurrent()
         assertEquals(SignStep.SIGNING, viewModel.state.step)
         unlocked = false
-        identityReady.value = Result.success(Unit)
+        identity.complete(Unit)
         runCurrent()
         assertTrue(signer.signedWith.isEmpty())
         assertEquals(SignStep.REVIEW, viewModel.state.step)
@@ -398,7 +632,7 @@ class SignRequestViewModelTest {
         viewModel.approve { true }
         runCurrent()
         val review = viewModel.state.review!!
-        assertTrue(review.keyChanged)
+        assertEquals(SignNote.CHANGED, viewModel.state.note)
         assertEquals(9, review.key.id)
         assertEquals(SignStep.REVIEW, viewModel.state.step)
         signer.signError = null
@@ -453,7 +687,7 @@ class SignRequestViewModelTest {
             Triple(SubmitOutcome.Pending, SignEnd.Pending, SignStatus.PENDING),
             Triple(SubmitOutcome.NotSent, SignEnd.NotSent, SignStatus.FAILED),
             Triple(SubmitOutcome.Stale, SignEnd.Stale, SignStatus.STALE),
-            Triple(SubmitOutcome.InsufficientCredits, SignEnd.NotEnoughCredits, SignStatus.FAILED),
+            Triple(SubmitOutcome.InsufficientCredits, SignEnd.NotEnoughCredits(), SignStatus.FAILED),
             Triple(SubmitOutcome.Rejected("a\u202eb"), SignEnd.Rejected("a\\u{202e}b"), SignStatus.FAILED)
         ).forEach { (outcome, end, status) ->
             store.reset()
@@ -634,25 +868,6 @@ class SignRequestViewModelTest {
             }
             assertEquals(1, signer.signedWith.size)
         }
-    }
-
-    @Test
-    fun `after buying credits the same request can be approved again`() = test {
-        signer.outcome = { SubmitOutcome.InsufficientCredits }
-        reviewing().approve { true }
-        runCurrent()
-        val reopened = viewModel()
-        assertEquals(SignEnd.NotEnoughCredits, ended(reopened))
-        assertTrue(reopened.canBuyCredits())
-        reopened.retry()
-        runCurrent()
-        assertNotNull(reopened.state.review)
-        reopened.onRequestSeen()
-        signer.outcome = { SubmitOutcome.Confirmed }
-        reopened.approve { true }
-        runCurrent()
-        assertEquals(SignEnd.Confirmed, reopened.state.end)
-        assertEquals(SignEnd.AlreadyDone, ended())
     }
 
     @Test
