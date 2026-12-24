@@ -376,7 +376,7 @@ class SignRequestSheetTest {
     /** Without the other warnings, so that the first screen shows the action. */
     private fun plainReview(vararg effects: SignEffect) = review().copy(
         summary = summary(effects.toList()),
-        key = ReviewedKey(1, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1)
+        key = ReviewedKey(1, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL)
     )
 
     private fun plainReview(kind: String) = plainReview(SignEffect.Other(kind))
@@ -392,7 +392,7 @@ class SignRequestSheetTest {
         ),
         identityId = OWNER,
         username = "alice",
-        key = ReviewedKey(0, KeyPurpose.AUTHENTICATION, SecurityLevel.MASTER, KeyType.ECDSA_SECP256K1),
+        key = ReviewedKey(0, KeyPurpose.AUTHENTICATION, SecurityLevel.MASTER),
         claimedAppId = OTHER_IDENTITY,
         expiresAt = 2_000_000_000L,
         minutesLeft = 10,

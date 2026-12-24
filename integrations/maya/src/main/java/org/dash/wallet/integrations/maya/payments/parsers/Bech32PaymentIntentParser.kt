@@ -44,7 +44,7 @@ open class Bech32PaymentIntentParser(
                 val address = validate(input.substring(uriPrefix.length + 1))
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got an invalid uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -58,7 +58,7 @@ open class Bech32PaymentIntentParser(
                 val address = validate(input.substring(currency.length + 1))
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got an invalid uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -84,7 +84,7 @@ open class Bech32PaymentIntentParser(
 
         log.info("cannot classify input of {} characters", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("Unrecognized input"),
             ResourceString(
                 R.string.error,
                 listOf(input)

@@ -538,9 +538,9 @@ private fun planL1TxRowShape(
             isIncoming = true
         )
     } else if (assetLockKind == AssetLockKind.UNSHIELD || assetLockKind == AssetLockKind.IDENTITY_WITHDRAWAL) {
-        // The unshield/withdraw (AssetUnlock) returns pool funds to the
-        // transparent wallet — the SDK records it INCOMING, but it is a
-        // self-move, not an external receive. Relabel it "Unshielded" and
+        // The unshield/withdraw (AssetUnlock) returns pool or identity funds to
+        // the transparent wallet — the SDK records it INCOMING, but it is a
+        // self-move, not an external receive. Title it "Internal Transfer" and
         // mark it NON-incoming so it never triggers the coins-received
         // notification (planL1DisplaySync's notify guard is keyed on
         // isIncoming). Per the product spec the row carries the INTERNAL
@@ -612,8 +612,8 @@ internal val AssetLockKind.isShieldSend: Boolean
     get() = this == AssetLockKind.SHIELD_EXTERNAL || this == AssetLockKind.SHIELD_UNDECIDED
 
 /**
- * The HOME ROW title of an asset-lock kind (dashwallet-ios parity): the two
- * own-pool moves read "Internal Transfer" — their route pill
+ * The HOME ROW title of an asset-lock kind (dashwallet-ios parity): the moves
+ * between the wallet's own balances ([isOwnTransfer]) read "Internal Transfer" — their route pill
  * ([routeLabelRes]) names the direction — a Core → Shielded payment "Sending"
  * until Platform consumed its lock ([lockStatusRaw], [isShieldLockConsumed]) and
  * "Sent" after, every other kind its [assetLockTitleRes]. The detail sheet keeps

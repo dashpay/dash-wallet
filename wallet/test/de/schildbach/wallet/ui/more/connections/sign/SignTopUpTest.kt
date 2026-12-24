@@ -143,21 +143,30 @@ class SignTopUpTest {
     @Test
     fun `credits that arrived meanwhile are not paid again`() = runTest {
         wallet.balance = needed
-        assertEquals(TopUpResult.ARRIVED, pay())
+        assertEquals(TopUpResult.NOT_NEEDED, pay())
         coVerify(exactly = 0) { sends.send(any(), any(), any(), any(), any()) }
     }
 
     @Test
-    fun `an earlier top-up that is finished first counts, and is completed only if it is not enough`() = runTest {
+    fun `an earlier top-up that is finished first counts, and another is paid only once it proved too small`() = runTest {
         val earlier = ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)
         sending(earlier) { wallet.balance = needed }
-        assertEquals(TopUpResult.ARRIVED, pay())
+        assertEquals(TopUpResult.NOT_NEEDED, pay())
 
         wallet.balance = balance
         var sent = 0
-        sending(earlier, ExternalSendResult.Sent(null)) { if (++sent == 2) wallet.balance = needed }
+        sending(earlier, ExternalSendResult.Sent(null)) {
+            wallet.balance = if (++sent == 2) needed else balance + BigInteger.ONE
+        }
         assertEquals(TopUpResult.ARRIVED, pay())
         assertEquals(2, sent)
+
+        wallet.balance = balance
+        sending(earlier)
+        assertEquals("the earlier credits are still on their way", TopUpResult.UNKNOWN, pay())
+        wallet.balance = null
+        sending(earlier)
+        assertEquals("nothing to compare with", TopUpResult.UNKNOWN, pay())
     }
 
     @Test
@@ -169,5 +178,12 @@ class SignTopUpTest {
         sending(ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS))
         pay(SendBalance.PLATFORM)
         assertEquals(1, history.topUps.size)
+        sending(ExternalSendResult.MayHaveGoneThrough) { wallet.balance = needed }
+        assertEquals(TopUpResult.ARRIVED, pay(SendBalance.PLATFORM))
+        assertEquals("its credits are there", 2, history.topUps.size)
+        history.error = java.io.IOException("disk full")
+        wallet.balance = balance
+        sending(ExternalSendResult.Sent(null)) { wallet.balance = needed }
+        assertEquals("the money moved all the same", TopUpResult.ARRIVED, pay(SendBalance.PLATFORM))
     }
 }

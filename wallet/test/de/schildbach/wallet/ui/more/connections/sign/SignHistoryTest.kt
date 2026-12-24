@@ -29,12 +29,15 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkAll
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Base58
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.StateTransitionParser
+import org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet
+import org.dashfoundation.dashsdk.wallet.PlatformWalletManager
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,6 +70,10 @@ class SignHistoryTest {
     private var ownPlatformHash: ByteArray? = null
     private val history = HomeSignHistory(
         service = mockk {
+            coEvery { ensureStarted() } returns mockk()
+            every { walletManagerOrNull() } returns mockk<PlatformWalletManager> {
+                every { wallets } returns MutableStateFlow(mapOf("0b".repeat(32) to mockk<ManagedPlatformWallet>()))
+            }
             coEvery { databaseOrNull() } returns mockk {
                 every { identityDao() } returns mockk {
                     coEvery { getByIdentityId(any()) } answers { mockk { every { walletId } returns ownIdentity } }
@@ -108,10 +115,10 @@ class SignHistoryTest {
         SCOPE.copy(walletId = walletId), "00".repeat(32), OWNER, TX_ID, SIGNED_BYTES, SignRecordState.SENT, PROCESS, 1
     )
 
-    private suspend fun add(transition: ParsedStateTransition) {
+    private suspend fun add(transition: ParsedStateTransition, isKept: Boolean = true) {
         mockkObject(StateTransitionParser)
         every { StateTransitionParser.parse(SIGNED_BYTES) } returns transition
-        history.add(record())
+        history.add(record()) { isKept }
     }
 
     private fun string(id: Int, vararg args: Any) = RuntimeEnvironment.getApplication().getString(id, *args)
@@ -189,6 +196,15 @@ class SignHistoryTest {
     }
 
     @Test
+    fun `nothing is added once the wallet that signed is gone`() = runTest {
+        add(transfer(), isKept = false)
+        coreAccount = 4
+        add(withdrawal(), isKept = false)
+        assertTrue(written.isEmpty())
+        coVerify(exactly = 0) { withdrawals.add(any()) }
+    }
+
+    @Test
     fun `each output to a Platform address has its own row, an own one as an internal transfer`() = runTest {
         ownPlatformHash = ByteArray(20) { 0x44 }
         add(
@@ -205,8 +221,8 @@ class SignHistoryTest {
 
     @Test
     fun `a top-up from Platform is an internal transfer to the identity`() = runTest {
-        history.addTopUp(Dash(60_000))
-        history.addTopUp(Dash(60_000))
+        repeat(2) { history.addTopUp(walletId, Dash(60_000)) }
+        history.addTopUp("0c".repeat(32), Dash(60_000))
         assertEquals("each one is its own", 2, written.map { it.rowId }.toSet().size)
         val row = written.first()
         assertEquals(-60_000L, row.valueSatoshis)

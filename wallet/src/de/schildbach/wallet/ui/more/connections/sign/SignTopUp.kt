@@ -18,11 +18,13 @@
 package de.schildbach.wallet.ui.more.connections.sign
 
 import de.schildbach.wallet.service.platform.sdk.CORE_MIN_IDENTITY_TOP_UP_DUFFS
+import de.schildbach.wallet.service.platform.sdk.CREDITS_PER_DUFF
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.ExternalSendService
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.service.platform.sdk.SendDestination
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -48,6 +50,9 @@ enum class TopUpResult {
     /** The credits are on the identity. */
     ARRIVED,
 
+    /** Nothing was paid now: the identity had enough by then, for instance from an earlier top-up. */
+    NOT_NEEDED,
+
     /** Nothing was spent. */
     NOT_SENT,
 
@@ -56,7 +61,7 @@ enum class TopUpResult {
 }
 
 interface SignTopUp {
-    /** What [identityId] lacks to pay [cost], or null when [balance] covers it. */
+    /** What the identity lacks to pay [cost], or null when [balance] covers it. */
     suspend fun offer(cost: SignCost, balance: BigInteger): TopUpOffer?
 
     /** Pays [amount] in from [source] and waits until [identityId] holds [needed] credits. */
@@ -69,8 +74,6 @@ interface SignTopUp {
     ): TopUpResult
 }
 
-private const val CREDITS_PER_DUFF = 1_000L
-
 /** What Platform keeps of a top-up, and room for a fee above the estimate. */
 private const val MARGIN_CREDITS = 50_000_000L
 private const val FEE_MARGIN_DIVISOR = 5L
@@ -82,8 +85,11 @@ internal fun topUpAmounts(cost: SignCost, balance: BigInteger): Pair<Dash, Dash>
     return Dash(ceilToDuffs(missing)) to Dash(amount)
 }
 
+internal fun creditsOf(amount: Dash): BigInteger =
+    BigInteger.valueOf(amount.duffs) * BigInteger.valueOf(CREDITS_PER_DUFF)
+
 /** Amounts above what a [Dash] holds are more than any balance, so they saturate. */
-private fun ceilToDuffs(credits: BigInteger): Long {
+internal fun ceilToDuffs(credits: BigInteger): Long {
     val perDuff = BigInteger.valueOf(CREDITS_PER_DUFF)
     return ((credits + perDuff - BigInteger.ONE) / perDuff).min(BigInteger.valueOf(Long.MAX_VALUE)).toLong()
 }
@@ -131,28 +137,42 @@ class WalletSignTopUp @Inject constructor(
         needed: BigInteger
     ): TopUpResult {
         val before = wallet.balance(identityId)
-        if (before != null && before >= needed) return TopUpResult.ARRIVED
+        if (before != null && before >= needed) return TopUpResult.NOT_NEEDED
         var result = send(walletId, identityId, source, amount)
         if (result == ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)) {
-            // An earlier top-up was finished instead of this one. It can be enough.
-            if (hasArrived(identityId, needed, polls = 1)) return TopUpResult.ARRIVED
+            // An earlier top-up was finished instead of this one. Whether it is enough shows only once its
+            // credits are there; until then another one could pay twice.
+            val now = (if (before == null) null else awaitBalance(identityId) { it > before }) ?: return TopUpResult.UNKNOWN
+            if (now >= needed) return TopUpResult.NOT_NEEDED
             result = send(walletId, identityId, source, amount)
         }
         log.info("dashpay sign: top-up from {} ended as {}", source, result.javaClass.simpleName)
         if (result is ExternalSendResult.NotSent) return TopUpResult.NOT_SENT
-        if (source == SendBalance.PLATFORM && result is ExternalSendResult.Sent) history.addTopUp(amount)
-        return if (hasArrived(identityId, needed, ARRIVAL_POLLS)) TopUpResult.ARRIVED else TopUpResult.UNKNOWN
+        val hasArrived = awaitBalance(identityId) { it >= needed } != null
+        if (source == SendBalance.PLATFORM && (hasArrived || result is ExternalSendResult.Sent)) {
+            addToHistory(walletId, amount)
+        }
+        return if (hasArrived) TopUpResult.ARRIVED else TopUpResult.UNKNOWN
+    }
+
+    /** The money has moved already, so a row that cannot be written must not end the request. */
+    private suspend fun addToHistory(walletId: String, amount: Dash) = try {
+        history.addTopUp(walletId, amount)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("dashpay sign: could not record the top-up: {}", e.javaClass.simpleName)
     }
 
     private suspend fun send(walletId: String, identityId: String, source: SendBalance, amount: Dash) =
         sends.send(source, SendDestination.Identity(identityId), amount, isMax = false, expectedWalletIdHex = walletId)
 
-    /** The node that answers can be a block behind the one that took the top-up. */
-    private suspend fun hasArrived(identityId: String, needed: BigInteger, polls: Int): Boolean {
-        repeat(polls) { attempt ->
+    /** The first balance that is [enough]. The node that answers can be a block behind the one that took the top-up. */
+    private suspend fun awaitBalance(identityId: String, enough: (BigInteger) -> Boolean): BigInteger? {
+        repeat(ARRIVAL_POLLS) { attempt ->
             if (attempt > 0) delay(ARRIVAL_POLL_MS)
-            wallet.balance(identityId)?.let { if (it >= needed) return true }
+            wallet.balance(identityId)?.takeIf(enough)?.let { return it }
         }
-        return false
+        return null
     }
 }

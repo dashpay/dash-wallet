@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.ui.more.connections.sign
 
+import de.schildbach.wallet.service.platform.sdk.hexOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -48,7 +49,7 @@ class Refusal(val identityId: String, val result: SubmitResult)
 
 /** SHA-256 of an unsigned transition, as hex: the key of its stored record. */
 internal fun transitionHash(transition: ByteArray): String =
-    MessageDigest.getInstance("SHA-256").digest(transition).joinToString("") { "%02x".format(it) }
+    hexOf(MessageDigest.getInstance("SHA-256").digest(transition))
 
 /**
  * Signs, stores and submits an approved request, in that order, and resumes a stored one.
@@ -65,6 +66,7 @@ class SignRequestProcessor @Inject constructor(
     private val signer: AppTransitionSigner,
     private val store: SignRecordStore,
     private val history: SignHistory,
+    private val analytics: SignAnalytics,
     private val applicationScope: CoroutineScope
 ) {
     companion object {
@@ -182,13 +184,14 @@ class SignRequestProcessor @Inject constructor(
             SubmitOutcome.Pending
         }
         log.info("dashpay sign: submission outcome {}", outcome.javaClass.simpleName)
+        analytics.result(outcome)
         return settle(record, mayHaveBeenSent, outcome)
     }
 
     private suspend fun settle(record: SignRecord, mayHaveBeenSent: Boolean, outcome: SubmitOutcome): SubmitResult =
         when (outcome) {
             SubmitOutcome.Confirmed -> {
-                record { history.add(record) }
+                record { history.add(record) { store.find(record.scope, record.hash) != null } }
                 record { store.update(record, SignRecordState.CONFIRMED, process, clock()) }
                 SubmitResult.Confirmed(record.transactionId, alreadyDone = false)
             }

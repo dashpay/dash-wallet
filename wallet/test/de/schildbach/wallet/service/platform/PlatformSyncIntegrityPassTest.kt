@@ -217,14 +217,14 @@ class PlatformSyncIntegrityPassTest {
 
         verify(exactly = 1) { platformRepo.getWalletEncryptionKey() }
         coVerify(exactly = 1) { identityRepository.upgradeIdentity(refEq(key)) }
-        coVerify(exactly = 0) { missingKeys.request(any()) }
+        coVerify(exactly = 0) { missingKeys.requestAll() }
     }
 
     @Test
     fun aPassAfterTheCutover_addsMissingKeysThroughTheSdkOnly() = runBlocking {
         cutoverState = CutoverState.CUT_OVER.name
         withTimeout(30_000) { service().updateContactRequests(initialSync = false) }
-        coVerify(exactly = 1) { missingKeys.request(ownId) }
+        coVerify(exactly = 1) { missingKeys.requestAll() }
         coVerify(exactly = 0) { identityRepository.upgradeIdentity(any()) }
     }
 

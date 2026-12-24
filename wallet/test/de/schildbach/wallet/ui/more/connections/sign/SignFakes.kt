@@ -19,10 +19,12 @@ package de.schildbach.wallet.ui.more.connections.sign
 
 import de.schildbach.wallet.service.platform.sdk.MissingKeys
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import io.mockk.every
+import io.mockk.mockk
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
-import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
@@ -60,7 +62,7 @@ internal fun parsed(
 internal class FakeSigner : AppTransitionSigner {
     var identityId = OWNER
     var transition: ParsedStateTransition = transfer()
-    var key = ReviewedKey(3, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1)
+    var key = ReviewedKey(3, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL)
     var hash = byteArrayOf(7)
     var namedKeys: List<IdentityPubkey> = emptyList()
     var reviewError: Exception? = null
@@ -84,7 +86,7 @@ internal class FakeSigner : AppTransitionSigner {
         return TransitionReview(WALLET, identityId, this.transition, hash, key, namedKeys)
     }
 
-    override suspend fun parse(transition: ByteArray): ParsedStateTransition = this.transition
+    override suspend fun read(transition: ByteArray) = TransitionContent(this.transition, namedKeys)
 
     override suspend fun sign(transition: ByteArray, reviewed: TransitionReview): SignedTransition {
         signError?.let { throw it }
@@ -160,12 +162,13 @@ internal class FakeHistory : SignHistory {
     val topUps = mutableListOf<Dash>()
     var error: Exception? = null
 
-    override suspend fun add(record: SignRecord) {
+    override suspend fun add(record: SignRecord, isKept: suspend () -> Boolean) {
         error?.let { throw it }
-        added += record
+        if (isKept()) added += record
     }
 
-    override suspend fun addTopUp(amount: Dash) {
+    override suspend fun addTopUp(walletId: String, amount: Dash) {
+        error?.let { throw it }
         topUps += amount
     }
 }
@@ -231,4 +234,19 @@ internal class FakeMissingKeys : MissingKeys {
     override suspend fun request(identityIdBase58: String) {
         requested += identityIdBase58
     }
+
+    override suspend fun requestAll() = Unit
+}
+
+/** Collects what is counted as `event value value`. */
+internal class FakeAnalytics {
+    val events = mutableListOf<String>()
+    val sign = SignAnalytics(
+        mockk {
+            every { logEvent(any(), any()) } answers {
+                val values = secondArg<Map<AnalyticsConstants.Parameter, Any>>().values
+                events += (listOf(firstArg<String>().removePrefix("dashconnect_sign_")) + values).joinToString(" ")
+            }
+        }
+    )
 }

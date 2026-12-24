@@ -257,7 +257,7 @@ browsable link, capped at 28 KiB. Like `connect`, it is available only after the
   much is missing and offers the balances that can pay it (`SignTopUp`). One approval covers the top-up and
   the request; the request is signed only once the credits have arrived.
 - One DashConnect request is open at a time (`ConnectRequestGate`). Another one is not taken, and the open
-  sheet says so.
+  sheet says so, or a toast when no sheet is on the screen.
 - "Signed by" shows the name as it was registered, which the SDK reads from Platform, and the identity
   id. Without that answer it shows just the id: the wallet's own copy can be the normalized form
   (`dwmc0mpare`) or a contested name the identity does not hold yet.
@@ -270,7 +270,7 @@ browsable link, capped at 28 KiB. Like `connect`, it is available only after the
   refusal (stale, rejected) removes the record. It is remembered until the app process ends, so a refusal
   that comes after the sheet was closed is what the link shows next. A wallet reset removes the records and
   refusals.
-- Confirmed money gets Home rows (`SignHistory`). Withdrawals to the wallet's own Core address, and top-ups,
+- Confirmed money gets Home rows (`SignHistory`), unless the wallet that signed was reset meanwhile. Withdrawals to the wallet's own Core address, and top-ups,
   are internal transfers. After a confirmed key change the identity is read again and connected apps whose
   key is gone show as disconnected.
 - `cb` is offered only for a request opened as a link, after the result, with

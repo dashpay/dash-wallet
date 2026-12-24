@@ -111,6 +111,22 @@ class ConnectLinkManifestTest {
         assertTrue(matches("dash-st:abc?n=d&v=1").contains("de.schildbach.wallet.ui.main.MainActivity"))
     }
 
+    @Test fun `every dashpay link is an invite, a DashConnect link or one for a newer wallet`() {
+        val main = de.schildbach.wallet.ui.main.MainActivity
+        fun link(value: String) = main.dashConnectLink(Uri.parse(value))
+        assertEquals("dashpay://sign?v=2", link("dashpay://sign?v=2"))
+        assertEquals("dash-key:abc", link("dash-key:abc"))
+        listOf("dashpay:vote", "DASHPAY:vote?v=3").forEach {
+            assertTrue(it, de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.needsNewerWallet(link(it)!!))
+        }
+        listOf("dashpay://invite?du=a", "DASHPAY://Invite?du=a").forEach {
+            assertTrue(it, main.isInviteLink(Uri.parse(it)))
+            assertNull(it, link(it))
+        }
+        assertNull(link("dash:yAddress"))
+        assertNull(main.dashConnectLink(null))
+    }
+
     @Test fun `Android resolves both opaque QR link schemes to exported MainActivity`() {
         val context = RuntimeEnvironment.getApplication()
         listOf("dash-key:abc?n=d&v=2", "dash-st:abc?n=d&v=1").forEach { link ->

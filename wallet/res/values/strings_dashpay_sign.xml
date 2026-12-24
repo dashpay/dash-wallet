@@ -132,7 +132,6 @@
     <string name="dashpay_sign_came_as_scan">A scanned or pasted code</string>
     <string name="dashpay_sign_acts_on">Data contracts it acts on</string>
     <string name="dashpay_sign_signs_as">Signs as</string>
-    <string name="dashpay_sign_identity">Identity</string>
     <string name="dashpay_sign_key">Signing key</string>
     <string name="dashpay_sign_fee_estimate">Estimated fee</string>
     <string name="dashpay_sign_valid_until">Request expires</string>

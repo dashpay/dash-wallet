@@ -19,7 +19,6 @@ package de.schildbach.wallet.ui.more.connections.sign
 
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
-import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 
@@ -31,8 +30,8 @@ interface AppTransitionSigner {
     /** Checks and describes [transition]. Signs and broadcasts nothing. @throws AppTransitionException */
     suspend fun review(transition: ByteArray): TransitionReview
 
-    /** What [transition] says, without the network or any check. Throws when it cannot be decoded. */
-    suspend fun parse(transition: ByteArray): ParsedStateTransition
+    /** What [transition] says, without any check. Throws when it cannot be decoded. */
+    suspend fun read(transition: ByteArray): TransitionContent
 
     /**
      * Signs [transition] as [reviewed]. Fails with [AppTransitionException.KeyChanged] when another
@@ -50,6 +49,12 @@ interface AppTransitionSigner {
     suspend fun submit(walletId: String, signedBytes: ByteArray, mayHaveBeenSent: Boolean): SubmitOutcome
 }
 
+class TransitionContent(
+    val transition: ParsedStateTransition,
+    /** The identity's own keys that [transition] disables or changes, which it names only by id. */
+    val namedKeys: List<IdentityPubkey> = emptyList()
+)
+
 class TransitionReview(
     /** The SDK's id of the wallet that holds the key. Nothing is signed or sent with another one. */
     val walletId: String,
@@ -66,8 +71,7 @@ class TransitionReview(
 data class ReviewedKey(
     val id: Int,
     val purpose: KeyPurpose,
-    val securityLevel: SecurityLevel,
-    val type: KeyType
+    val securityLevel: SecurityLevel
 )
 
 class SignedTransition(val bytes: ByteArray, val transactionId: String)

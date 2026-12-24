@@ -34,6 +34,7 @@ import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.RegistrationKeys
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -100,6 +101,7 @@ class SdkDashPayKeyProvisioningTest {
         coEvery { storeIdentityPrivateKey(walletIdHex, any(), any()) } just Runs
         coEvery { addIdentityKeys(walletIdHex, identityId, any()) } just Runs
         coEvery { boundWalletIdOrNull() } returns walletIdHex
+        coEvery { heldIdentityIds(walletIdHex) } returns listOf(identityId)
         coEvery { refreshIdentity(walletIdHex, identityId) } just Runs
         coEvery { balanceCredits(identityId) } returns 1_000_000_000L
     }
@@ -279,7 +281,9 @@ class SdkDashPayKeyProvisioningTest {
             keys.request(id)
             runCurrent()
         }
-        requests(2)
+        keys.requestAll()
+        runCurrent()
+        requests(1)
         coVerify(exactly = 2) { source.refreshIdentity(any(), any()) }
         coEvery { source.balanceCredits(identityId) } returns 1_000_000_000L
         requests(2)
@@ -288,6 +292,25 @@ class SdkDashPayKeyProvisioningTest {
         keys.forget(identityId)
         requests(1)
         coVerify(exactly = 4) { source.refreshIdentity(any(), any()) }
+    }
+
+    @Test
+    fun `an update that may have landed stops both ways of adding keys`() = runTest {
+        val source = source(legacyLayout)
+        coEvery { source.addIdentityKeys(any(), any(), any()) } throws IllegalStateException("lost")
+        val keys = SdkDashPayKeyProvisioning(source, backgroundScope)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        keys.requestAll()
+        runCurrent()
+        assertFalse(keys.requestProvisioning(walletIdHex, identityId))
+
+        val other = SdkDashPayKeyProvisioning(source, backgroundScope)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        assertTrue(other.requestProvisioning(walletIdHex, identityId))
+        runCurrent()
+        other.requestAll()
+        runCurrent()
+        coVerify(exactly = 2) { source.addIdentityKeys(any(), any(), any()) }
     }
 
     private fun assertPair(rows: List<IdentityPubkey>, firstKeyId: Int) {

@@ -77,7 +77,6 @@ import org.dash.wallet.common.ui.components.Style
 import org.dash.wallet.common.ui.components.SystemMessage
 import org.dash.wallet.common.ui.components.SystemMessageStyle
 import org.dashfoundation.dashsdk.identity.KeyPurpose
-import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 import java.math.BigInteger
 
@@ -184,7 +183,7 @@ private fun ColumnScope.ReviewContent(state: SignRequestUIState, review: SignRev
                 )
             }
         }
-        if (summary.risks.level != SignRiskLevel.NORMAL) {
+        if (summary.isRisky) {
             item { RiskWarning(summary.risks, review.involvesMasterKey) }
         } else if (review.involvesMasterKey) {
             item { MasterKeyWarning() }
@@ -339,7 +338,7 @@ private class EndText(
 
 @Composable
 private fun endText(end: SignEnd): EndText? = when (end) {
-    // Have a layout of their own.
+    // Has a layout of its own.
     is SignEnd.WrongIdentity -> null
     SignEnd.Confirmed -> success(R.string.dashpay_sign_confirmed_title, R.string.dashpay_sign_confirmed_message)
     SignEnd.AlreadyDone ->
@@ -398,7 +397,9 @@ private fun endText(end: SignEnd): EndText? = when (end) {
 }
 
 private val SignEnd.OtherIdentity.shownName: String
-    get() = requestedName?.let(::safeText) ?: truncateMiddle(requestedId)
+    get() = shownName(requestedName, requestedId)
+
+private fun shownName(name: String?, id: String): String = name?.let(::safeText) ?: truncateMiddle(id)
 
 @Composable
 private fun success(@StringRes title: Int, @StringRes message: Int) =
@@ -460,7 +461,7 @@ private fun EndContent(
                     TopUpCard(offer, lowBalance.source, !isResuming, actions.onSelectSource)
                 }
             }
-            if (state.note != null) NoteText(state.note, Modifier.padding(bottom = 12.dp))
+            NoteText(state.note, Modifier.padding(bottom = 12.dp))
         }
         // While a stored request is checked again there is no answer to act on or to report yet.
         val buttons = buildList {
@@ -518,9 +519,7 @@ private fun CenteredText(text: EndText, toppedUp: Dash?, warnsOfReturn: Boolean)
     verticalArrangement = Arrangement.spacedBy(12.dp)
 ) {
     val colors = LocalDashColors.current
-    Box(Modifier.padding(bottom = 8.dp).size(48.dp), contentAlignment = Alignment.Center) {
-        Image(painterResource(text.icon), contentDescription = null, modifier = Modifier.size(48.dp))
-    }
+    Image(painterResource(text.icon), contentDescription = null, modifier = Modifier.padding(bottom = 8.dp).size(48.dp))
     Text(
         text.title,
         style = MyTheme.Typography.HeadlineSmallBold,
@@ -559,8 +558,8 @@ private fun WrongIdentityText(end: SignEnd.WrongIdentity, returnHost: String?) =
     Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 30.dp)
 ) {
     val colors = LocalDashColors.current
-    val requested = end.requestedName?.let(::safeText) ?: truncateMiddle(end.requestedId)
-    val active = end.activeName?.let(::safeText) ?: truncateMiddle(end.activeId)
+    val requested = shownName(end.requestedName, end.requestedId)
+    val active = shownName(end.activeName, end.activeId)
     val message = when {
         returnHost == null -> withBoldNames(
             stringResource(R.string.dashpay_sign_identity_scanned_message),
@@ -623,7 +622,7 @@ private val previewReview = listOf<SignEffect>(
         summary = SignSummary(effects, emptyList(), feeIncreasePercent = 0, cost = signCost(effects, 100, 0)),
         identityId = "2GbdAouQuca93htg2Vd1baGfTvD5rrHYH9grazrk1s65",
         username = "john.doe",
-        key = ReviewedKey(3, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1),
+        key = ReviewedKey(3, KeyPurpose.TRANSFER, SecurityLevel.CRITICAL),
         claimedAppId = "64VKCEsdQnHvaKxVobZ2x4u93JJzuWi1SSDFdsCbVR9s",
         expiresAt = 1_798_761_600,
         minutesLeft = 54,

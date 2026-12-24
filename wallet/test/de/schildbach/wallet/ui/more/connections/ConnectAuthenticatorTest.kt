@@ -72,7 +72,12 @@ class ConnectAuthenticatorTest {
         assertEquals(1, prompts.size)
         assertTrue(authenticator.authenticate(activity, Dash(0), alwaysPin = true))
         assertEquals(listOf(false, true), prompts)
-        ConnectAuthenticator(authentication, config).authenticate(activity, Dash(0))
+        val another = ConnectAuthenticator(authentication, config)
+        another.authenticate(activity, Dash(0))
         assertEquals("another sheet asks again", 3, prompts.size)
+        another.authenticate(activity, Dash(50_000_000))
+        assertEquals("biometrics do not cover an amount above their limit", listOf(false, true, false, true), prompts)
+        another.authenticate(activity, Dash(50_000_000))
+        assertEquals(4, prompts.size)
     }
 }

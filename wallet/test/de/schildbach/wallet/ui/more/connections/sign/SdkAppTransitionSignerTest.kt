@@ -91,7 +91,7 @@ class SdkAppTransitionSignerTest {
         summary
     )
 
-    private fun signedBy(owner: ByteArray, kindName: String, kind: ParsedStateTransitionKind) =
+    private fun ownedBy(owner: ByteArray, kindName: String, kind: ParsedStateTransitionKind) =
         ParsedStateTransition(kindName, owner, true, 0, true, SIGNED_BYTES, null, kind)
 
     private fun row(id: Int, level: Int = 0) = PublicKeyEntity(
@@ -129,7 +129,7 @@ class SdkAppTransitionSignerTest {
     @Test
     fun `a disabled key that is not known here is looked up once more`() = runTest {
         val update = ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0))
-        coEvery { transitions.review(handle, TRANSITION) } returns reviewed(parsed(update))
+        coEvery { transitions.review(handle, TRANSITION) } returns reviewed(ownedBy(owner, "IdentityUpdate", update))
         coEvery { updates.refreshIdentity(handle, owner) } returns Unit
         coEvery { keys.getByIdentityId(OWNER) } returnsMany listOf(listOf(row(1)), listOf(row(1), row(0)))
         assertEquals(SecurityLevel.MASTER, signer.review(TRANSITION).namedKeys.single().securityLevel)
@@ -194,7 +194,7 @@ class SdkAppTransitionSignerTest {
             coVerify(exactly = 0) { keyChanges.onKeysChanged(any()) }
 
             every { StateTransitionParser.parse(SIGNED_BYTES) } returns
-                signedBy(owner, "IdentityUpdate", ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0)))
+                ownedBy(owner, "IdentityUpdate", ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0)))
             coEvery { updates.refreshIdentity(handle, owner) } returns Unit andThenThrows
                 IOException() andThenThrows CancellationException()
             repeat(3) { assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false)) }
@@ -202,7 +202,7 @@ class SdkAppTransitionSignerTest {
             coVerify(exactly = 1) { keyChanges.onKeysChanged(owner) }
 
             every { StateTransitionParser.parse(SIGNED_BYTES) } returns
-                signedBy(owner, "IdentityKeyLimitsUpdate", ParsedStateTransitionKind.Other)
+                ownedBy(owner, "IdentityKeyLimitsUpdate", ParsedStateTransitionKind.Other)
             coEvery { updates.refreshIdentity(handle, owner) } returns Unit
             assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false))
             coVerify(exactly = 2) { keyChanges.onKeysChanged(owner) }

@@ -35,13 +35,16 @@ import org.dash.wallet.common.services.AuthenticationManager
  */
 class ConnectAuthenticator(private val authentication: AuthenticationManager, private val config: Configuration) {
     private var wasAuthenticated = false
+    private var wasPinOnly = false
 
     /** Whether the user may go on. [alwaysPin] asks for the PIN whatever the settings and what came before. */
     suspend fun authenticate(activity: FragmentActivity, amount: Dash, alwaysPin: Boolean = false): Boolean {
-        if (!alwaysPin && wasAuthenticated && !config.spendingConfirmationEnabled) return true
         val pinOnly = alwaysPin || externalSendRequiresPin(amount, config.biometricLimit)
+        val covered = wasAuthenticated && !alwaysPin && (wasPinOnly || !pinOnly)
+        if (covered && !config.spendingConfirmationEnabled) return true
         if (authentication.authenticate(activity, pinOnly) == null) return false
         wasAuthenticated = true
+        wasPinOnly = pinOnly
         return true
     }
 

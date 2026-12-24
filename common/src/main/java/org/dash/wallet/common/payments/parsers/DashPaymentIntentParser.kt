@@ -98,7 +98,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
 
                 return@withContext PaymentIntent.fromPaymentUri(paymentUri)
             } catch (ex: PaymentURI.ParseException) {
-                log.info("got invalid bitcoin uri: '$inputStr'", ex)
+                log.info("got an invalid bitcoin uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -125,7 +125,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
 
         log.info("cannot classify input of {} characters", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("Unrecognized input"),
             ResourceString(
                 R.string.input_parser_cannot_classify,
                 listOf(input)

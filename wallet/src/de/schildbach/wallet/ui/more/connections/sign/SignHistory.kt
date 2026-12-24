@@ -27,7 +27,7 @@ import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
 import de.schildbach.wallet.service.platform.sdk.OwnIdentityWithdrawals
 import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
-import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
+import de.schildbach.wallet.service.platform.sdk.boundWalletIdOrNull
 import de.schildbach.wallet.service.platform.sdk.decodePlatformAddress
 import de.schildbach.wallet.service.platform.sdk.sdkIsOwnCoreAddress
 import de.schildbach.wallet.service.platform.sdk.shortenForRow
@@ -47,17 +47,21 @@ import javax.inject.Inject
 
 /** Puts what a request moved into the Home history, as the wallet's own sends are. */
 interface SignHistory {
-    /** Adds the rows of a confirmed request. Adding the same one again changes nothing. */
-    suspend fun add(record: SignRecord)
+    /**
+     * Adds the rows of a confirmed request, unless its wallet was reset meanwhile ([isKept]). Adding the
+     * same one again changes nothing.
+     */
+    suspend fun add(record: SignRecord, isKept: suspend () -> Boolean)
 
     /** Adds a top-up that has no other trace: one from Core or Shielded gets its row from there. */
-    suspend fun addTopUp(amount: Dash)
+    suspend fun addTopUp(walletId: String, amount: Dash)
 }
 
 private const val ROW_PREFIX = "signed:"
 private const val ROUTE_IDENTITY = "identity"
 private const val ROUTE_PLATFORM = "platform"
 private const val ROUTE_TOP_UP = "topup"
+private const val ROUTE_CORE = "core"
 private const val ROUTE_OTHER = "other"
 
 /** `signed:<route>:<id>:<index>:<recipient>`: the recipient is part of the id, which keeps the detail sheet complete. */
@@ -84,7 +88,7 @@ internal fun signedRow(
     resolve: (Int, String?) -> String
 ): TxDisplayCacheEntry {
     val isOwn = move.route != ROUTE_OTHER
-    val duffs = ceilCreditsToDuffs(move.credits.min(BigInteger.valueOf(Long.MAX_VALUE)).toLong())
+    val duffs = ceilToDuffs(move.credits)
     val contactName = move.contact?.let { it.displayName.ifEmpty { it.username } }
     return TxDisplayCacheEntry(
         rowId = "$ROW_PREFIX${move.route}:$id:$index:${move.recipient}",
@@ -173,20 +177,23 @@ class HomeSignHistory @Inject constructor(
 
     internal var clock: () -> Long = System::currentTimeMillis
 
-    override suspend fun add(record: SignRecord) {
-        val transition = StateTransitionParser.parse(record.signedBytes)
-        val effects = moneyEffects(transition)
-        if (effects.isEmpty()) return
-        val moves = effects.mapNotNull { move(it, record.scope.walletId) }
-        write(moves, record.transactionId, clock())
+    override suspend fun add(record: SignRecord, isKept: suspend () -> Boolean) {
+        val effects = moneyEffects(StateTransitionParser.parse(record.signedBytes))
+        val walletId = record.scope.walletId
+        val moves = effects.map { move(it, walletId) }
+        // Asked last, because naming the recipients can wait for the network.
+        if (!isKept()) return
+        // The payout is a Core transaction of this wallet, which gets the row.
+        moves.filter { it.route == ROUTE_CORE }.forEach { ownWithdrawals.add(it.recipient) }
+        write(moves.filter { it.route != ROUTE_CORE }, record.transactionId)
     }
 
-    override suspend fun addTopUp(amount: Dash) {
-        val credits = BigInteger.valueOf(amount.duffs).multiply(BigInteger.valueOf(1_000))
-        write(listOf(SignedMove(credits, "", ROUTE_TOP_UP)), UUID.randomUUID().toString(), clock())
+    override suspend fun addTopUp(walletId: String, amount: Dash) {
+        if (service.boundWalletIdOrNull() != walletId) return
+        write(listOf(SignedMove(creditsOf(amount), "", ROUTE_TOP_UP)), UUID.randomUUID().toString())
     }
 
-    private suspend fun move(effect: SignEffect, walletId: String): SignedMove? = when (effect) {
+    private suspend fun move(effect: SignEffect, walletId: String): SignedMove = when (effect) {
         is SignEffect.CreditTransfer -> {
             val id = effect.recipientId
             if (isOwnIdentity(id, walletId)) {
@@ -205,20 +212,17 @@ class HomeSignHistory @Inject constructor(
             effect.address,
             if (isOwnPlatformAddress(effect.address, walletId)) ROUTE_PLATFORM else ROUTE_OTHER
         )
-        is SignEffect.Withdrawal -> effect.address?.let { address ->
-            if (isOwnCoreAddress(address, walletId)) {
-                // The payout is a Core transaction of this wallet, which gets the row.
-                ownWithdrawals.add(address)
-                null
-            } else {
-                SignedMove(effect.credits, address, ROUTE_OTHER)
-            }
+        is SignEffect.Withdrawal -> {
+            val address = checkNotNull(effect.address)
+            val route = if (isOwnCoreAddress(address, walletId)) ROUTE_CORE else ROUTE_OTHER
+            SignedMove(effect.credits, address, route)
         }
-        else -> null
+        else -> throw IllegalArgumentException("Moves no money")
     }
 
-    private suspend fun write(moves: List<SignedMove>, id: String, time: Long) {
+    private suspend fun write(moves: List<SignedMove>, id: String) {
         if (moves.isEmpty()) return
+        val time = clock()
         val code = walletUIConfig.getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY)
             ?: Constants.DEFAULT_EXCHANGE_CURRENCY
         val rate = exchangeRates.getExchangeRateForCurrency(code)?.fiat
@@ -252,7 +256,7 @@ class HomeSignHistory @Inject constructor(
 /** The effects that move credits to someone or somewhere; fees, purchases and votes have no row yet. */
 internal fun moneyEffects(transition: ParsedStateTransition): List<SignEffect> = try {
     describe(transition).effects.filter {
-        it is SignEffect.CreditTransfer || it is SignEffect.ToAddress || it is SignEffect.Withdrawal
+        it is SignEffect.CreditTransfer || it is SignEffect.ToAddress || it is SignEffect.Withdrawal && it.address != null
     }
 } catch (e: IncompleteDescriptionException) {
     // Only a request that disables keys is described with more than its own bytes.

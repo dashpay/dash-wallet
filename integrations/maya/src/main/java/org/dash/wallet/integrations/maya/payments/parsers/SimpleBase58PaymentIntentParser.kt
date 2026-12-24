@@ -47,7 +47,7 @@ open class SimpleBase58PaymentIntentParser(
                 val address = input.substring(uriPrefix.length + 1)
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got an invalid uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf(input))
@@ -66,7 +66,7 @@ open class SimpleBase58PaymentIntentParser(
         }
         log.info("cannot classify as $currency address input of {} characters", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("Unrecognized input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

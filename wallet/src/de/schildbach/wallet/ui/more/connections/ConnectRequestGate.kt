@@ -17,23 +17,39 @@
 
 package de.schildbach.wallet.ui.more.connections
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 
 /**
- * One `connect` or `sign` request at a time: while its sheet is open, another one is not taken, and the
- * open sheet says so. One process has one screen for them, so this is process-wide.
+ * One `connect` or `sign` request at a time: while one is open, another one is not taken. The open sheet
+ * says so, or a toast when no sheet is on the screen. One process has one screen for them, so this is
+ * process-wide.
  */
 object ConnectRequestGate {
     private val lock = Any()
     private var holder: Any? = null
     private val _refused = MutableStateFlow(false)
 
-    /** Another request was not taken, and the open sheet has not said so yet. */
+    /** Another request was not taken, and nothing has said so yet. */
     val refused: StateFlow<Boolean> = _refused.asStateFlow()
 
-    /** Whether a new request may be opened. A refused one is announced on the open sheet. */
+    private val sheets = MutableStateFlow(0)
+
+    /** As [refused], while no sheet is there to say it. */
+    val isUnsaid: Flow<Boolean> = combine(_refused, sheets) { refused, sheets -> refused && sheets == 0 }
+
+    internal fun onSheetShown() = sheets.update { it + 1 }
+
+    internal fun onSheetGone() = sheets.update { it - 1 }
+
+    /** Whether a new request may be opened. A refused one is announced. */
     fun admits(): Boolean = synchronized(lock) {
         (holder == null).also { if (!it) _refused.value = true }
     }
@@ -60,5 +76,16 @@ object ConnectRequestGate {
     internal fun resetForTest() = synchronized(lock) {
         holder = null
         _refused.value = false
+        sheets.value = 0
     }
+}
+
+/** For the sheet of an open request: whether it has to say that another one was not taken. */
+@Composable
+internal fun anotherRequestArrived(): Boolean {
+    DisposableEffect(Unit) {
+        ConnectRequestGate.onSheetShown()
+        onDispose { ConnectRequestGate.onSheetGone() }
+    }
+    return ConnectRequestGate.refused.collectAsState().value
 }

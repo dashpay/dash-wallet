@@ -1032,7 +1032,7 @@ class PlatformSynchronizationService @Inject constructor(
     var counterForReport = 0
 
     /** After the cutover the SDK owns the identity's keys. An unreadable state adds none, on either path. */
-    private suspend fun addMissingKeys(identityId: String, encryptionKey: org.bouncycastle.crypto.params.KeyParameter?) {
+    private suspend fun addMissingKeys(encryptionKey: org.bouncycastle.crypto.params.KeyParameter?) {
         val isCutOver = try {
             dashPayConfig.cutoverCommittedOrThrow()
         } catch (e: CancellationException) {
@@ -1041,7 +1041,7 @@ class PlatformSynchronizationService @Inject constructor(
             log.warn("cutover state unreadable; missing identity keys are looked for on the next sync", e)
             return
         }
-        if (isCutOver) missingKeys.get().request(identityId) else identityRepository.upgradeIdentity(encryptionKey)
+        if (isCutOver) missingKeys.get().requestAll() else identityRepository.upgradeIdentity(encryptionKey)
     }
 
     /**
@@ -1358,7 +1358,7 @@ class PlatformSynchronizationService @Inject constructor(
 
                         awaitAll(
                             async {
-                                addMissingKeys(userId, myEncryptionKey)
+                                addMissingKeys(myEncryptionKey)
                             },
                             // fetch updated invitations
                             async {

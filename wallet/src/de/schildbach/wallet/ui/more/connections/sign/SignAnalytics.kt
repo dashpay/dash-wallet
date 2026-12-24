@@ -35,35 +35,36 @@ class SignAnalytics @Inject constructor(private val analytics: AnalyticsService)
         DashConnectSign.SHOWN,
         Parameter.KIND to summary.kindName,
         Parameter.DESCRIBED to summary.decodedFields.isEmpty().toString(),
-        Parameter.HIGH_RISK to (summary.risks.level != SignRiskLevel.NORMAL).toString()
+        Parameter.HIGH_RISK to summary.isRisky.toString()
     )
 
     fun approved(toppedUp: Boolean) = log(DashConnectSign.APPROVED, Parameter.TOPPED_UP to toppedUp.toString())
 
     fun declined() = log(DashConnectSign.DECLINED)
 
-    /** Counts how a request that was approved ended, or why one that was not was refused. */
-    fun ended(end: SignEnd, wasApproved: Boolean) {
-        if (wasApproved) {
-            outcomeOf(end)?.let { log(DashConnectSign.RESULT, Parameter.OUTCOME to it) }
-        } else {
-            refusalOf(end)?.let { log(DashConnectSign.REFUSED, Parameter.REASON to it) }
+    /** What came of sending an approved request, counted where it is known, whether or not a sheet is open. */
+    fun result(outcome: SubmitOutcome) {
+        val word = when (outcome) {
+            SubmitOutcome.Confirmed -> "confirmed"
+            SubmitOutcome.Pending -> "unknown"
+            SubmitOutcome.Stale -> "stale"
+            SubmitOutcome.InsufficientCredits -> "low_balance"
+            is SubmitOutcome.Rejected -> "rejected"
+            // Nothing left the phone, and the user can send it again.
+            SubmitOutcome.NotSent -> return
         }
+        log(DashConnectSign.RESULT, Parameter.OUTCOME to word)
     }
 
-    private fun outcomeOf(end: SignEnd): String? = when (end) {
-        SignEnd.Confirmed, SignEnd.AlreadyDone -> "confirmed"
-        SignEnd.Pending -> "unknown"
-        SignEnd.Stale -> "stale"
-        is SignEnd.Rejected -> "rejected"
-        is SignEnd.NotEnoughCredits -> "low_balance"
-        else -> null
+    /** Why a request was refused before anything was signed. */
+    fun refused(end: SignEnd) {
+        refusalOf(end)?.let { log(DashConnectSign.REFUSED, Parameter.REASON to it) }
     }
 
     private fun refusalOf(end: SignEnd): String? = when (end) {
         SignEnd.Invalid -> "invalid"
         SignEnd.Unsupported -> "unsupported"
-        SignEnd.Stale, SignEnd.Expired, SignEnd.TooFarAhead -> "stale"
+        SignEnd.Expired, SignEnd.TooFarAhead -> "stale"
         is SignEnd.WrongNetwork -> "wrong_network"
         is SignEnd.WrongIdentity, is SignEnd.NotHeld -> "not_held"
         SignEnd.NoEligibleKey -> "no_key"

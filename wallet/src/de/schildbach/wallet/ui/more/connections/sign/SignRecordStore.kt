@@ -139,7 +139,7 @@ class DashPaySignConfig @Inject constructor(
     override suspend fun activeSigner(scope: SignScope): String? =
         JSONObject(getPreservingErrors(ACTIVE_SIGNERS) ?: "{}").optString(scope.key).takeIf { it.isNotEmpty() }
 
-    override suspend fun setActiveSigner(scope: SignScope, identityId: String?) = editPreferences { preferences ->
+    override suspend fun setActiveSigner(scope: SignScope, identityId: String) = editPreferences { preferences ->
         preferences[ACTIVE_SIGNERS] =
             JSONObject(preferences[ACTIVE_SIGNERS] ?: "{}").put(scope.key, identityId).toString()
     }

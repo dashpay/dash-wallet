@@ -26,7 +26,7 @@ import de.schildbach.wallet.service.platform.sdk.DashSdkService
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.boundWalletIdOrNull
 import de.schildbach.wallet.service.platform.sdk.fetchIdentityCreditBalance
-import de.schildbach.wallet.service.platform.sdk.startedWalletManager
+import de.schildbach.wallet.service.platform.sdk.heldIdentityIds
 import de.schildbach.wallet.ui.dashpay.utils.registeredLabel
 import de.schildbach.wallet.ui.more.connections.DashConnectRepository
 import kotlinx.coroutines.async
@@ -73,7 +73,7 @@ interface SignWallet {
 /** Which identity the user switched to, for each wallet and network. */
 interface ActiveSignerStore {
     suspend fun activeSigner(scope: SignScope): String?
-    suspend fun setActiveSigner(scope: SignScope, identityId: String?)
+    suspend fun setActiveSigner(scope: SignScope, identityId: String)
 }
 
 class SdkSignWallet @Inject constructor(
@@ -118,10 +118,8 @@ class SdkSignWallet @Inject constructor(
     }
 
     /** The identities the wallet can sign for, in the order of their index. */
-    private suspend fun heldIdentities(walletId: String): List<String> {
-        val wallet = checkNotNull(service.startedWalletManager().wallets.value[walletId]) { "SDK wallet not loaded" }
-        return wallet.inMemoryIdentityStates().filter { !it.watched }.map { Base58.encode(it.identityId) }
-    }
+    private suspend fun heldIdentities(walletId: String): List<String> =
+        service.heldIdentityIds(walletId).map(Base58::encode)
 
     /**
      * From Platform: the wallet may know only the normalized form (dwmc0mpare), or a contested name the

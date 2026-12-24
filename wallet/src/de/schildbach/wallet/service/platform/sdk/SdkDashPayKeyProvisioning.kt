@@ -228,6 +228,8 @@ internal interface DashPayKeyProvisionSource {
     /** Reads the identity from Platform into the SDK's store, so that [identityKeySnapshot] is current. */
     suspend fun refreshIdentity(walletIdHex: String, identityId: ByteArray)
 
+    suspend fun heldIdentityIds(walletIdHex: String): List<ByteArray>
+
     /** The identity's credits, or null when unknown. */
     suspend fun balanceCredits(identityId: ByteArray): Long?
 }
@@ -313,6 +315,8 @@ internal class DashSdkDashPayKeyProvisionSource(
 
     override suspend fun refreshIdentity(walletIdHex: String, identityId: ByteArray) =
         manager().identityUpdates.refreshIdentity(wallet(walletIdHex).handle, identityId)
+
+    override suspend fun heldIdentityIds(walletIdHex: String): List<ByteArray> = service.heldIdentityIds(walletIdHex)
 
     override suspend fun balanceCredits(identityId: ByteArray): Long? =
         fetchIdentityCreditBalance(service, org.bitcoinj.core.Base58.encode(identityId))
@@ -488,15 +492,24 @@ class SdkDashPayKeyProvisioning internal constructor(
     /** Identities that lack no key, or whose last update may have landed: not looked at again in this process. */
     private val completeKeys = HashSet<String>()
 
-    override suspend fun request(identityIdBase58: String) {
-        val identityId = org.bitcoinj.core.Base58.decode(identityIdBase58)
+    override suspend fun request(identityIdBase58: String) =
+        request(org.bitcoinj.core.Base58.decode(identityIdBase58))
+
+    override suspend fun requestAll() {
+        val walletIdHex = source.boundWalletIdOrNull() ?: return
+        source.heldIdentityIds(walletIdHex).forEach { request(it) }
+    }
+
+    private suspend fun request(identityId: ByteArray) {
         launchOnce(
             identityId,
-            isDone = { it in completeKeys },
+            // An update of the other kind that may have landed blocks this one too: both use the next key id.
+            isDone = { it in completeKeys || outcomes[it] is Memo.Blocked },
             run = { addMissingKeys(identityId) },
             record = { key, result ->
                 // A failure that sent nothing is tried again on the next sync.
                 if (result !is SdkWriteResult.NotBroadcast) lock.withLock { completeKeys += key }
+                if (result is SdkWriteResult.Ambiguous) recordOutcome(key, result)
             }
         )
     }
@@ -551,14 +564,24 @@ class SdkDashPayKeyProvisioning internal constructor(
     private suspend fun isDerivedHere(walletIdHex: String, identityIndex: Int, key: PersistedIdentityKey): Boolean {
         val keyType = key.keyType ?: return false
         return try {
-            val (privateKey, publicKey) = source.deriveIdentityKeyPair(walletIdHex, keyType, identityIndex, key.keyId)
-            privateKey.fill(0)
-            publicKey.contentEquals(key.publicKeyData)
+            reproduces(walletIdHex, identityIndex, keyType, key.keyId, key.publicKeyData)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             false
         }
+    }
+
+    private suspend fun reproduces(
+        walletIdHex: String,
+        identityIndex: Int,
+        keyType: KeyType,
+        keyId: Int,
+        expected: ByteArray
+    ): Boolean {
+        val (privateKey, publicKey) = source.deriveIdentityKeyPair(walletIdHex, keyType, identityIndex, keyId)
+        privateKey.fill(0)
+        return publicKey.contentEquals(expected)
     }
 
     /** Runs [run] for [identityId] on the application scope, one run of any kind at a time for each identity. */
@@ -665,14 +688,7 @@ class SdkDashPayKeyProvisioning internal constructor(
         // unusable keys on chain — abort without submitting.
         for (row in ownRows) {
             val reproduced = try {
-                val (privateKey, publicKey) = source.deriveIdentityKeyPair(
-                    walletIdHex,
-                    row.keyType,
-                    existing.identityIndex,
-                    row.keyId
-                )
-                privateKey.fill(0)
-                publicKey.contentEquals(row.pubkeyBytes)
+                reproduces(walletIdHex, existing.identityIndex, row.keyType, row.keyId, row.pubkeyBytes)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 return notBroadcast(idHex, "existing key #${row.keyId} could not be re-derived", t)
@@ -742,7 +758,7 @@ class SdkDashPayKeyProvisioning internal constructor(
         // WIPE FENCE: the persist AND the transition run under one permit,
         // so a Reset Wallet either refuses them or waits for them before
         // it verifies/erases the SDK secrets store.
-        if (!secretWriteFence.tryAcquire("DashPay key provisioning")) {
+        if (!secretWriteFence.tryAcquire("identity key update")) {
             return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
         }
         try {
@@ -753,7 +769,7 @@ class SdkDashPayKeyProvisioning internal constructor(
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 // Nothing was submitted — provably pre-broadcast, retry-safe.
-                return notBroadcast(idHex, "DashPay key persist failed", t)
+                return notBroadcast(idHex, "key persist failed", t)
             }
             if (secretWriteFence.isRaised) return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
 
@@ -772,15 +788,15 @@ class SdkDashPayKeyProvisioning internal constructor(
                 when (val classified = classifyBroadcastFailure(t)) {
                     is SdkWriteResult.NotBroadcast -> {
                         log.warn(
-                            "DashPay key provisioning for {}… rejected pre-broadcast; contact requests " +
-                                "keep using the dashj fallback",
-                            idHex.take(8), t
+                            "identity key update for {}… rejected pre-broadcast",
+                            idHex.take(8),
+                            t
                         )
                         classified
                     }
                     else -> {
                         log.error(
-                            "DashPay key provisioning for {}… outcome unconfirmed — the IdentityUpdate MAY " +
+                            "identity key update for {}… outcome unconfirmed — the IdentityUpdate MAY " +
                                 "be on chain; NOT re-submitting this process (a duplicate key id would be " +
                                 "rejected after paying the fee)",
                             idHex.take(8), t
@@ -795,7 +811,7 @@ class SdkDashPayKeyProvisioning internal constructor(
     }
 
     private fun notBroadcast(idHex: String, reason: String, cause: Throwable?): SdkWriteResult.NotBroadcast {
-        log.info("DashPay key provisioning for {}… not attempted ({})", idHex.take(8), reason, cause)
+        log.info("identity key update for {}… not attempted ({})", idHex.take(8), reason, cause)
         return SdkWriteResult.NotBroadcast(reason, cause)
     }
 

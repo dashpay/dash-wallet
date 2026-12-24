@@ -60,11 +60,9 @@ class TransitionFieldsTest {
     fun `withdrawals say how much goes where`() {
         val p2pkh = read<TransitionFields.Withdrawal>(toP2pkh)
         assertEquals(BigInteger.valueOf(1_000_000_000), p2pkh.credits)
-        assertEquals(1L, p2pkh.coreFeePerByte)
         assertEquals(25, p2pkh.outputScript!!.size)
         val p2sh = read<TransitionFields.Withdrawal>(toP2sh)
         assertEquals(BigInteger.valueOf(190_000), p2sh.credits)
-        assertEquals(300L, p2sh.coreFeePerByte)
         assertNull(read<TransitionFields.Withdrawal>(toMasternodeAddress).outputScript)
 
         val shown = effects(toP2pkh, "IdentityCreditWithdrawal").single() as SignEffect.Withdrawal

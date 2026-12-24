@@ -505,6 +505,12 @@ internal suspend fun DashSdkService.startedWalletManager(): org.dashfoundation.d
 }
 
 /** The SDK wallet bound now: the single loaded one, null when none (or not exactly one) is. */
+/** The identities the wallet [walletIdHex] can sign for, in the order of their index. */
+internal suspend fun DashSdkService.heldIdentityIds(walletIdHex: String): List<ByteArray> {
+    val wallet = checkNotNull(startedWalletManager().wallets.value[walletIdHex]) { "SDK wallet not loaded" }
+    return wallet.inMemoryIdentityStates().filter { !it.watched }.map { it.identityId }
+}
+
 internal suspend fun DashSdkService.boundWalletIdOrNull(): String? =
     startedWalletManager().wallets.value.keys.singleOrNull()
 

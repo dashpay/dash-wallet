@@ -49,6 +49,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.more.connections.ConnectAuthenticator
 import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
+import de.schildbach.wallet.ui.more.connections.anotherRequestArrived
 import de.schildbach.wallet.ui.more.connections.awaitUnlockedConnectionDialog
 import de.schildbach.wallet.ui.more.connections.connectionCallbackDialog
 import de.schildbach.wallet.ui.more.connections.protocol.DashPaySignUri
@@ -66,8 +67,8 @@ import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import javax.inject.Inject
 
 /**
- * Opens [input] in the sign screen when it is a `dashpay://sign` request, unless another request is open,
- * whose sheet then says so. False for any other code, which the caller handles as before.
+ * Opens [input] in the sign screen when it is a `dashpay://sign` request, unless another request is open
+ * ([ConnectRequestGate]). False for any other code, which the caller handles as before.
  */
 fun NavController.openSignRequest(input: String, openedFromUrl: Boolean = false): Boolean {
     if (!DashPaySignUri.isSignUri(input.trim())) return false
@@ -117,19 +118,6 @@ class SignRequestFragment : Fragment() {
                         }
                         dialog() == null && !childFragmentManager.isStateSaved ->
                             SignRequestDialog().showNow(childFragmentManager, DIALOG)
-                    }
-                }
-            }
-        }
-        viewLifecycleOwner.lifecycleScope.launch {
-            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                // The sheet says it while it is there; the question about returning has no room for it.
-                combine(viewModel.uiState, ConnectRequestGate.refused) { state, refused ->
-                    refused && state.declinedReturnUrl != null
-                }.collect { isUnsaid ->
-                    if (isUnsaid && isUnlocked) {
-                        Toast.makeText(requireContext(), R.string.dash_connect_another_request, Toast.LENGTH_LONG).show()
-                        ConnectRequestGate.onRefusalShown()
                     }
                 }
             }
@@ -213,7 +201,7 @@ class SignRequestDialog : OffsetDialogFragment(R.layout.dialog_compose_container
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val state by viewModel.uiState.collectAsState()
-                val anotherArrived by ConnectRequestGate.refused.collectAsState()
+                val anotherArrived = anotherRequestArrived()
                 LaunchedEffect(state.canClose) {
                     isCancelable = state.canClose
                     closeButton?.isEnabled = state.canClose

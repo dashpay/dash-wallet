@@ -74,6 +74,7 @@ import kotlinx.coroutines.launch
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import de.schildbach.wallet.ui.more.connections.AppCapability
 import de.schildbach.wallet.ui.more.connections.AppCapabilityKind
+import de.schildbach.wallet.ui.more.connections.anotherRequestArrived
 import de.schildbach.wallet.ui.more.connections.ConnectAuthenticator
 import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
 import de.schildbach.wallet.ui.more.connections.ConnectionRequest
@@ -156,8 +157,9 @@ class ApproveConnectionDialog : OffsetDialogFragment(R.layout.dialog_compose_con
 
     /** A connection counts as a payment below the biometric limit: its funding limit spends nothing yet. */
     private fun approve() {
-        if (authentication?.isActive == true) return
         val request = viewModel.uiState.value.pendingRequest ?: return
+        // A dismissed biometric error never answers, so a new tap replaces the previous prompt.
+        authentication?.cancel()
         authentication = viewLifecycleOwner.lifecycleScope.launch {
             if (!authenticator.authenticate(requireActivity(), Dash.ZERO)) return@launch
             // What was authenticated is what is approved: the terms can change behind the prompt.
@@ -211,7 +213,7 @@ class ApproveConnectionDialog : OffsetDialogFragment(R.layout.dialog_compose_con
         }
 
         uiState.pendingRequest?.let { request ->
-            val anotherArrived by ConnectRequestGate.refused.collectAsState()
+            val anotherArrived = anotherRequestArrived()
             ApproveConnectionContent(
                 request = request,
                 modifier = modifier,

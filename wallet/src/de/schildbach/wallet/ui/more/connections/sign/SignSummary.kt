@@ -22,6 +22,7 @@ import de.schildbach.wallet.service.platform.sdk.Bech32m
 import de.schildbach.wallet.service.platform.sdk.PLATFORM_P2PKH_TYPE_BYTE
 import de.schildbach.wallet.service.platform.sdk.PLATFORM_P2SH_TYPE_BYTE
 import de.schildbach.wallet.service.platform.sdk.decodeCoreScriptAddress
+import de.schildbach.wallet.service.platform.sdk.hexOf
 import de.schildbach.wallet.service.platform.sdk.platformHrp
 import org.bitcoinj.core.Base58
 import org.bitcoinj.core.NetworkParameters
@@ -31,6 +32,7 @@ import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
 import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.ParsedBatchedTransition
+import org.dashfoundation.dashsdk.identity.ParsedDataContract
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
@@ -132,6 +134,9 @@ data class SignSummary(
 ) {
     val risks: List<SignRisk> = effects.mapNotNull(::riskOf).distinct()
 
+    /** Gets its own warning and always needs the PIN. */
+    val isRisky: Boolean get() = risks.level != SignRiskLevel.NORMAL
+
     /** A MASTER key is added or disabled; whoever holds one controls the identity. */
     val changesMasterKey: Boolean =
         SignRisk.ADDS_MASTER_KEY in risks || SignRisk.DISABLES_MASTER_KEY in risks
@@ -178,20 +183,8 @@ internal fun describe(
                 SignEffect.KeyDisabled(details(key))
             }
         is ParsedStateTransitionKind.Batch -> kind.transitions.map(::batched)
-        is ParsedStateTransitionKind.DataContractCreate -> listOf(
-            SignEffect.Contract(
-                true,
-                Base58.encode(kind.contract.contractId),
-                kind.contract.documentTypeNames.map(::safeText)
-            )
-        )
-        is ParsedStateTransitionKind.DataContractUpdate -> listOf(
-            SignEffect.Contract(
-                false,
-                Base58.encode(kind.contract.contractId),
-                kind.contract.documentTypeNames.map(::safeText)
-            )
-        )
+        is ParsedStateTransitionKind.DataContractCreate -> listOf(contract(true, kind.contract))
+        is ParsedStateTransitionKind.DataContractUpdate -> listOf(contract(false, kind.contract))
         ParsedStateTransitionKind.Other -> fieldEffects(transition, namedKeys, network)
             ?: listOf(SignEffect.Other(safeText(transition.kindName)))
     }
@@ -265,7 +258,7 @@ private fun details(key: IdentityPubkey) = KeyDetails(
     purpose = key.purpose,
     securityLevel = key.securityLevel,
     type = key.keyType,
-    data = key.pubkeyBytes.joinToString("") { "%02x".format(it) },
+    data = hexOf(key.pubkeyBytes),
     bounds = when (val bounds = key.contractBounds) {
         null -> null
         is ContractBounds.SingleContract -> KeyBounds.Contract(Base58.encode(bounds.contractId))
@@ -276,6 +269,12 @@ private fun details(key: IdentityPubkey) = KeyDetails(
     budgetCredits = key.totalBudget?.let { credits(it.toULong()) },
     expiresAt = key.expiresAt,
     readOnly = key.readOnly
+)
+
+private fun contract(isNew: Boolean, contract: ParsedDataContract) = SignEffect.Contract(
+    isNew,
+    Base58.encode(contract.contractId),
+    contract.documentTypeNames.map(::safeText)
 )
 
 private fun batched(row: ParsedBatchedTransition): SignEffect = when (row) {

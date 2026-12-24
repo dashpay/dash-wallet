@@ -31,7 +31,6 @@ sealed class TransitionFields {
     class Withdrawal(
         override val identityId: String,
         val credits: BigInteger,
-        val coreFeePerByte: Long,
         val outputScript: ByteArray?
     ) : TransitionFields()
 
@@ -81,12 +80,13 @@ private const val MAX_OUTPUTS = 1_000
 private fun withdrawal(reader: BincodeReader, version: Int): TransitionFields.Withdrawal {
     val identity = reader.id()
     val credits = reader.varint()
-    val coreFeePerByte = reader.varint().longValueExact()
+    // The Core fee per byte and the pooling.
+    reader.varint()
     reader.varint()
     val script = if (version == 0 || reader.option()) reader.bytes(reader.length()) else null
     reader.varint()
     reader.end()
-    return TransitionFields.Withdrawal(identity, credits, coreFeePerByte, script)
+    return TransitionFields.Withdrawal(identity, credits, script)
 }
 
 private fun toAddresses(reader: BincodeReader): TransitionFields.ToAddresses {

@@ -65,8 +65,12 @@ sealed class SignEnd(val status: SignStatus?) {
     object Stale : SignEnd(SignStatus.STALE)
 
     /** Signed, and refused for its balance. With more credits the same bytes can be sent again. */
-    data class NotEnoughCredits(val topUp: TopUpOffer? = null, val source: SendBalance? = null) :
-        SignEnd(SignStatus.FAILED)
+    data class NotEnoughCredits(
+        val topUp: TopUpOffer? = null,
+        val source: SendBalance? = null,
+        /** What the user authenticates for to top up and send it again; null without a [source]. */
+        val approval: SignApproval? = null
+    ) : SignEnd(SignStatus.FAILED)
 
     /** The credits may still be on their way, so nothing was signed. */
     object TopUpUnknown : SignEnd(SignStatus.FAILED)
@@ -131,16 +135,15 @@ data class SignReviewState(
 
     val canApprove: Boolean get() = isSeen && (topUp == null || source != null)
 
-    val approval: SignApproval get() = SignApproval(amount(summary.cost.spent, topUp), summary.risks.level != SignRiskLevel.NORMAL)
+    val approval: SignApproval get() = summary.approval(topUp)
 }
 
 /** What the user authenticates for: the amount counts as a payment's does, and a risk always needs the PIN. */
 data class SignApproval(val amount: Dash, val needsPin: Boolean)
 
-private fun amount(spent: BigInteger, topUp: TopUpOffer?): Dash {
-    val perDuff = BigInteger.valueOf(1_000)
-    val duffs = (spent + perDuff - BigInteger.ONE) / perDuff + BigInteger.valueOf(topUp?.amount?.duffs ?: 0)
-    return Dash(duffs.min(BigInteger.valueOf(Long.MAX_VALUE)).toLong())
+private fun SignSummary.approval(topUp: TopUpOffer?): SignApproval {
+    val toppedUp = topUp?.let { creditsOf(it.amount) } ?: BigInteger.ZERO
+    return SignApproval(Dash(ceilToDuffs(cost.spent + toppedUp)), isRisky)
 }
 
 enum class SignStep { REVIEW, TOPPING_UP, SIGNING, SENDING }
@@ -253,7 +256,7 @@ class SignRequestViewModel @Inject constructor(
                 // The user approved it, but nothing went out: sending it is a new tap.
                 SignRecordState.SIGNED ->
                     finish(if (processor.mayHaveBeenSent(record)) SignEnd.Pending else SignEnd.NotSent)
-                SignRecordState.LOW_BALANCE -> finish(lowBalance(record.identityId))
+                SignRecordState.LOW_BALANCE -> finish(SignEnd.NotEnoughCredits())
                 SignRecordState.SENT -> resume(record)
                 SignRecordState.CONFIRMED -> finish(SignEnd.AlreadyDone)
             }
@@ -344,9 +347,7 @@ class SignRequestViewModel @Inject constructor(
         val end = state.end
         return when {
             state.isWorking || state.isClosed || state.declinedReturnUrl != null -> null
-            // The request itself was approved before; only the top-up is new.
-            end is SignEnd.NotEnoughCredits ->
-                end.topUp?.takeIf { end.source != null }?.let { SignApproval(it.amount, needsPin = false) }
+            end is SignEnd.NotEnoughCredits -> end.approval.takeIf { end.source != null }
             end == null -> state.review?.takeIf { it.canApprove }?.approval
             else -> null
         }
@@ -447,6 +448,7 @@ class SignRequestViewModel @Inject constructor(
     private suspend fun pay(walletId: String, identityId: String, source: SendBalance, amount: Dash, needed: BigInteger) {
         when (topUps.pay(walletId, identityId, source, amount, needed)) {
             TopUpResult.ARRIVED -> _uiState.update { it.copy(toppedUp = amount) }
+            TopUpResult.NOT_NEEDED -> Unit
             TopUpResult.NOT_SENT -> throw TopUpNotSentException()
             TopUpResult.UNKNOWN -> throw RefusedException(SignEnd.TopUpUnknown)
         }
@@ -470,7 +472,7 @@ class SignRequestViewModel @Inject constructor(
                     val result = processor.resume(record) {
                         requireActive(record.identityId)
                         if (!isUnlocked()) throw WalletLockedException()
-                        val needed = checkNotNull(costOrNull()) { "Unknown cost" }.total
+                        val needed = checkNotNull(summaryOrNull()) { "Unknown cost" }.cost.total
                         pay(record.scope.walletId, record.identityId, source, offer.amount, needed)
                     }
                     finish(endFor(result))
@@ -484,19 +486,12 @@ class SignRequestViewModel @Inject constructor(
     }
 
     /** What the request costs, from its own bytes: its record keeps nothing but what is signed. */
-    private suspend fun costOrNull(): SignCost? = try {
-        request?.let { describe(signer.parse(it.transition), review?.namedKeys.orEmpty()).cost }
+    private suspend fun summaryOrNull(): SignSummary? = try {
+        request?.let { request -> signer.read(request.transition).let { describe(it.transition, it.namedKeys) } }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         null
-    }
-
-    private suspend fun lowBalance(identityId: String): SignEnd.NotEnoughCredits {
-        val balance = wallet.balance(identityId)
-        val cost = costOrNull()
-        val offer = if (balance != null && cost != null) topUps.offer(cost, balance) else null
-        return SignEnd.NotEnoughCredits(offer, offer?.sources?.firstOrNull())
     }
 
     /** "Check again" and "Try again": resumes a stored request, or starts over when no copy can be out. */
@@ -588,14 +583,16 @@ class SignRequestViewModel @Inject constructor(
             else -> end
         }
         log.info("dashpay sign: {}", end.javaClass.simpleName)
-        analytics.ended(shown, wasApproved)
         _uiState.update { it.copy(end = shown, note = note) }
     }
 
     private suspend fun withTopUp(end: SignEnd.NotEnoughCredits): SignEnd {
         val request = request ?: return end
         val record = processor.find(wallet.scope(), request.transition) ?: return end
-        return lowBalance(record.identityId)
+        val balance = wallet.balance(record.identityId) ?: return end
+        val summary = summaryOrNull() ?: return end
+        val offer = topUps.offer(summary.cost, balance) ?: return end
+        return SignEnd.NotEnoughCredits(offer, offer.sources.firstOrNull(), summary.approval(offer))
     }
 
     private fun requireNetwork(request: SignRequest) {
@@ -619,7 +616,13 @@ class SignRequestViewModel @Inject constructor(
         if (wallet.activeIdentityId() != identityId) throw RefusedException(SignEnd.OtherIdentity(identityId))
     }
 
-    private suspend fun finishWith(error: Exception) = finish(endFor(error))
+    private suspend fun finishWith(error: Exception) = refuse(endFor(error))
+
+    /** Ends a request before anything was sent for it. */
+    private suspend fun refuse(end: SignEnd) {
+        if (!wasApproved) analytics.refused(end)
+        finish(end)
+    }
 
     /** The user knows the two identities by name rather than by id. */
     private suspend fun named(end: SignEnd.WrongIdentity): SignEnd = coroutineScope {
@@ -639,7 +642,7 @@ class SignRequestViewModel @Inject constructor(
                 delay((left % 60_000).let { if (it == 0L) 60_000L else it }.coerceAtLeast(1L))
                 end = staleEnd(request)
             }
-            finish(end)
+            refuse(end)
         }
     }
 

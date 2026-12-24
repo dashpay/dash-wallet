@@ -41,9 +41,10 @@ class SignRequestProcessorTest {
     private val signer = FakeSigner()
     private val store = FakeStore()
     private val history = FakeHistory()
+    private val analytics = FakeAnalytics()
 
     /** A new processor over the same store, as after a restart. */
-    private fun TestScope.processor() = SignRequestProcessor(signer, store, history, backgroundScopeOf(this))
+    private fun TestScope.processor() = SignRequestProcessor(signer, store, history, analytics.sign, backgroundScopeOf(this))
 
     private fun backgroundScopeOf(scope: TestScope) =
         kotlinx.coroutines.CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob())
@@ -308,6 +309,34 @@ class SignRequestProcessorTest {
         history.error = IOException("disk full")
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor.approve())
         assertEquals(SignRecordState.CONFIRMED, store.records.single().state)
+    }
+
+    @Test
+    fun `a confirmation that comes after a wallet reset leaves nothing behind`() = runTest {
+        signer.onSubmit = { store.reset() }
+        assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor().approve())
+        assertTrue(history.added.isEmpty() && store.records.isEmpty())
+    }
+
+    @Test
+    fun `each outcome is counted once, also without a sheet, and one that sent nothing is not`() = runTest {
+        listOf(
+            SubmitOutcome.Pending,
+            SubmitOutcome.NotSent,
+            SubmitOutcome.Stale,
+            SubmitOutcome.InsufficientCredits,
+            SubmitOutcome.Rejected("no"),
+            SubmitOutcome.Confirmed
+        ).forEach { outcome ->
+            store.reset()
+            signer.outcome = { outcome }
+            processor().approve()
+        }
+        processor().approve()
+        assertEquals(
+            listOf("result unknown", "result stale", "result low_balance", "result rejected", "result confirmed"),
+            analytics.events
+        )
     }
 
     @Test

@@ -24,8 +24,6 @@ import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
 import de.schildbach.wallet.ui.more.connections.protocol.SignStatus
-import io.mockk.every
-import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,7 +38,6 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.bitcoinj.core.Base58
 import org.dash.wallet.common.money.Dash
-import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dashfoundation.dashsdk.identity.ParsedDataContract
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
@@ -69,15 +66,7 @@ class SignRequestViewModelTest {
     private val topUps = FakeTopUp(wallet)
     private val history = FakeHistory()
     private val missingKeys = FakeMissingKeys()
-    private val events = mutableListOf<String>()
-    private val analytics = SignAnalytics(
-        mockk {
-            every { logEvent(any(), any()) } answers {
-                val values = secondArg<Map<AnalyticsConstants.Parameter, Any>>().values
-                events += (listOf(firstArg<String>().removePrefix("dashconnect_sign_")) + values).joinToString(" ")
-            }
-        }
-    )
+    private val analytics = FakeAnalytics()
     private var walletNetwork = network
     private var unlocked = true
     private val startedAt = expiresAt * 1000 - 600_000
@@ -96,7 +85,7 @@ class SignRequestViewModelTest {
     }
 
     /** The app's one processor, which outlives every screen. */
-    private val processor = SignRequestProcessor(signer, store, history, CoroutineScope(dispatcher + SupervisorJob()))
+    private val processor = SignRequestProcessor(signer, store, history, analytics.sign, CoroutineScope(dispatcher + SupervisorJob()))
 
     private fun viewModel(uri: String = link, openedFromUrl: Boolean = true) = SignRequestViewModel(
         SavedStateHandle(
@@ -106,7 +95,7 @@ class SignRequestViewModelTest {
         processor,
         wallet,
         topUps,
-        analytics,
+        analytics.sign,
         missingKeys
     ).also { viewModel ->
         // The expiry watch waits in virtual time, so the device clock follows it.
@@ -472,7 +461,11 @@ class SignRequestViewModelTest {
         val end = viewModel.state.end as SignEnd.NotEnoughCredits
         assertEquals(SendBalance.CORE, end.source)
         assertEquals("https://a.example/?ac=failed", viewModel.returnUrl())
-        assertEquals(SignApproval(end.topUp!!.amount, needsPin = false), viewModel.approval())
+        assertEquals(
+            "the request and the new top-up",
+            SignApproval(Dash(100_000_000 + end.topUp!!.amount.duffs), needsPin = false),
+            viewModel.approval()
+        )
         viewModel.selectSource(SendBalance.SHIELDED)
 
         signer.outcome = { SubmitOutcome.Confirmed }
@@ -505,6 +498,37 @@ class SignRequestViewModelTest {
         runCurrent()
         assertEquals("without a top-up the same bytes go out", SignEnd.Confirmed, viewModel.state.end)
         assertTrue(signer.signedWith.isEmpty())
+    }
+
+    @Test
+    fun `a risky request still needs the PIN when it is sent again after a top-up`() = test {
+        store(SignRecordState.LOW_BALANCE)
+        wallet.balance = BigInteger.ZERO
+        signer.transition = parsed(
+            ParsedStateTransitionKind.DataContractUpdate(ParsedDataContract(ByteArray(32), ByteArray(32), emptyList()))
+        )
+        val viewModel = viewModel()
+        ended(viewModel)
+        assertEquals(true, viewModel.approval()?.needsPin)
+    }
+
+    @Test
+    fun `credits that came from elsewhere are not said to be added`() = test {
+        wallet.balance = lowBalance
+        topUps.result = TopUpResult.NOT_NEEDED
+        val viewModel = reviewing()
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.Confirmed, viewModel.state.end)
+        assertNull(viewModel.state.toppedUp)
+    }
+
+    @Test
+    fun `a refusal of what was approved is not counted as a refused request`() = test {
+        store(SignRecordState.SENT)
+        signer.outcome = { SubmitOutcome.Stale }
+        assertEquals(SignEnd.Stale, ended())
+        assertEquals(listOf("received link", "result stale"), analytics.events)
     }
 
     @Test
@@ -556,7 +580,7 @@ class SignRequestViewModelTest {
                 "received scan", "shown Kind true false", "declined",
                 "received link", "refused invalid"
             ),
-            events
+            analytics.events
         )
     }
 

@@ -85,15 +85,11 @@ private val ROW_PADDING = Modifier.fillMaxWidth().padding(horizontal = 14.dp, ve
 internal fun AmountRow(label: String, credits: BigInteger) {
     val colors = LocalDashColors.current
     var inCredits by rememberSaveable { mutableStateOf(false) }
+    val hint = stringResource(if (inCredits) R.string.dashpay_sign_show_dash else R.string.dashpay_sign_show_credits)
     Column(
         Modifier
             .clip(RoundedCornerShape(14.dp))
-            .clickable(
-                role = Role.Button,
-                onClickLabel = stringResource(
-                    if (inCredits) R.string.dashpay_sign_show_dash else R.string.dashpay_sign_show_credits
-                )
-            ) { inCredits = !inCredits }
+            .clickable(role = Role.Button, onClickLabel = hint) { inCredits = !inCredits }
             .then(ROW_PADDING),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
@@ -107,11 +103,7 @@ internal fun AmountRow(label: String, credits: BigInteger) {
             style = MyTheme.Typography.BodyLarge,
             color = colors.textPrimary
         )
-        Text(
-            stringResource(if (inCredits) R.string.dashpay_sign_show_dash else R.string.dashpay_sign_show_credits),
-            style = MyTheme.Typography.Footnote,
-            color = colors.dashBlue
-        )
+        Text(hint, style = MyTheme.Typography.Footnote, color = colors.dashBlue)
     }
 }
 
@@ -475,17 +467,12 @@ private fun PersonRow(@StringRes label: Int, id: String, people: Map<String, Sig
 
 @Composable
 private fun KeyRows(key: KeyDetails) {
-    DetailRow(stringResource(R.string.dashpay_sign_key_use), stringResource(purposeName(key.purpose)))
-    DetailRow(stringResource(R.string.dashpay_sign_key_level), stringResource(levelName(key.securityLevel)))
-    DetailRow(stringResource(R.string.dashpay_sign_key_bounds), boundsText(key.bounds))
-    if (key.budgetCredits == null) {
-        DetailRow(stringResource(R.string.dashpay_sign_key_budget), stringResource(R.string.dashpay_sign_no_limit))
-    } else {
-        AmountRow(stringResource(R.string.dashpay_sign_key_budget), key.budgetCredits)
-    }
-    DetailRow(
-        stringResource(R.string.dashpay_sign_key_expires),
-        key.expiresAt?.let { formatDate(it) } ?: stringResource(R.string.dashpay_sign_never)
+    KeyScopeRows(key)
+    LimitRows(
+        key.budgetCredits,
+        stringResource(R.string.dashpay_sign_no_limit),
+        key.expiresAt,
+        stringResource(R.string.dashpay_sign_never)
     )
     DetailRow(stringResource(R.string.dashpay_sign_key_type), typeName(key.type))
     IdRow(stringResource(R.string.dashpay_sign_key_data), key.data)
@@ -499,18 +486,23 @@ private fun KeyRows(key: KeyDetails) {
 
 @Composable
 private fun KeyLimitsRows(limits: SignEffect.KeyLimits) {
-    limits.key?.let { key ->
-        DetailRow(stringResource(R.string.dashpay_sign_key_use), stringResource(purposeName(key.purpose)))
-        DetailRow(stringResource(R.string.dashpay_sign_key_level), stringResource(levelName(key.securityLevel)))
-        DetailRow(stringResource(R.string.dashpay_sign_key_bounds), boundsText(key.bounds))
-    }
+    limits.key?.let { KeyScopeRows(it) }
     val unchanged = stringResource(R.string.dashpay_sign_unchanged)
-    if (limits.budgetCredits == null) {
-        DetailRow(stringResource(R.string.dashpay_sign_key_budget), unchanged)
-    } else {
-        AmountRow(stringResource(R.string.dashpay_sign_key_budget), limits.budgetCredits)
-    }
-    DetailRow(stringResource(R.string.dashpay_sign_key_expires), limits.expiresAt?.let { formatDate(it) } ?: unchanged)
+    LimitRows(limits.budgetCredits, unchanged, limits.expiresAt, unchanged)
+}
+
+@Composable
+private fun KeyScopeRows(key: KeyDetails) {
+    DetailRow(stringResource(R.string.dashpay_sign_key_use), stringResource(purposeName(key.purpose)))
+    DetailRow(stringResource(R.string.dashpay_sign_key_level), stringResource(levelName(key.securityLevel)))
+    DetailRow(stringResource(R.string.dashpay_sign_key_bounds), boundsText(key.bounds))
+}
+
+@Composable
+private fun LimitRows(budget: BigInteger?, noBudget: String, expiresAt: Long?, noExpiry: String) {
+    val label = stringResource(R.string.dashpay_sign_key_budget)
+    if (budget == null) DetailRow(label, noBudget) else AmountRow(label, budget)
+    DetailRow(stringResource(R.string.dashpay_sign_key_expires), expiresAt?.let { formatDate(it) } ?: noExpiry)
 }
 
 @Composable

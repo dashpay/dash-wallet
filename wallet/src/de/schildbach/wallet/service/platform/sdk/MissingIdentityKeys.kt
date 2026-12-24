@@ -45,8 +45,8 @@ internal const val ADDED_KEY_COST_CREDITS = 7_000_000L
  * hold, a disabled one or one with bounds, a budget or an expiry fills none. Empty when the keys are not
  * known, because a guess would register a second key.
  */
-internal fun missingKeyRoles(snapshot: IdentityKeySnapshot?, ownKeyIds: Set<Int>): List<OwnKeyRole> {
-    val keys = snapshot?.keys.orEmpty()
+internal fun missingKeyRoles(snapshot: IdentityKeySnapshot, ownKeyIds: Set<Int>): List<OwnKeyRole> {
+    val keys = snapshot.keys
     if (keys.isEmpty()) return emptyList()
     fun isFilled(role: OwnKeyRole) = keys.any {
         !it.disabled && !it.isLimited && it.keyId in ownKeyIds &&
@@ -82,4 +82,7 @@ internal fun ownKeyRow(role: OwnKeyRole, keyId: Int, publicKey: ByteArray) = Ide
 interface MissingKeys {
     /** Returns at once. Does nothing while a run is going on or when no key is missing. */
     suspend fun request(identityIdBase58: String)
+
+    /** [request] for every identity of the wallet. */
+    suspend fun requestAll()
 }

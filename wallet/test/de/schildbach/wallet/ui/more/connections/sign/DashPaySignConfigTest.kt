@@ -144,12 +144,12 @@ class DashPaySignConfigTest {
             onSubmit = { File(files, "datastore").copyRecursively(File(leftBehind, "datastore")) }
         }
         val scope = CoroutineScope(SupervisorJob())
-        SignRequestProcessor(signer, store(files), FakeHistory(), scope)
+        SignRequestProcessor(signer, store(files), FakeHistory(), FakeAnalytics().sign, scope)
             .approve(SCOPE, TRANSITION, signer.review(TRANSITION), checkBeforeSigning = {})
 
         signer.onSubmit = {}
         signer.outcome = { SubmitOutcome.Confirmed }
-        val reopened = SignRequestProcessor(signer, store(leftBehind), FakeHistory(), scope)
+        val reopened = SignRequestProcessor(signer, store(leftBehind), FakeHistory(), FakeAnalytics().sign, scope)
         val record = reopened.find(SCOPE, TRANSITION)!!
         assertEquals(SignRecordState.SENT, record.state)
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), reopened.resume(record))
