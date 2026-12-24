@@ -48,6 +48,7 @@ import de.schildbach.wallet.service.platform.PlatformService
 import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.sdk.CoinJoinFundsMigrationService
 import de.schildbach.wallet.service.platform.sdk.MIXED_FUNDS_PROMPT_HARD_SUPPRESSED
+import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.service.L1SyncStatusService
@@ -630,7 +631,8 @@ class MainViewModel @Inject constructor(
      * on (`SUPPORTS_PLATFORM` and `USE_KOTLIN_SDK_SHIELDED`). The runtime is
      * brought up at startup by [PlatformSyncService]; null — the header shows
      * the shielded part as pending — until it is READY (see
-     * [homeShieldedBalance]), and while a read is failing.
+     * [homeShieldedBalance]), and while a read is failing. It includes the
+     * Identity Shielded balance (MO-1242) when the user has one.
      */
     private fun observeHomeShieldedBalance(): Flow<Dash?> = homeShieldedBalanceFlow(
         // WITHOUT the IOException rescue: only a flag READ as disabled or
@@ -642,6 +644,7 @@ class MainViewModel @Inject constructor(
         live = { shieldedBalanceService.observeShieldedBalance() },
         status = { shieldedBalanceService.shieldedSyncStatus },
         reconciling = { shieldedBalanceService.shieldedSpendReconciling },
+        identity = { shieldedBalanceService.observeIdentityShieldedBalance() },
         onError = { e, attempt -> log.error("home shielded balance flow error (attempt {})", attempt, e) }
     )
 
@@ -1095,6 +1098,7 @@ internal fun homeShieldedBalanceFlow(
     live: () -> Flow<Dash>,
     status: () -> Flow<ShieldedSyncStatus>,
     reconciling: () -> Flow<Boolean>,
+    identity: () -> Flow<IdentityShieldedBalance>,
     onError: (Throwable, Long) -> Unit,
     retryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ): Flow<Dash?> = enabledFlag
@@ -1103,8 +1107,8 @@ internal fun homeShieldedBalanceFlow(
         if (!enabled) {
             flowOf(Dash.ZERO)
         } else {
-            combine(live(), status(), reconciling()) { balance, syncStatus, spendReconciling ->
-                homeShieldedBalance(syncStatus, balance, spendReconciling)
+            combine(live(), status(), reconciling(), identity()) { balance, syncStatus, spendReconciling, own ->
+                homeShieldedBalance(syncStatus, balance, spendReconciling, own)
             }
         }
     }
@@ -1138,12 +1142,24 @@ internal fun homeShieldedBalanceFlow(
  * create identity), so a wallet without an identity can hold shielded
  * funds. Ownership comes from the bound runtime itself — the service tears
  * its READY state down when it stops.
+ *
+ * The Identity Shielded balance ([identity], MO-1242) is money the wallet can
+ * spend too, so it is added: none when the user has no registered identity,
+ * and while it is unknown the whole shielded part is unknown.
  */
 internal fun homeShieldedBalance(
     status: ShieldedSyncStatus,
     live: Dash,
-    spendReconciling: Boolean
-): Dash? = if (status == ShieldedSyncStatus.READY && !spendReconciling) live else null
+    spendReconciling: Boolean,
+    identity: IdentityShieldedBalance
+): Dash? {
+    if (status != ShieldedSyncStatus.READY || spendReconciling) return null
+    return when (identity) {
+        IdentityShieldedBalance.None -> live
+        IdentityShieldedBalance.Unknown -> null
+        is IdentityShieldedBalance.Known -> live + identity.balance
+    }
+}
 
 /**
  * Pick the DISPLAY form of the requested username, pure and host-testable.

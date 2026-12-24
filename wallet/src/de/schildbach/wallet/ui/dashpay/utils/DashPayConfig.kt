@@ -875,8 +875,12 @@ open class DashPayConfig @Inject constructor(
          * only when the balance is trustworthy (status READY); absent until
          * the first such emission. Follows the last-known-value precedents
          * above (e.g. [TRANSACTION_METADATA_LAST_PAST_SAVE]).
+         *
+         * The wallet's own account (0) only. The key name is not the first one: older versions
+         * stored a sum that could include the identity accounts' notes under
+         * "last_shielded_balance_duffs", which must never be shown as this balance.
          */
-        val LAST_SHIELDED_BALANCE_DUFFS = longPreferencesKey("last_shielded_balance_duffs")
+        val LAST_SHIELDED_BALANCE_DUFFS = longPreferencesKey("last_wallet_shielded_balance_duffs")
 
         /**
          * A local shielded spend is still reconciling (its note settlement can
@@ -992,6 +996,7 @@ open class DashPayConfig @Inject constructor(
         editPreferences { prefs ->
             if (prefs[SHIELDED_SPEND_RECONCILE_PENDING] != true) {
                 prefs[LAST_SHIELDED_BALANCE_DUFFS] = duffs
+                prefs.remove(longPreferencesKey("last_shielded_balance_duffs")) // the older all-accounts value
                 written = true
             }
         }

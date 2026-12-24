@@ -399,9 +399,24 @@ interface ShieldedBalanceService {
     /**
      * Live unspent shielded balance, credits summed from the SDK's note
      * store and floored to [Dash]. Emits [Dash.ZERO] until
-     * [ensureShieldedReady] succeeds.
+     * [ensureShieldedReady] succeeds. Only the wallet's own account counts:
+     * the identity accounts the SDK binds and scans with it are left out
+     * (see [observeIdentityShieldedBalance]).
      */
     fun observeShieldedBalance(): Flow<Dash>
+
+    /**
+     * The Identity Shielded balance (MO-1242): the shielded account of the user's registered
+     * identity (registered is enough; a username may not be recovered yet), which
+     * [observeShieldedBalance] leaves out. [IdentityShieldedBalance.None] when no
+     * identity is stored and the wallet holds no unspent notes outside its own account.
+     * [IdentityShieldedBalance.Unknown] while the runtime is not ready, while such notes are
+     * held but no identity is stored (a blockchain rescan clears it until it is recovered),
+     * before the SDK has proved the identity's account (the first read proves it), while
+     * its ledger is not established, and while a read is failing — never zero. Re-read after
+     * every successful shielded sync pass of the bound wallet; a busy read keeps the last value.
+     */
+    fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance>
 
     /**
      * Live shielded activity timeline, newest first. Emits an empty list

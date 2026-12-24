@@ -62,6 +62,18 @@ class DashPayConfigShieldedBalanceCacheTest {
         assertEquals(1_000_000_000L, cfg.getLastShieldedBalanceDuffs())
     }
 
+    /** Older versions stored a sum of every account, identity accounts included, under another key. */
+    @Test
+    fun aBalanceStoredByAnOlderVersion_isNeverReturned_andGoesWithTheNextWrite() = runBlocking {
+        val olderKey = androidx.datastore.preferences.core.longPreferencesKey("last_shielded_balance_duffs")
+        cfg.set(olderKey, 1_070_000_000L)
+        assertNull(cfg.getLastShieldedBalanceDuffs())
+
+        assertTrue(cfg.setLastShieldedBalanceDuffsUnlessReconciling(1_000_000_000L))
+        assertEquals(1_000_000_000L, cfg.getLastShieldedBalanceDuffs())
+        assertNull(cfg.get(olderKey))
+    }
+
     @Test
     fun aPreSpendSnapshot_writtenAfterTheSpend_isRejected_andStaysGoneAfterRestart() = runBlocking {
         assertTrue(cfg.setLastShieldedBalanceDuffsUnlessReconciling(1_000_000_000L))

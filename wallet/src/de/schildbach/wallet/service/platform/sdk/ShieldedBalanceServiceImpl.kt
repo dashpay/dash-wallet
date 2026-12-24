@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -44,13 +45,17 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -70,6 +75,7 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedActivityEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
+import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.nio.ByteBuffer
@@ -94,6 +100,16 @@ internal fun creditsToDash(credits: Long): Dash {
     require(credits >= 0) { "credits must be non-negative" }
     return Dash(credits / CREDITS_PER_DUFF)
 }
+
+/**
+ * The credits of [notes] that belong to the wallet's own shielded account
+ * ([ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT], the one the app binds). A bind also
+ * binds and scans the account of every identity the wallet holds, and an ordinary send cannot
+ * spend those notes, so they are not the wallet's Shielded balance (the SDK's own sync result
+ * reports the same ordinary-only total); see [ShieldedBalanceService.observeIdentityShieldedBalance].
+ */
+internal fun walletAccountCredits(notes: List<ShieldedNoteEntity>): Long =
+    notes.filter { it.accountIndex == ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT }.sumOf { it.value }
 
 /**
  * Exact-convert a [Dash] amount to Platform credits.
@@ -1031,6 +1047,24 @@ interface ShieldedSource {
     suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray?
 
     /**
+     * Prove the shielded account of the wallet identity [identityId] for this session
+     * (`prepareShieldedIdentityAddress`; idempotent, publishes nothing, moves no funds). Until
+     * it has run, [identityShieldedBalance] reads `Unverified`. Requires a prior bind. Default
+     * throws: only the production source (and fakes that exercise it) need it.
+     */
+    suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): Unit =
+        throw UnsupportedOperationException("identity shielded accounts not supported by this source")
+
+    /**
+     * The shielded balance of the wallet identity [identityId]'s own account, as the SDK
+     * vouches for it (`shieldedIdentityBalance`, local state only). Throws
+     * `ShieldedBalanceBusy` when the read should be retried later. Default throws: only the
+     * production source (and fakes that exercise it) need it.
+     */
+    suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
+        throw UnsupportedOperationException("identity shielded accounts not supported by this source")
+
+    /**
      * An own DIP-17 Platform address (bech32m) for self-payments — the
      * unshield-to-self target and the internal transfers' Platform
      * destination — that is never the one Receive advertises
@@ -1264,6 +1298,13 @@ internal class DashSdkShieldedSource(
 
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
+
+    override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray) {
+        manager().prepareShieldedIdentityAddress(walletId, identityId)
+    }
+
+    override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
+        manager().shieldedIdentityBalance(walletId, identityId)
 
     override suspend fun ownPlatformAddressOrNull(
         walletId: ByteArray,
@@ -1680,7 +1721,19 @@ class ShieldedBalanceServiceImpl internal constructor(
      * makes every such lookup [CounterpartyOwnership.UNKNOWN] — fail closed.
      * Prod reads [Constants.NETWORK_PARAMETERS] lazily, on each call.
      */
-    private val coreScriptToAddress: (ByteArray) -> String? = { null }
+    private val coreScriptToAddress: (ByteArray) -> String? = { null },
+    /**
+     * The user's registered identity id (base58), null when there is none; the flow throws
+     * while the identity record is unreadable. The stored id alone, not the creation state or
+     * the username: see [observeOwnRegisteredIdentityId]. Prod reads
+     * [de.schildbach.wallet.database.entity.BlockchainIdentityConfig]. The default (no identity)
+     * keeps constructions that do not exercise [observeIdentityShieldedBalance] inert.
+     */
+    private val ownIdentityId: () -> Flow<String?> = { flowOf(null) },
+    /** Delay before re-reading a busy Identity Shielded balance; injectable for tests. */
+    private val identityBalanceBusyRetryMs: Long = IDENTITY_BALANCE_BUSY_RETRY_MS,
+    /** [observeIdentityShieldedBalance]'s retry delay after a failed read; injectable for tests. */
+    private val identityBalanceRetryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ) : ShieldedBalanceService {
 
     @Inject
@@ -1693,7 +1746,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         walletData: de.schildbach.wallet.data.WalletData,
         seamOutputLockRegistry: SeamOutputLockRegistry,
         fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate,
-        platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>
+        platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>,
+        identityConfig: dagger.Lazy<de.schildbach.wallet.database.entity.BlockchainIdentityConfig>
     ) : this(
         source = DashSdkShieldedSource(sdkService),
         dashPayConfig = dashPayConfig,
@@ -1719,7 +1773,24 @@ class ShieldedBalanceServiceImpl internal constructor(
         fundingSelection = fundingGate.selectionLock,
         elapsedRealtime = SystemClock::elapsedRealtime,
         onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() },
-        coreScriptToAddress = { script -> decodeCoreScriptAddress(script, Constants.NETWORK_PARAMETERS) }
+        coreScriptToAddress = { script -> decodeCoreScriptAddress(script, Constants.NETWORK_PARAMETERS) },
+        ownIdentityId = { identityConfig.get().observeOwnRegisteredIdentityId() }
+    )
+
+    /**
+     * Every pass result each session's settlement collector sees, re-published for readers
+     * that outlive a session ([identityShieldedBalanceReads]). A direct
+     * [ShieldedSource.shieldedSyncResults] subscription binds to the manager current when it
+     * starts, and a manager replaced under the same wallet id (ready A -> null -> A can
+     * conflate in [readyWalletIdHex]) would leave it listening to the closed one; the
+     * settlement collector is started fresh for every bring-up. No replay: a reader only
+     * needs "a pass happened" from now on, so the oldest is dropped rather than blocking
+     * settlement.
+     */
+    private val passResults = MutableSharedFlow<ShieldedPassResult>(
+        replay = 0,
+        extraBufferCapacity = PASS_RESULTS_BUFFER,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
     /** Serializes [ensureShieldedReady]/[stop] — the single-flight guarantee. */
@@ -2542,6 +2613,8 @@ class ShieldedBalanceServiceImpl internal constructor(
             // completes and a later bring-up can start a fresh poller.
             val settlementJob = launch {
                 source.shieldedSyncResults().collect { result ->
+                    // Never suspends (DROP_OLDEST): settlement is not held up by a slow reader.
+                    passResults.tryEmit(result)
                     // First, so the display matches the result to its reading without
                     // waiting for this pass's settlement reads.
                     if (isDisplayPassOfSession(result, sessionGeneration)) {
@@ -2679,7 +2752,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         } else {
             null
         }
-        val displayedCredits = notes?.filter { !it.isSpent }?.sumOf { it.value }
+        val displayedCredits = notes?.filter { !it.isSpent }?.let(::walletAccountCredits)
         afterCoverageRead()
         // Initial readiness (see [startSyncStatusPolling]): the displayed store
         // covers a successful pass. Returned to the calling session's poller,
@@ -2793,9 +2866,95 @@ class ShieldedBalanceServiceImpl internal constructor(
                 flowOf(Dash.ZERO)
             } else {
                 source.observeUnspentNotes(walletId)
-                    .map { notes -> creditsToDash(notes.sumOf { it.value }) }
+                    .map { notes -> creditsToDash(walletAccountCredits(notes)) }
             }
         }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
+        combine(ownIdentityId(), readyWalletIdHex) { identity, walletHex -> identity to walletHex }
+            .distinctUntilChanged()
+            .flatMapLatest { (identityBase58, walletHex) ->
+                val walletId = walletHex?.let(::walletIdFromHex)
+                val identityId = identityBase58?.let(::decodeIdentityId)
+                when {
+                    // No ready runtime, or a malformed stored id: unknown, never zero.
+                    walletId == null -> flowOf(IdentityShieldedBalance.Unknown)
+                    identityBase58 == null -> identityShieldedBalanceWithoutId(walletId)
+                    identityId == null -> flowOf(IdentityShieldedBalance.Unknown)
+                    else -> identityShieldedBalanceReads(walletId, identityId)
+                }
+            }
+            .retryWhen { e, attempt ->
+                if (e is CancellationException) throw e
+                log.warn("identity shielded balance read failed (attempt {}); unknown", attempt, e)
+                emit(IdentityShieldedBalance.Unknown)
+                delay(identityBalanceRetryDelayMs(attempt))
+                true
+            }
+            .distinctUntilChanged()
+
+    /**
+     * What a missing identity id means, live from [walletId]'s unspent notes. A blockchain rescan
+     * clears the identity record but keeps the SDK wallet and its notes, so credits outside the
+     * wallet's own account ([walletAccountCredits]) are an identity's whose id is not recovered
+     * yet: Unknown. Without any, None. Unknown until the notes are read; an unreadable store
+     * fails the flow.
+     */
+    private fun identityShieldedBalanceWithoutId(walletId: ByteArray): Flow<IdentityShieldedBalance> =
+        source.observeUnspentNotes(walletId)
+            .map { notes ->
+                if (notes.sumOf { it.value } == walletAccountCredits(notes)) {
+                    IdentityShieldedBalance.None
+                } else {
+                    IdentityShieldedBalance.Unknown
+                }
+            }
+            .onStart { emit(IdentityShieldedBalance.Unknown) }
+
+    /**
+     * Unknown first, then one read of [identityId]'s account balance now and after every
+     * successful sync pass of [walletId], as re-published in [passResults] (a newer pass cancels
+     * a read still waiting). An `Unverified` read proves the account
+     * ([ShieldedSource.prepareIdentityAccount], idempotent, no prompt) and reads again, at most
+     * once per pass: one still `Unverified` after that is unknown until the next pass, which may
+     * prove again. Nothing is remembered between passes, so an SDK manager replaced at any point
+     * (it has not proved the account) is proved by its next successful pass. A busy read emits
+     * nothing (the last value stands) and is retried after [identityBalanceBusyRetryMs]. Any
+     * other failure, a failed proof included, fails the flow.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun identityShieldedBalanceReads(
+        walletId: ByteArray,
+        identityId: ByteArray
+    ): Flow<IdentityShieldedBalance> = flow {
+        emit(IdentityShieldedBalance.Unknown)
+        // Through the settlement collectors (each session's own subscription), so a
+        // replaced manager under the same wallet id still delivers its passes here.
+        val passes = passResults
+            .filter { it.walletId.contentEquals(walletId) && it.outcome == ShieldedPassResult.Outcome.SUCCEEDED }
+            .map { }
+        emitAll(
+            merge(flowOf(Unit), passes).transformLatest {
+                var provedInThisPass = false
+                while (true) {
+                    val read = try {
+                        withContext(Dispatchers.IO) { source.identityShieldedBalance(walletId, identityId) }
+                    } catch (e: DashSdkError.PlatformWallet.ShieldedBalanceBusy) {
+                        delay(identityBalanceBusyRetryMs)
+                        continue
+                    }
+                    if (read is ShieldedIdentityBalance.Unverified && !provedInThisPass) {
+                        withContext(Dispatchers.IO) { source.prepareIdentityAccount(walletId, identityId) }
+                        provedInThisPass = true
+                        continue
+                    }
+                    emit(identityShieldedBalanceOf(read))
+                    break
+                }
+            }
+        )
+    }
 
     /**
      * The display form of [observeShieldedBalance] — see the interface. While
@@ -3125,9 +3284,9 @@ class ShieldedBalanceServiceImpl internal constructor(
             // Require the confirmed unspent note set to cover the denomination:
             // a READY pool whose freshly-minted note is not yet anchored reads
             // false, holding the "still preparing" surface past READY.
-            val anchoredCredits = source.unspentAnchoredNotes(walletId)
-                .filter { it.blockHeight > 0 }
-                .sumOf { it.value }
+            val anchoredCredits = walletAccountCredits(
+                source.unspentAnchoredNotes(walletId).filter { it.blockHeight > 0 }
+            )
             creditsToDash(anchoredCredits) >= denomination
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -4762,6 +4921,12 @@ class ShieldedBalanceServiceImpl internal constructor(
 
         /** The one ZIP-32 shielded account the app binds (example-app parity). */
         internal const val DEFAULT_SHIELDED_ACCOUNT = 0
+
+        /** Delay before re-reading an Identity Shielded balance the SDK reported busy. */
+        internal const val IDENTITY_BALANCE_BUSY_RETRY_MS = 2_000L
+
+        /** [passResults]' buffer: readers need only the latest "a pass happened" tick. */
+        private const val PASS_RESULTS_BUFFER = 16
 
         /**
          * The protocol's asset-lock base cost in duffs
