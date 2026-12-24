@@ -94,6 +94,20 @@ interface TxDisplayCacheDao {
     @Query("SELECT * FROM tx_display_cache WHERE rowId IN (:rowIds)")
     suspend fun getEntriesByIds(rowIds: List<String>): List<TxDisplayCacheEntry>
 
+    /** The L1 rows received since [sinceMs] for an amount from [minDuffs] to [maxDuffs], both positive. */
+    @Query(
+        "SELECT * FROM tx_display_cache WHERE source = ${TxDisplayCacheEntry.SOURCE_L1} AND hasErrors = 0 " +
+            "AND valueSatoshis BETWEEN :minDuffs AND :maxDuffs AND time >= :sinceMs"
+    )
+    suspend fun getReceivedBetween(minDuffs: Long, maxDuffs: Long, sinceMs: Long): List<TxDisplayCacheEntry>
+
+    /** Titles a received row, and touches nothing else. Returns 0 when it already has [title] or is no such row. */
+    @Query(
+        "UPDATE tx_display_cache SET title = :title " +
+            "WHERE rowId = :rowId AND title != :title AND hasErrors = 0 AND valueSatoshis > 0"
+    )
+    suspend fun updateReceivedTitle(rowId: String, title: String): Int
+
     /**
      * REACTIVE observation of every corrected display row attributed to one DashPay contact
      * (existing [TxDisplayCacheEntry.contactUserId] column — no schema change). Emits the current

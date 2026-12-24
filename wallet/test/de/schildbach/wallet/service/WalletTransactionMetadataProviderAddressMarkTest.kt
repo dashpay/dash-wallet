@@ -71,6 +71,8 @@ class WalletTransactionMetadataProviderAddressMarkTest {
         taxCategory = taxCategory
     )
 
+    private val refunds = mutableSetOf<TxId>()
+
     @Before
     fun setUp() {
         // Only the SDK holds these: the held dashj wallet has neither.
@@ -104,7 +106,9 @@ class WalletTransactionMetadataProviderAddressMarkTest {
             addressMetadataDao = addressDao,
             iconBitmapDao = mockk(relaxed = true),
             walletData = walletData,
-            giftCardDao = mockk(relaxed = true),
+            giftCardDao = mockk(relaxed = true) {
+                coEvery { isRefund(any()) } answers { firstArg<TxId>() in refunds }
+            },
             transactionRecordsDao = mockk(relaxed = true),
             swapOrderDao = mockk(relaxed = true),
             transactionMetadataChangeCacheDao = mockk(relaxed = true),
@@ -157,5 +161,18 @@ class WalletTransactionMetadataProviderAddressMarkTest {
 
         exported.forEach { assertNull(it.taxCategory) }
         assertEquals(marks.toSet(), provider.getAddressMarks().toSet())
+    }
+
+    @Test
+    fun `a gift card refund is Transfer In, unless the user chose otherwise`() = runTest {
+        marks.clear()
+        assertNull(provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
+
+        refunds += withdrawalTxId
+        assertEquals(TaxCategory.TransferIn, provider.observeTransactionMetadata(withdrawalTxId).first()?.taxCategory)
+        assertEquals(TaxCategory.TransferIn, provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
+
+        table[withdrawalTxId] = row(withdrawalTxId, sent = false, taxCategory = TaxCategory.Income)
+        assertEquals(TaxCategory.Income, provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
     }
 }

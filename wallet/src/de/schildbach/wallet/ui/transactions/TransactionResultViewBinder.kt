@@ -873,6 +873,8 @@ class TransactionResultViewBinder(
             } else {
                 binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.system_green))
                 binding.transactionTitle.text = context.getText(R.string.transaction_details_amount_received)
+                // a gift card refund, when its order was read before this bind
+                customTitle?.let { setCustomTitle(it) }
                 binding.transactionAmountSignal.isVisible = true
                 binding.transactionAmountSignal.text = "+"
             }

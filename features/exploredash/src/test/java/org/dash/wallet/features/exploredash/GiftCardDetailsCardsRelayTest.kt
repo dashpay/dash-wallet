@@ -32,10 +32,12 @@ import kotlinx.coroutines.test.setMain
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.GiftCardRefund
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
+import org.dash.wallet.features.exploredash.data.dashspend.model.toRefund
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
@@ -69,6 +71,7 @@ class GiftCardDetailsCardsRelayTest {
     private val orderId = "order-1"
     private val scheduler = TestCoroutineScheduler()
     private val viewModels = mutableListOf<GiftCardDetailsViewModel>()
+    private lateinit var giftCardDao: GiftCardDao
 
     @Before
     fun setUp() {
@@ -91,13 +94,17 @@ class GiftCardDetailsCardsRelayTest {
         cardsRelayRepository: CardsRelayRepository,
         note: String? = orderId,
         // a provider that becomes known only later (a restored card), else CardsRelay from the start
-        lateMetadata: MutableStateFlow<TransactionMetadata?>? = null
+        lateMetadata: MutableStateFlow<TransactionMetadata?>? = null,
+        storedRefund: GiftCardRefund? = null
     ): GiftCardDetailsViewModel {
         // paid, not delivered yet: no number or link
         val pendingCard = GiftCard.fromHex(txId, merchantName = "Merchant", price = 10.0, note = note)
-        val giftCardDao = mock<GiftCardDao> {
+        giftCardDao = mock<GiftCardDao> {
             on { observeCardForTransaction(any()) } doReturn flowOf(listOf(pendingCard))
             onBlocking { getCardForTransaction(any()) } doReturn listOf(pendingCard)
+            onBlocking { getRefund(any()) } doReturn storedRefund
+            onBlocking { insertRefund(any()) } doReturn 1L
+            onBlocking { setNamedRefund(any(), any()) } doReturn 1
         }
         val metadata = mock<TransactionMetadata> {
             on { service } doReturn ServiceName.CardsRelay
@@ -494,5 +501,44 @@ class GiftCardDetailsCardsRelayTest {
 
         assertEquals(lookupsWhenStopped, lookups)
         assertTrue(viewModel.uiState.value.pollingStopped)
+    }
+
+    @Test
+    fun refundedOrder_recordsItsRefundAddress_andTheRefundItNames() {
+        val refundTxId = "3F".repeat(32)
+        val order = rejected("REFUNDED", refundTxId, "0.4999").map {
+            it.copy(refundAddress = "yRefund", cryptoAmount = "0.5")
+        }
+        val viewModel = viewModel(signedIn { onBlocking { getGiftCard(orderId) } doReturn order })
+        viewModel.init(txId)
+        viewModel.awaitState { it.status == GiftCardStatus.REJECTED }
+
+        verifyBlocking(giftCardDao) { insertRefund(GiftCardRefund(TxId.wrap(txId), "yRefund", 50_000_000L)) }
+        verifyBlocking(giftCardDao) { setNamedRefund(TxId.wrap(txId), TxId.wrap(refundTxId.lowercase())) }
+    }
+
+    @Test
+    fun recordedRefund_isNotWrittenAgain_andAnUnusableIdIsIgnored() {
+        val stored = GiftCardRefund(TxId.wrap(txId), "yRefund", 50_000_000L)
+        val order = rejected("REFUNDED", "3f2a").map { it.copy(refundAddress = "yRefund", cryptoAmount = "0.5") }
+        val viewModel = viewModel(
+            signedIn { onBlocking { getGiftCard(orderId) } doReturn order },
+            storedRefund = stored
+        )
+        viewModel.init(txId)
+        viewModel.awaitState { it.status == GiftCardStatus.REJECTED }
+
+        verifyBlocking(giftCardDao, never()) { insertRefund(any()) }
+        verifyBlocking(giftCardDao, never()) { setNamedRefund(any(), any()) }
+    }
+
+    @Test
+    fun toRefund_needsAnAddressAndADashAmount() {
+        val order = GiftCardInfo(id = orderId, refundAddress = "yRefund", cryptoAmount = "0.12345678")
+        assertEquals(GiftCardRefund(TxId.wrap(txId), "yRefund", 12_345_678L), order.toRefund(txId))
+        listOf(null, "", "abc", "0", "-1", "0.123456789").forEach {
+            assertEquals(null, order.copy(cryptoAmount = it).toRefund(txId))
+        }
+        assertEquals(null, order.copy(refundAddress = null).toRefund(txId))
     }
 }

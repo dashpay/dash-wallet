@@ -208,7 +208,8 @@ class CardsRelayRepository(
         }
         // one local card per unit, like PiggyCards: they share the order id and are matched by position
         return (0 until item.quantity).map {
-            response.toGiftCardInfo(orderId, cardFiatAmount = cardValue)
+            // the address sent, whether or not the answer repeats it
+            response.toGiftCardInfo(orderId, cardFiatAmount = cardValue).copy(refundAddress = refundAddress)
         }
     }
 
@@ -345,6 +346,7 @@ class CardsRelayRepository(
             fiatCurrency = paymentFiatCurrency,
             paymentUrls = paymentUrls,
             rejectionReason = reason,
+            refundAddress = refundAddress,
             refundTxId = refund?.txId,
             refundCryptoAmount = refund?.cryptoAmount,
             partialRefundCards = partialRefund?.cardsRefunded,

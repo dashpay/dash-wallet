@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.*
 import org.dash.wallet.common.BuildConfig
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.getTransactionHex
 import org.dash.wallet.common.money.TxIds
@@ -51,6 +52,8 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.Barcode
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
+import org.dash.wallet.features.exploredash.data.dashspend.model.namedRefund
+import org.dash.wallet.features.exploredash.data.dashspend.model.toRefund
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
@@ -561,6 +564,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     }
                     txNotFoundReads = 0
                     val giftCard = giftCards.firstOrNull()
+                    if (isCardsRelay && giftCard != null) recordRefund(txid, giftCard)
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -948,6 +952,27 @@ class GiftCardDetailsViewModel @Inject constructor(
         }.join()
 
         logOnPurchaseEvents(card)
+    }
+
+    /**
+     * Keeps what the order says about its refund, for the transaction list: its address, when the order was
+     * placed on another install or before it was stored, and the refund itself once CardsRelay names it.
+     * Only a label depends on it, so a failure doesn't stop the order from being shown.
+     */
+    private suspend fun recordRefund(txid: String, giftCard: GiftCardInfo) {
+        try {
+            val paymentTxId = TxId.wrap(txid)
+            val stored = giftCardDao.getRefund(paymentTxId)
+            if (stored == null) giftCard.toRefund(txid)?.let { giftCardDao.insertRefund(it) }
+            val refundTxId = giftCard.namedRefund()
+            if (refundTxId != null && refundTxId != stored?.refundTxId) {
+                giftCardDao.setNamedRefund(paymentTxId, refundTxId)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not record the refund details of the order paid by {}", txid, e)
+        }
     }
 
     /** Some cards of a fulfilled multi-card CardsRelay order could not be issued and are refunded. */

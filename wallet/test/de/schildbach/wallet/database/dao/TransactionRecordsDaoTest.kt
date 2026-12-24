@@ -26,6 +26,7 @@ import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.GiftCardRefund
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.transactions.TransactionCategory
 import org.junit.After
@@ -93,9 +94,11 @@ class TransactionRecordsDaoTest {
     )
 
     @Test
-    fun `forgetTransaction clears all three tables for that transaction only`() = runBlocking {
+    fun `forgetTransaction clears every table for that transaction only`() = runBlocking {
         seed(txId)
         seed(otherTxId)
+        db.giftCardDao().insertRefund(GiftCardRefund(txId, "yRefund", 1_000L))
+        db.giftCardDao().insertRefund(GiftCardRefund(otherTxId, "yRefund", 1_000L))
 
         val removedCards = dao.forgetTransaction(txId)
 
@@ -103,6 +106,8 @@ class TransactionRecordsDaoTest {
         assertEquals(Triple(0, 0, 0), rowCounts(txId))
         // an unrelated purchase must be untouched
         assertEquals(Triple(1, 1, 1), rowCounts(otherTxId))
+        assertEquals(null, db.giftCardDao().getRefund(txId))
+        assertEquals("yRefund", db.giftCardDao().getRefund(otherTxId)?.address)
     }
 
     @Test

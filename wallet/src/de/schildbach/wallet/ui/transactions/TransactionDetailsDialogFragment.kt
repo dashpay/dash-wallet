@@ -145,6 +145,14 @@ class TransactionDetailsDialogFragment : OffsetDialogFragment(R.layout.transacti
                 showRemovalResult(result)
             }
         }
+        // the binder keeps the title and applies it again when it binds either source
+        viewModel.refundMerchant.observe(viewLifecycleOwner) { merchant ->
+            if (merchant != null) {
+                transactionResultViewBinder.setCustomTitle(
+                    getString(TransactionRowView.refundTitleRes(merchant), merchant)
+                )
+            }
+        }
         viewModel.transaction.filterNotNull().observe(viewLifecycleOwner) { tx ->
             // the transactionResultViewBinder.bind is called later
 

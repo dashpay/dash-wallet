@@ -273,6 +273,13 @@ class TransactionResultViewModel @Inject constructor(
         .flatMapLatest { swapOrderDao.observeOrder(it.toTxId()) }
         .asLiveData()
 
+    /** The merchant of the gift card order this tx refunds: empty when unknown, null if it isn't a refund. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val refundMerchant = _shownTxId
+        .filterNotNull()
+        .flatMapLatest { giftCardDao.observeRefundMerchant(it.toTxId()) }
+        .asLiveData()
+
     private val _contact = MutableLiveData<DashPayProfile?>()
     val contact: LiveData<DashPayProfile?>
         get() = _contact

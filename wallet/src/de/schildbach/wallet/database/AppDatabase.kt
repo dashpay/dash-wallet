@@ -44,6 +44,7 @@ import org.dash.wallet.common.data.entity.SwapOrder
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.GiftCardRefund
 import org.dash.wallet.features.exploredash.utils.RoomConverters
 import org.dash.wallet.integrations.maya.data.SwapOrderDao
 
@@ -55,6 +56,7 @@ import org.dash.wallet.integrations.maya.data.SwapOrderDao
         AddressMetadata::class,
         IconBitmap::class,
         GiftCard::class,
+        GiftCardRefund::class,
         DashPayProfile::class,
         DashPayContactRequest::class,
         UserAlert::class,
@@ -70,7 +72,7 @@ import org.dash.wallet.integrations.maya.data.SwapOrderDao
         SwapOrder::class,
         InstantSendLockEntry::class
     ],
-    version = 25, // if increasing version, we need migrations to preserve tx/addr metadata,
+    version = 26, // if increasing version, we need migrations to preserve tx/addr metadata,
     exportSchema = true
 )
 @TypeConverters(RoomConverters::class, BlockchainStateRoomConverters::class)

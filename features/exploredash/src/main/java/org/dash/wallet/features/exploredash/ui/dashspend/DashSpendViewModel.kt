@@ -68,6 +68,7 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.DenominationType
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.UpdatedMerchantDetails
+import org.dash.wallet.features.exploredash.data.dashspend.model.toRefund
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.data.explore.MerchantDao
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
@@ -1130,6 +1131,7 @@ class DashSpendViewModel @Inject constructor(
             )
         }
         giftCardDao.insertGiftCards(giftCard)
+        giftCards.firstOrNull()?.toRefund(txId)?.let { giftCardDao.insertRefund(it) }
     }
 
     fun setIsFixedDenomination(isFixed: Boolean?) {

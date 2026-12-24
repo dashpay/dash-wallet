@@ -19,11 +19,14 @@ package org.dash.wallet.features.exploredash.data.explore
 
 import androidx.room.Dao
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import com.google.zxing.BarcodeFormat
 import kotlinx.coroutines.flow.Flow
+import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.GiftCardRefund
 
 /**
  * txId query parameters are the raw 32 bytes of the transaction id (`Sha256Hash.bytes` /
@@ -59,4 +62,64 @@ interface GiftCardDao {
 
     @Query("SELECT * FROM gift_cards ORDER BY `index` ASC")
     fun observeGiftCards(): Flow<List<GiftCard>>
+
+    // Refunds of gift card orders
+
+    /** Keeps the row already there: it may name the refund. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertRefund(refund: GiftCardRefund): Long
+
+    @Query("SELECT * FROM gift_card_refunds WHERE paymentTxId = :paymentTxId")
+    suspend fun getRefund(paymentTxId: TxId): GiftCardRefund?
+
+    @Query("SELECT * FROM gift_card_refunds")
+    fun observeRefunds(): Flow<List<GiftCardRefund>>
+
+    @Query("SELECT * FROM gift_card_refunds WHERE refundTxId IS NOT NULL OR labeledTxId IS NOT NULL")
+    suspend fun getKnownRefunds(): List<GiftCardRefund>
+
+    /** The orders whose refund could still arrive: none is known, and no card was delivered. */
+    @Query(
+        """
+        SELECT * FROM gift_card_refunds r WHERE r.refundTxId IS NULL AND NOT EXISTS (
+            SELECT 1 FROM gift_cards c WHERE c.txId = r.paymentTxId AND (
+                IFNULL(c.number, '') != '' OR IFNULL(c.pin, '') != '' OR
+                IFNULL(c.barcodeValue, '') != '' OR IFNULL(c.merchantUrl, '') != ''
+            )
+        )
+    """
+    )
+    suspend fun getOpenRefunds(): List<GiftCardRefund>
+
+    /** Records a refund found by matching; never replaces one already known. */
+    @Query(
+        """
+        UPDATE gift_card_refunds SET refundTxId = :refundTxId
+        WHERE paymentTxId = :paymentTxId AND refundTxId IS NULL
+    """
+    )
+    suspend fun setMatchedRefund(paymentTxId: TxId, refundTxId: TxId): Int
+
+    /** Records the refund the provider named, over one found by matching. */
+    @Query("UPDATE gift_card_refunds SET refundTxId = :refundTxId WHERE paymentTxId = :paymentTxId")
+    suspend fun setNamedRefund(paymentTxId: TxId, refundTxId: TxId): Int
+
+    @Query("UPDATE gift_card_refunds SET labeledTxId = :labeledTxId WHERE paymentTxId = :paymentTxId")
+    suspend fun setRefundLabeled(paymentTxId: TxId, labeledTxId: TxId?)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM gift_card_refunds WHERE refundTxId = :txId)")
+    suspend fun isRefund(txId: TxId): Boolean
+
+    /** The merchant of the order [txId] refunds: empty when its name isn't stored, null when [txId] is no refund. */
+    @Query(
+        """
+        SELECT IFNULL(c.merchantName, '') FROM gift_card_refunds r
+        LEFT JOIN gift_cards c ON c.txId = r.paymentTxId
+        WHERE r.refundTxId = :txId ORDER BY c.`index` LIMIT 1
+    """
+    )
+    fun observeRefundMerchant(txId: TxId): Flow<String?>
+
+    @Query("DELETE FROM gift_card_refunds")
+    suspend fun clearRefunds()
 }

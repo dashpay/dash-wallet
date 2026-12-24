@@ -126,6 +126,9 @@ interface TransactionMetadataProvider {
     /** Every address mark (the address_metadata table): a few rows. */
     suspend fun getAddressMarks(): List<AddressMetadata>
 
+    /** The transactions that refund a gift card order: Transfer In unless the user chose otherwise. */
+    suspend fun getGiftCardRefundTxIds(): Set<TxId> = emptySet()
+
     fun observePresentableMetadata(): Flow<Map<TxId, PresentableTxMetadata>>
     suspend fun getIcon(iconId: TxId): Bitmap?
 

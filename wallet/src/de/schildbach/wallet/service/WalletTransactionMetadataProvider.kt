@@ -850,9 +850,11 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     /**
      * The tax category an address mark gives [txId] (a transfer to or from an exchange, a
-     * swap's receive address), or null. See [getAddressMetadata].
+     * swap's receive address), or null. See [getAddressMetadata]. A gift card refund is the
+     * user's own money coming back, so it is a Transfer In.
      */
-    private suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? = getAddressMetadata(txId)?.taxCategory
+    private suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? =
+        if (giftCardDao.isRefund(txId)) TaxCategory.TransferIn else getAddressMetadata(txId)?.taxCategory
 
     /**
      * The address mark for [txId] ([AddressMarks.markOf]). The addresses come from the SDK
@@ -871,6 +873,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override suspend fun getAddressMarks(): List<AddressMetadata> = addressMetadataDao.loadAll()
+
+    override suspend fun getGiftCardRefundTxIds(): Set<TxId> =
+        giftCardDao.getKnownRefunds().mapNotNullTo(HashSet()) { it.refundTxId }
 
     override suspend fun getAllTransactionMetadata(): List<TransactionMetadata> = transactionMetadataDao.load()
     
@@ -1060,6 +1065,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         transactionMetadataDao.clear()
         addressMetadataDao.clear()
         iconBitmapDao.clear()
+        giftCardDao.clearRefunds()
     }
 }
 

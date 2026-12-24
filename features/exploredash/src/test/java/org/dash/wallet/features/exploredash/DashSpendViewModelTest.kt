@@ -34,6 +34,7 @@ import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.GiftCardRefund
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.FiatValue
 import org.dash.wallet.common.services.BlockchainStateProvider
@@ -751,5 +752,21 @@ class DashSpendViewModelTest {
 
         assertEquals(3.0, viewModel.giftCardMerchant.value?.minCardPurchase)
         assertEquals(2000.0, viewModel.giftCardMerchant.value?.maxCardPurchase)
+    }
+
+    @Test
+    fun savingAnOrder_recordsWhereItIsRefunded_onlyWhenItHasAnAddress(): Unit = runBlocking {
+        val txId = "ab".repeat(32)
+        val giftCardDao = mock<GiftCardDao> {
+            onBlocking { insertRefund(any()) } doReturn 1L
+        }
+        val order = GiftCardInfo(id = "order-1", fiatAmount = "25", cryptoAmount = "0.5", refundAddress = "yRefund")
+        val viewModel = viewModel(mock(), giftCardDao = giftCardDao)
+
+        viewModel.saveGiftCardDummy(txId, listOf(order.copy(refundAddress = null)))
+        verify(giftCardDao, never()).insertRefund(any())
+
+        viewModel.saveGiftCardDummy(txId, listOf(order))
+        verify(giftCardDao).insertRefund(GiftCardRefund(TxId.wrap(txId), "yRefund", 50_000_000L))
     }
 }

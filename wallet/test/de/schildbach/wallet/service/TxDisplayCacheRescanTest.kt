@@ -103,6 +103,11 @@ class TxDisplayCacheRescanTest {
     /** Set by a test that stubs its own cutover state before [serviceWithWallet]. */
     private var cutoverStateStubbed = false
     private var service: TxDisplayCacheService? = null
+    private val noRefunds = mockk<GiftCardRefundReconciler> {
+        every { observeRefunds() } returns emptyFlow()
+        coEvery { reconcile(any(), any()) } returns
+            GiftCardRefundReconciler.Result(rowsChanged = false, complete = true)
+    }
 
     /**
      * A real [TxDisplayCacheService] at [cutover] with every feed but the
@@ -138,7 +143,8 @@ class TxDisplayCacheRescanTest {
             displayCacheRefreshBus = DisplayCacheRefreshBus(),
             dashPayConfig = dashPayConfig,
             cutoverUiDataService = { cutoverUi },
-            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) }
+            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) },
+            giftCardRefunds = { noRefunds }
         ).also { service = it }
     }
 
@@ -235,7 +241,8 @@ class TxDisplayCacheRescanTest {
             displayCacheRefreshBus = DisplayCacheRefreshBus(),
             dashPayConfig = dashPayConfig,
             cutoverUiDataService = { cutoverUi },
-            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) }
+            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) },
+            giftCardRefunds = { noRefunds }
         ).also { service = it }
     }
 
