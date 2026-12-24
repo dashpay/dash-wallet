@@ -37,7 +37,6 @@ import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
-import org.dash.wallet.features.exploredash.data.dashspend.model.toRefund
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
@@ -104,7 +103,6 @@ class GiftCardDetailsCardsRelayTest {
             onBlocking { getCardForTransaction(any()) } doReturn listOf(pendingCard)
             onBlocking { getRefund(any()) } doReturn storedRefund
             onBlocking { insertRefund(any()) } doReturn 1L
-            onBlocking { setNamedRefund(any(), any()) } doReturn 1
         }
         val metadata = mock<TransactionMetadata> {
             on { service } doReturn ServiceName.CardsRelay
@@ -503,62 +501,45 @@ class GiftCardDetailsCardsRelayTest {
         assertTrue(viewModel.uiState.value.pollingStopped)
     }
 
-    @Test
-    fun refundedOrder_recordsItsRefundAddress_andTheRefundItNames() {
-        val refundTxId = "3F".repeat(32)
-        val order = rejected("REFUNDED", refundTxId, "0.4999").map {
-            it.copy(refundAddress = "yRefund", cryptoAmount = "0.5")
-        }
-        val viewModel = viewModel(signedIn { onBlocking { getGiftCard(orderId) } doReturn order })
-        viewModel.init(txId)
-        viewModel.awaitState { it.status == GiftCardStatus.REJECTED }
-
-        verifyBlocking(giftCardDao) { insertRefund(GiftCardRefund(TxId.wrap(txId), "yRefund", 50_000_000L)) }
-        verifyBlocking(giftCardDao) { setNamedRefund(TxId.wrap(txId), TxId.wrap(refundTxId.lowercase())) }
-    }
-
-    @Test
-    fun namedRefund_isKept_whenTheOrderHasNoAmount_andReplacesTheSameOneMatched() {
-        val refundTxId = TxId.wrap("3f".repeat(32))
-        val payment = TxId.wrap(txId)
-        val order = rejected("REFUNDED", refundTxId.toString()).map { it.copy(cryptoAmount = null) }
-        val matched = GiftCardRefund(payment, "yRefund", 50_000_000L, refundTxId)
-        for (stored in listOf(null, matched)) {
-            val viewModel = viewModel(
-                signedIn { onBlocking { getGiftCard(orderId) } doReturn order },
-                storedRefund = stored
-            )
-            viewModel.init(txId)
-            viewModel.awaitState { it.status == GiftCardStatus.REJECTED }
-
-            val named = GiftCardRefund(payment, null, null, refundTxId, isNamed = true)
-            verifyBlocking(giftCardDao) { insertRefund(named) }
-            verifyBlocking(giftCardDao) { setNamedRefund(payment, refundTxId) }
-        }
-    }
-
-    @Test
-    fun recordedRefund_isNotWrittenAgain_andAnUnusableIdIsIgnored() {
-        val stored = GiftCardRefund(TxId.wrap(txId), "yRefund", 50_000_000L)
-        val order = rejected("REFUNDED", "3f2a").map { it.copy(refundAddress = "yRefund", cryptoAmount = "0.5") }
+    private fun openOrder(order: List<GiftCardInfo>, storedRefund: GiftCardRefund? = null) {
         val viewModel = viewModel(
             signedIn { onBlocking { getGiftCard(orderId) } doReturn order },
-            storedRefund = stored
+            storedRefund = storedRefund
         )
         viewModel.init(txId)
-        viewModel.awaitState { it.status == GiftCardStatus.REJECTED }
-
-        verifyBlocking(giftCardDao, never()) { insertRefund(any()) }
-        verifyBlocking(giftCardDao, never()) { setNamedRefund(any(), any()) }
+        viewModel.awaitState { it.status == order.first().status }
     }
 
     @Test
-    fun toRefund_needsAnAddressAndADashAmount() {
-        val order = GiftCardInfo(id = orderId, refundAddress = "yRefund", cryptoAmount = "0.12345678")
-        assertEquals(GiftCardRefund(TxId.wrap(txId), "yRefund", 12_345_678L), order.toRefund(txId))
-        listOf(null, "", "abc", "0", "-1", "0.123456789").forEach {
-            assertEquals(null, order.copy(cryptoAmount = it).toRefund(txId))
+    fun namedRefund_isRecorded_ofAWholeOrderAndOfSomeOfItsCards() {
+        val refund = GiftCardRefund(TxId.wrap(txId), TxId.wrap("3f".repeat(32)))
+        val whole = rejected("REFUNDED", "3F".repeat(32), "0.4999")
+        val partial = listOf(
+            GiftCardInfo(
+                id = orderId,
+                status = GiftCardStatus.FULFILLED,
+                partialRefundCards = 1,
+                partialRefundStatus = "REFUNDED",
+                partialRefundTxId = "3f".repeat(32)
+            )
+        )
+        for (order in listOf(whole, partial)) {
+            openOrder(order)
+            verifyBlocking(giftCardDao) { insertRefund(refund) }
         }
-        assertEquals(null, order.copy(refundAddress = null).toRefund(txId))
+    }
+
+    @Test
+    fun namedRefund_isWrittenOnlyWhenItIsNew_andAnUnusableIdIsIgnored() {
+        val stored = GiftCardRefund(TxId.wrap(txId), TxId.wrap("3f".repeat(32)))
+        openOrder(rejected("REFUNDED", "3f".repeat(32)), stored)
+        verifyBlocking(giftCardDao, never()) { insertRefund(any()) }
+        verifyBlocking(giftCardDao, never()) { updateRefund(any(), any()) }
+
+        openOrder(rejected("REFUNDED", "4f".repeat(32)), stored)
+        verifyBlocking(giftCardDao) { updateRefund(stored.paymentTxId, TxId.wrap("4f".repeat(32))) }
+
+        openOrder(rejected("REFUNDED", "3f2a"))
+        verifyBlocking(giftCardDao, never()) { insertRefund(any()) }
     }
 }

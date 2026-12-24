@@ -54,7 +54,6 @@ import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.Barcode
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.dashspend.model.namedRefund
-import org.dash.wallet.features.exploredash.data.dashspend.model.toRefund
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
@@ -956,25 +955,23 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     /**
-     * Keeps what the order says about its refund, for the transaction list: its address, when the order was
-     * placed on another install or before it was stored, and the refund itself once CardsRelay names it.
-     * Only a label depends on it, so a failure doesn't stop the order from being shown.
+     * Keeps the refund CardsRelay names, for the transaction list. Only a label and a default tax category
+     * depend on it, so a failure doesn't stop the order from being shown.
      */
     private suspend fun recordRefund(txid: String, giftCard: GiftCardInfo) {
+        val refundTxId = giftCard.namedRefund() ?: return
         try {
             val paymentTxId = TxId.wrap(txid)
             val stored = giftCardDao.getRefund(paymentTxId)
-            if (stored == null) giftCard.toRefund(txid)?.let { giftCardDao.insertRefund(it) }
-            val refundTxId = giftCard.namedRefund()
-            if (refundTxId != null && (stored?.isNamed != true || refundTxId != stored.refundTxId)) {
-                // without the order's address or amount there is no row yet, and the refund's name is enough
-                giftCardDao.insertRefund(GiftCardRefund(paymentTxId, null, null, refundTxId, isNamed = true))
-                giftCardDao.setNamedRefund(paymentTxId, refundTxId)
+            if (stored == null) {
+                giftCardDao.insertRefund(GiftCardRefund(paymentTxId, refundTxId))
+            } else if (stored.refundTxId != refundTxId) {
+                giftCardDao.updateRefund(paymentTxId, refundTxId)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("could not record the refund details of the order paid by {}", txid, e)
+            log.warn("could not record the refund of the order paid by {}", txid, e)
         }
     }
 

@@ -382,8 +382,7 @@ class AppDatabaseMigrations {
             override fun migrate(database: SupportSQLiteDatabase) {
                 database.execSQL(
                     "CREATE TABLE IF NOT EXISTS `gift_card_refunds` (`paymentTxId` BLOB NOT NULL, " +
-                        "`address` TEXT, `amountDuffs` INTEGER, `refundTxId` BLOB, " +
-                        "`isNamed` INTEGER NOT NULL, `labeledTxId` BLOB, PRIMARY KEY(`paymentTxId`))"
+                        "`refundTxId` BLOB NOT NULL, `labeledTxId` BLOB, PRIMARY KEY(`paymentTxId`))"
                 )
             }
         }

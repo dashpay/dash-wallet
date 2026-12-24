@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 26,
-    "identityHash": "4e30f35aefb668da2b975320f870c31d",
+    "identityHash": "701bfce14496989361e4c6056d6e50fb",
     "entities": [
       {
         "tableName": "exchange_rates",
@@ -332,7 +332,7 @@
       },
       {
         "tableName": "gift_card_refunds",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`paymentTxId` BLOB NOT NULL, `address` TEXT, `amountDuffs` INTEGER, `refundTxId` BLOB, `isNamed` INTEGER NOT NULL, `labeledTxId` BLOB, PRIMARY KEY(`paymentTxId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`paymentTxId` BLOB NOT NULL, `refundTxId` BLOB NOT NULL, `labeledTxId` BLOB, PRIMARY KEY(`paymentTxId`))",
         "fields": [
           {
             "fieldPath": "paymentTxId",
@@ -341,27 +341,9 @@
             "notNull": true
           },
           {
-            "fieldPath": "address",
-            "columnName": "address",
-            "affinity": "TEXT",
-            "notNull": false
-          },
-          {
-            "fieldPath": "amountDuffs",
-            "columnName": "amountDuffs",
-            "affinity": "INTEGER",
-            "notNull": false
-          },
-          {
             "fieldPath": "refundTxId",
             "columnName": "refundTxId",
             "affinity": "BLOB",
-            "notNull": false
-          },
-          {
-            "fieldPath": "isNamed",
-            "columnName": "isNamed",
-            "affinity": "INTEGER",
             "notNull": true
           },
           {
@@ -1425,7 +1407,7 @@
     "views": [],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '4e30f35aefb668da2b975320f870c31d')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '701bfce14496989361e4c6056d6e50fb')"
     ]
   }
 }

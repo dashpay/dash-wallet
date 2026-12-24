@@ -22,28 +22,15 @@ import androidx.room.PrimaryKey
 import org.dash.wallet.common.data.TxId
 
 /**
- * Where a gift card order is refunded, and the refund once it is known. Written with the order's cards,
- * before the payment [paymentTxId] is sent, so a refund can be recognized without asking the provider.
+ * The refund of a gift card order, as the provider names it. Recognized by the transaction it names only: an
+ * order's refund address is shared with other orders and the Receive screen, so address and amount prove nothing
+ * (https://github.com/dashpay/dash-wallet/issues/1885).
  */
 @Entity(tableName = "gift_card_refunds")
 data class GiftCardRefund(
+    /** The transaction that paid for the order. */
     @PrimaryKey val paymentTxId: TxId,
-    /**
-     * The address of this wallet the order gave the provider. Orders can share one, see [amountDuffs].
-     * Null when it isn't known; then only a refund the provider names is recognized.
-     */
-    val address: String?,
-    /** What the order was paid, in duffs: a refund is this amount less a network fee. Null like [address]. */
-    val amountDuffs: Long?,
-    /** The refund: matched by address and amount, or named by the provider, see [isNamed]. */
-    val refundTxId: TxId? = null,
-    /** The provider named [refundTxId], which is final. A matched one is withdrawn if another payment fits too. */
-    val isNamed: Boolean = false,
+    val refundTxId: TxId,
     /** The history row titled as this order's refund, so the title can be taken back if [refundTxId] changes. */
     val labeledTxId: TxId? = null
-) {
-    /** Leaves out the address and the amount. */
-    override fun toString(): String =
-        "GiftCardRefund(paymentTxId=$paymentTxId, refundTxId=$refundTxId, isNamed=$isNamed, " +
-            "labeledTxId=$labeledTxId)"
-}
+)

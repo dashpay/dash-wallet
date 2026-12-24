@@ -102,7 +102,7 @@ class AppDatabaseMigration25to26Test {
             assertEquals("Acme", dao.getCardForTransaction(paymentTxId.bytes).single().merchantName)
             assertNull(dao.getRefund(paymentTxId))
 
-            val refund = GiftCardRefund(paymentTxId, "yRefund", 100_000L)
+            val refund = GiftCardRefund(paymentTxId, TxId.wrap("cd".repeat(32)))
             dao.insertRefund(refund)
             assertEquals(refund, dao.getRefund(paymentTxId))
             assertEquals(26, db.openHelper.readableDatabase.version)

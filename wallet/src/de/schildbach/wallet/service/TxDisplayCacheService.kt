@@ -124,8 +124,7 @@ class TxDisplayCacheService @Inject constructor(
     // Lazy for the same reason: it pulls in the SDK sync graph, and only the
     // post-cutover completeness check reads it.
     private val l1SyncStatusService: dagger.Lazy<L1SyncStatusService>,
-    // Lazy for the same reason: it reads addresses from the SDK store.
-    private val giftCardRefunds: dagger.Lazy<GiftCardRefundReconciler>
+    private val giftCardRefunds: GiftCardRefundReconciler
 ) {
 
     companion object {
@@ -597,6 +596,7 @@ class TxDisplayCacheService @Inject constructor(
                             result
                         }
                         txDisplayCacheDao.insertAll(entries)
+                        titleRefundsAfterDashjWrite()
                         dashjRebuildWrote = true
                     }
                 }
@@ -737,7 +737,7 @@ class TxDisplayCacheService @Inject constructor(
 
         // An order that names its refund, when its details are opened, writes no display row.
         serviceScope.launch {
-            giftCardRefunds.get().observeRefunds()
+            giftCardRefunds.observeRefunds()
                 .distinctUntilChanged()
                 .onEachSurviving("gift card refunds") {
                     if (!reconcileSafely("refund rows") { reconcileRefundRows() }) metadataRetry.schedule()
@@ -1227,6 +1227,7 @@ class TxDisplayCacheService @Inject constructor(
                     DashjRebuildMode.SEED_MISSING -> txDisplayCacheDao.seedMissing(allEntries, groupEntries)
                     DashjRebuildMode.NONE -> Unit
                 }
+                if (current != DashjRebuildMode.NONE) titleRefundsAfterDashjWrite()
                 current
             }
             if (written != null) {
@@ -1488,6 +1489,7 @@ class TxDisplayCacheService @Inject constructor(
                     // "Received +change"/no-contact misread for a contact send the SDK already
                     // corrected — merge so contact identity and direction/shape are preserved.
                     txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(displayEntries))
+                    titleRefundsAfterDashjWrite()
                     val afterCount = txDisplayCacheDao.getCount()
                     if (afterCount != beforeCount) {
                         log.info(
@@ -1664,6 +1666,7 @@ class TxDisplayCacheService @Inject constructor(
         displayCacheRefreshBus.rowWrites.withLock {
             if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
             txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(entries))
+            titleRefundsAfterDashjWrite()
         }
     }
 
@@ -1827,18 +1830,29 @@ class TxDisplayCacheService @Inject constructor(
         )
     }
 
-    /** Finds gift card refunds and titles their rows ([GiftCardRefundReconciler]). */
+    /** Titles the rows of gift card refunds ([GiftCardRefundReconciler]). */
     private suspend fun reconcileRefundRows() {
-        val result = giftCardRefunds.get().reconcile(
-            refundTitle = { merchant ->
-                walletApplication.getString(TransactionRowView.refundTitleRes(merchant), merchant ?: "")
-            },
-            receivedTitle = walletApplication.getString(R.string.transaction_row_status_received)
-        )
-        if (result.rowsChanged) _currentPagingSource.value?.invalidate()
-        // e.g. the SDK store isn't open yet, and nothing may write a row once it is
-        if (!result.complete) metadataRetry.schedule()
+        if (giftCardRefunds.titleRows(::refundRowTitle, receivedRowTitle())) {
+            _currentPagingSource.value?.invalidate()
+        }
     }
+
+    /**
+     * The same for rows dashj has just written: they are rendered from the transaction, which doesn't know it
+     * is a refund. Call it in the same hold of the row-write lock as the write.
+     */
+    private suspend fun titleRefundsAfterDashjWrite() {
+        val titled = reconcileSafely("refund rows") {
+            giftCardRefunds.titleRowsLocked(::refundRowTitle, receivedRowTitle())
+        }
+        if (!titled) metadataRetry.schedule()
+    }
+
+    private fun refundRowTitle(merchant: String?): String =
+        walletApplication.getString(TransactionRowView.refundTitleRes(merchant), merchant ?: "")
+
+    private fun receivedRowTitle(): String =
+        walletApplication.getString(R.string.transaction_row_status_received)
 
     /**
      * Re-apply the gift-card decoration to every already-cached row whose txid has

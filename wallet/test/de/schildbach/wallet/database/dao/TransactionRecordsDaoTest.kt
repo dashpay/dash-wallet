@@ -53,6 +53,7 @@ class TransactionRecordsDaoTest {
 
     private val txId: TxId =
         TxId.wrap("00000000000000000000000000000000000000000000000000000000000000a1")
+    private val refundTxId = TxId.wrap("cd".repeat(32))
     private val otherTxId: TxId =
         TxId.wrap("00000000000000000000000000000000000000000000000000000000000000b2")
 
@@ -97,8 +98,8 @@ class TransactionRecordsDaoTest {
     fun `forgetTransaction clears every table for that transaction only`() = runBlocking {
         seed(txId)
         seed(otherTxId)
-        db.giftCardDao().insertRefund(GiftCardRefund(txId, "yRefund", 1_000L))
-        db.giftCardDao().insertRefund(GiftCardRefund(otherTxId, "yRefund", 1_000L))
+        db.giftCardDao().insertRefund(GiftCardRefund(txId, refundTxId))
+        db.giftCardDao().insertRefund(GiftCardRefund(otherTxId, refundTxId))
 
         val removedCards = dao.forgetTransaction(txId)
 
@@ -107,7 +108,7 @@ class TransactionRecordsDaoTest {
         // an unrelated purchase must be untouched
         assertEquals(Triple(1, 1, 1), rowCounts(otherTxId))
         assertEquals(null, db.giftCardDao().getRefund(txId))
-        assertEquals("yRefund", db.giftCardDao().getRefund(otherTxId)?.address)
+        assertEquals(refundTxId, db.giftCardDao().getRefund(otherTxId)?.refundTxId)
     }
 
     @Test

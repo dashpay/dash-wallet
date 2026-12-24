@@ -2,8 +2,6 @@ package org.dash.wallet.features.exploredash.data.dashspend.model
 
 import com.google.zxing.BarcodeFormat
 import org.dash.wallet.common.data.TxId
-import org.dash.wallet.common.data.entity.GiftCardRefund
-import java.math.BigDecimal
 
 enum class GiftCardStatus {
     UNPAID,
@@ -38,8 +36,6 @@ data class GiftCardInfo(
     val paymentUrls: Map<String, String>? = buildMap { },
     /** Why a rejected order was rejected, where the service says (CardsRelay: REFUND_PENDING, REFUNDED, ...). */
     val rejectionReason: String? = null,
-    /** The address of this wallet a refund of the order goes to, where the service takes one. */
-    val refundAddress: String? = null,
     /** The refund transaction, once the service has sent one. */
     val refundTxId: String? = null,
     /** The DASH refunded (after the network fee), when the service gives it. */
@@ -47,7 +43,9 @@ data class GiftCardInfo(
     /** Cards of a multi-card order that could not be issued and are refunded, if any. */
     val partialRefundCards: Int? = null,
     /** REFUND_PENDING or REFUNDED for [partialRefundCards]. */
-    val partialRefundStatus: String? = null
+    val partialRefundStatus: String? = null,
+    /** The transaction that refunds [partialRefundCards], once the service has sent it. */
+    val partialRefundTxId: String? = null
 ) {
     override fun toString(): String {
         return "GiftCardInfo(id='$id', merchantName='$merchantName', status=$status, " +
@@ -63,22 +61,10 @@ data class GiftCardInfo(
     }
 }
 
-/** Where the order paid by [paymentTxId] is refunded, or null when the service gave no address or DASH amount. */
-fun GiftCardInfo.toRefund(paymentTxId: String): GiftCardRefund? {
-    val address = refundAddress?.takeIf { it.isNotBlank() } ?: return null
-    val duffs = try {
-        BigDecimal(cryptoAmount?.trim().orEmpty()).movePointRight(DASH_DECIMALS).longValueExact()
-    } catch (e: ArithmeticException) {
-        return null
-    } catch (e: NumberFormatException) {
-        return null
-    }
-    return if (duffs > 0) GiftCardRefund(TxId.wrap(paymentTxId), address, duffs) else null
-}
+/** The refund transaction the service names, of the whole order or some of its cards; null without a usable id. */
+fun GiftCardInfo.namedRefund(): TxId? = listOfNotNull(refundTxId, partialRefundTxId)
+    .map { it.trim() }
+    .firstOrNull { TX_ID.matches(it) }
+    ?.let { TxId.wrap(it.lowercase()) }
 
-/** The refund transaction the service names, or null when it names none or not a transaction id. */
-fun GiftCardInfo.namedRefund(): TxId? =
-    refundTxId?.trim()?.takeIf { TX_ID.matches(it) }?.let { TxId.wrap(it.lowercase()) }
-
-private const val DASH_DECIMALS = 8
 private val TX_ID = Regex("[0-9a-fA-F]{64}")

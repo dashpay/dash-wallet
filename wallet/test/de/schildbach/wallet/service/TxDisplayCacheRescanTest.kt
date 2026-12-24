@@ -105,8 +105,8 @@ class TxDisplayCacheRescanTest {
     private var service: TxDisplayCacheService? = null
     private val noRefunds = mockk<GiftCardRefundReconciler> {
         every { observeRefunds() } returns emptyFlow()
-        coEvery { reconcile(any(), any()) } returns
-            GiftCardRefundReconciler.Result(rowsChanged = false, complete = true)
+        coEvery { titleRows(any(), any()) } returns false
+        coEvery { titleRowsLocked(any(), any()) } returns false
     }
 
     /**
@@ -144,7 +144,7 @@ class TxDisplayCacheRescanTest {
             dashPayConfig = dashPayConfig,
             cutoverUiDataService = { cutoverUi },
             l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) },
-            giftCardRefunds = { noRefunds }
+            giftCardRefunds = noRefunds
         ).also { service = it }
     }
 
@@ -242,7 +242,7 @@ class TxDisplayCacheRescanTest {
             dashPayConfig = dashPayConfig,
             cutoverUiDataService = { cutoverUi },
             l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) },
-            giftCardRefunds = { noRefunds }
+            giftCardRefunds = noRefunds
         ).also { service = it }
     }
 
@@ -681,6 +681,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { cache.transactionsLoaded.value }
         // Rows and memberships in one transaction, through one DAO call.
         coVerify(timeout = 5_000) { displayDao.seedMissing(any(), any()) }
+        coVerify(timeout = 5_000) { noRefunds.titleRowsLocked(any(), any()) }
         coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
         coVerify(exactly = 0) { groupDao.replaceAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
@@ -804,6 +805,8 @@ class TxDisplayCacheRescanTest {
         txStream.emit(tx)
         awaitTrue { insertedRows.isNotEmpty() }
         assertEquals(tx.txId.toString(), insertedRows.last().first().rowId)
+        // ...where dashj rendered it without its refund title, which is put back
+        coVerify(timeout = 5_000) { noRefunds.titleRowsLocked(any(), any()) }
         // ...and nothing was ever persisted from the failed emission's window.
         assertTrue(insertedRows.flatten().all { it.rowId == tx.txId.toString() })
         coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }

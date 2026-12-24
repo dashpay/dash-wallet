@@ -875,7 +875,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
     override suspend fun getAddressMarks(): List<AddressMetadata> = addressMetadataDao.loadAll()
 
     override suspend fun getGiftCardRefundTxIds(): Set<TxId> =
-        giftCardDao.getKnownRefunds().mapNotNullTo(HashSet()) { it.refundTxId }
+        giftCardDao.getRefunds().mapTo(HashSet()) { it.refundTxId }
 
     override suspend fun getAllTransactionMetadata(): List<TransactionMetadata> = transactionMetadataDao.load()
     
