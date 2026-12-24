@@ -1052,6 +1052,16 @@ class ShieldedTransferViewModelTest {
     }
 
     @Test
+    fun typedFiatAmount_isNoAmount_atARateTooLargeToHold() = runTest(dispatcher) {
+        every { exchangeRates.observeExchangeRate(any()) } returns flowOf(ExchangeRate("USD", "184467440737.09551617"))
+        val vm = viewModel()
+        vm.onCurrencySelected(dashMode = false)
+        "0.01".forEach { vm.onKeyInput(it.toString()) } // the rate wrapped to 0.00000001
+        assertEquals(Dash.ZERO, vm.uiState.value.amount)
+        assertFalse(vm.uiState.value.canContinue)
+    }
+
+    @Test
     fun pinnedAmount_fiatMode_reRendersPrimaryTextOnRateUpdate() = runTest(dispatcher) {
         val rateFlow = MutableStateFlow<ExchangeRate?>(ExchangeRate("USD", "100.00"))
         every { exchangeRates.observeExchangeRate(any()) } returns rateFlow

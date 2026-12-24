@@ -132,7 +132,9 @@ class ShieldedHistoryRowSync internal constructor(
             // currency. A failed setting read throws (no fallback currency is stamped).
             val code = walletUIConfig.getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY)
                 ?: Constants.DEFAULT_EXCHANGE_CURRENCY
-            exchangeRatesDao.getExchangeRateForCurrency(code)?.fiat?.let { TxStoredRate(it.currencyCode, it.value) }
+            exchangeRatesDao.getExchangeRateForCurrency(code)?.fiat
+                ?.takeIf { it.isPositive }
+                ?.let { TxStoredRate(it.currencyCode, it.value) }
         },
         rateAvailability = walletUIConfig.observePreservingErrors(WalletUIConfig.SELECTED_CURRENCY)
             .flatMapLatest { selected ->

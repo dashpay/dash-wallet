@@ -1127,6 +1127,19 @@ class InternalTransferViewModelTest {
         assertFalse(viewModel.state.canContinue)
     }
 
+    @Test
+    fun `a typed fiat amount is no amount at a rate too large to hold`() {
+        rate.value = ExchangeRate("USD", "100")
+        service.balances.getValue(CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.onCurrencySelected(dashMode = false)
+        viewModel.type("0.01")
+        assertTrue(viewModel.state.amount.isPositive)
+        rate.value = ExchangeRate("USD", "184467440737.09551617") // it wrapped to 0.00000001
+        assertEquals(Dash.ZERO, viewModel.state.amount)
+        assertFalse(viewModel.state.canContinue)
+    }
+
     /** One DASH has a fiat value at the first rate, 2 DASH do not; the others are no usable rate. */
     private val ratesWithNoFiatValue = listOf("90000000000", "0", "-30").map { ExchangeRate("USD", it) }
 

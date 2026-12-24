@@ -246,7 +246,7 @@ public class WalletBalanceWidgetProvider extends AppWidgetProvider {
 
                 final ExchangeRate exchangeRate = widgetData.exchangeRate;
                 final Spannable localBalanceStr;
-                if (exchangeRate != null) {
+                if (exchangeRate != null && exchangeRate.getFiat().isPositive()) {
                     org.dash.wallet.common.money.ExchangeRate rate = new org.dash.wallet.common.money.ExchangeRate(
                             org.dash.wallet.common.money.Coin.COIN, exchangeRate.getFiat());
                     final org.dash.wallet.common.money.Fiat localBalance =

@@ -126,7 +126,7 @@ class ConvertViewViewModel @Inject constructor(
         this._selectedLocalExchangeRate.value = selectedLocalExchangeRate.value?.currencyCode?.let {
             val cleanedValue = 1.toBigDecimal() / account.currencyToDashExchangeRate
             val bd = cleanedValue.setScale(8, RoundingMode.HALF_UP)
-            ExchangeRate(it, bd.toString())
+            ExchangeRate(it, bd.toString()).takeIf { rate -> rate.fiat.isPositive }
         }
         this._selectedCryptoCurrencyAccount.value = account
 

@@ -2,6 +2,7 @@ package de.schildbach.wallet.rates
 
 import androidx.lifecycle.MutableLiveData
 import de.schildbach.wallet.database.dao.ExchangeRatesDao
+import de.schildbach.wallet.ui.payments.username.usableRateOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -9,6 +10,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.CurrencyInfo
@@ -132,9 +134,9 @@ class ExchangeRatesRepository @Inject constructor(
         return lastUpdated == 0L || now - lastUpdated > UPDATE_FREQ_MS
     }
 
-    // This will return null if not found
+    // This will return null if not found, or if the stored rate is not a usable one
     override suspend fun getExchangeRate(currencyCode: String): ExchangeRate? =
-        exchangeRatesDao.getExchangeRateForCurrency(currencyCode)
+        exchangeRatesDao.getExchangeRateForCurrency(currencyCode)?.takeIf { usableRateOrNull(it) != null }
 
     override suspend fun cleanupObsoleteCurrencies() {
         exchangeRatesDao.delete(CurrencyInfo.obsoleteCurrencyMap.keys)
@@ -147,11 +149,12 @@ class ExchangeRatesRepository @Inject constructor(
         return exchangeRatesDao.observeAll()
     }
 
-    override fun observeExchangeRate(currencyCode: String): Flow<ExchangeRate> {
+    // Emits null while there is no rate, or the stored one is not usable (see usableRateOrNull)
+    override fun observeExchangeRate(currencyCode: String): Flow<ExchangeRate?> {
         if (shouldRefresh()) {
             refreshRates()
         }
-        return exchangeRatesDao.observeRate(currencyCode)
+        return exchangeRatesDao.observeRate(currencyCode).map { rate -> rate.takeIf { usableRateOrNull(it) != null } }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

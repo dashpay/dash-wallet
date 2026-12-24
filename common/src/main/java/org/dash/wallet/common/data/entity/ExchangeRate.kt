@@ -62,10 +62,15 @@ open class ExchangeRate : Parcelable {
         currency = input.readSerializable() as Currency?
     }
 
+    /**
+     * The value of one Dash, cut to [Fiat.SMALLEST_UNIT_EXPONENT] decimals. Zero, which is no usable
+     * rate, when [rate] is more than a [Fiat] can hold: it is never wrapped into another rate.
+     */
     val fiat: Fiat
         get() {
-            val value = BigDecimal(rate).movePointRight(Fiat.SMALLEST_UNIT_EXPONENT).toLong()
-            return Fiat.valueOf(currencyCode, value)
+            val value = BigDecimal(rate)
+            if (value.abs() > MAX_RATE) return Fiat.valueOf(currencyCode, 0)
+            return Fiat.valueOf(currencyCode, value.movePointRight(Fiat.SMALLEST_UNIT_EXPONENT).toLong())
         }
 
     override fun toString(): String {
@@ -120,6 +125,9 @@ open class ExchangeRate : Parcelable {
     }
 
     companion object CREATOR : Parcelable.Creator<ExchangeRate> {
+        /** The largest rate a [Fiat] holds. */
+        private val MAX_RATE = BigDecimal.valueOf(Long.MAX_VALUE, Fiat.SMALLEST_UNIT_EXPONENT)
+
         override fun createFromParcel(parcel: Parcel): ExchangeRate {
             return ExchangeRate(parcel)
         }

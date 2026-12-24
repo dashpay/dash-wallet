@@ -186,6 +186,17 @@ class ShieldedSendViewModelTest {
     }
 
     @Test
+    fun typedFiatAmount_isNoAmount_atARateTooLargeToHold() = runTest(dispatcher) {
+        every { exchangeRates.observeExchangeRate(any()) } returns flowOf(ExchangeRate("USD", "184467440737.09551617"))
+        val vm = viewModel()
+        vm.onAddressChanged(address)
+        vm.onCurrencySelected(dashMode = false)
+        vm.typeAmount("0.01") // the rate wrapped to 0.00000001
+        assertEquals(Dash.ZERO, vm.uiState.value.amount)
+        assertFalse(vm.uiState.value.canContinue)
+    }
+
+    @Test
     fun poolLeavesReady_withTheSheetOpen_confirmClosesItWithoutSubmitting() = runTest(dispatcher) {
         val vm = viewModel()
         vm.onAddressChanged(address)

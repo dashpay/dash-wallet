@@ -148,7 +148,7 @@ internal fun maxCreditsOf(shown: Dash): Long = try {
     Long.MAX_VALUE
 }
 
-/** [rate] as fiat per DASH; null (no rate) when it is absent, malformed or not positive. */
+/** [rate] as fiat per DASH; null (no rate) when it is absent, malformed, not positive or too large. */
 internal fun usableRateOrNull(rate: ExchangeRate?): Fiat? {
     if (rate?.rate == null) return null
     val fiat = try {

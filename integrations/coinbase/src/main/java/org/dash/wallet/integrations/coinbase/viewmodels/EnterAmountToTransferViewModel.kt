@@ -323,7 +323,7 @@ class EnterAmountToTransferViewModel @Inject constructor(
     fun getExchangeRate(): ExchangeRate? {
         return coinbaseExchangeRate?.let {
             val rate = BigDecimal.ONE.divide(it.currencyToDashExchangeRate, 10, RoundingMode.HALF_UP)
-            ExchangeRate(localCurrencyCode, rate.toString())
+            ExchangeRate(localCurrencyCode, rate.toString()).takeIf { it.fiat.isPositive }
         }
     }
 

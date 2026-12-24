@@ -52,7 +52,7 @@ interface ConfirmTransactionService {
         activity,
         address,
         amount,
-        exchangeRate?.let { ExchangeRate(Coin.COIN, it.fiat) },
+        exchangeRate?.fiat?.takeIf { it.isPositive }?.let { ExchangeRate(Coin.COIN, it) },
         fee,
         total,
         payeeName,

@@ -155,6 +155,11 @@ class UsernamePayAmountTest {
             assertNull("rate $rate", usableRateOrNull(ExchangeRate("USD", rate)))
         }
         assertNull(usableRateOrNull(null))
+        // Too large for a Long of fiat units: it wrapped to 0.00000001, and to a negative one.
+        assertNull(usableRateOrNull(ExchangeRate("USD", "184467440737.09551617")))
+        assertNull(usableRateOrNull(ExchangeRate("USD", "92233720368.54775808")))
+        // More decimals than a fiat unit has are cut, not refused.
+        assertEquals(Fiat.parseFiat("USD", "30.12345678"), usableRateOrNull(ExchangeRate("USD", "30.123456789")))
     }
 
     @Test
