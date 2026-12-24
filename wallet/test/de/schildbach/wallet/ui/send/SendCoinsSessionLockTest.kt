@@ -135,8 +135,10 @@ class SendCoinsSessionLockTest {
     private val logoutListener = slot<AutoLogout.OnLogoutListener>()
     private var sessionTimedOut = false
     private var autoLogoutEnabled = true
-    private val autoLogout = spyk(AutoLogout(mockk(relaxed = true))) {
-        keepLockedUntilPinEntered = false
+    private var autoLogout = newAutoLogout().apply { keepLockedUntilPinEntered = false }
+
+    /** As in a new process: locked until the PIN is entered. */
+    private fun newAutoLogout() = spyk(AutoLogout(mockk(relaxed = true))) {
         every { shouldLogout() } answers { sessionTimedOut }
         every { setOnLogoutListener(capture(logoutListener)) } returns Unit
     }
@@ -179,8 +181,10 @@ class SendCoinsSessionLockTest {
     private val biometrics = mockk<BiometricHelper>(relaxed = true) {
         every { isEnabled } answers { biometricsEnabled }
         every { getPassword(any(), any(), any()) } answers {
+            val replaced = pendingPrompt
             biometricEvents += if (secondArg()) "lock screen prompt" else "send prompt"
             pendingPrompt = thirdArg()
+            replaced?.invoke(null, null)
         }
         every { cancelPending() } answers {
             pendingPrompt?.let {
@@ -1146,14 +1150,15 @@ class SendCoinsSessionLockTest {
 
     /**
      * The system destroys the stopped activity, with [meanwhile] after its state was saved, and
-     * restores it, with the amount's view model.
+     * restores it after [whileDestroyed], with the amount's view model.
      */
-    private fun destroyAndRestore(meanwhile: () -> Unit = {}) {
+    private fun destroyAndRestore(whileDestroyed: () -> Unit = {}, meanwhile: () -> Unit = {}) {
         val state = Bundle()
         controller.pause().stop().saveInstanceState(state)
         val savedAmount = SavedStateHandle(amountState.keys().associateWith { amountState.get<Any>(it) })
         meanwhile()
         controller.destroy()
+        whileDestroyed()
         amountState = savedAmount
         enterAmountViewModel = enterAmountViewModelOf(savedAmount)
         controller = buildHost(keepUnlocked = true)
@@ -1317,5 +1322,213 @@ class SendCoinsSessionLockTest {
         timerLocks()
 
         assertAmountCleared()
+    }
+
+    /** Another wallet window beside the send screen, both resumed; the timer calls this one now. */
+    private fun openOtherWindow(): HostActivity =
+        buildHost(keepUnlocked = false).create().start().resume().visible().get().also { idle() }
+
+    /** The wallet locks in [other] while a PIN asked for by [tap] is checked, and is unlocked there. */
+    private fun lockedInOtherWindowDuringThePin(other: HostActivity, tap: () -> Unit) {
+        pinAnswer = CompletableDeferred()
+        tap()
+        timerLocks()
+        assertTrue(other.lockScreenDisplayed)
+        assertFalse("not covered here", activity.lockScreenDisplayed)
+        pinAnswer.complete(PIN)
+        idle()
+        unlock(on = other)
+    }
+
+    @Test
+    fun aPinForSend_doesNotCount_ifTheWalletLocksInAnotherWindowMeanwhile() {
+        open(quickScan = false)
+        lockedInOtherWindowDuringThePin(openOtherWindow()) { tapSend() }
+
+        assertNull(confirmation)
+        tapSend()
+        assertPinPrompts(2)
+        assertNotNull(confirmation)
+        tapConfirm()
+        assertPinPrompts(2)
+        assertSubmitted(1)
+    }
+
+    @Test
+    fun aPinForTheBalance_doesNotCount_ifTheWalletLocksInAnotherWindowMeanwhile() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+        lockedInOtherWindowDuringThePin(openOtherWindow()) { tapBalanceEye() }
+
+        assertFalse(balanceRevealed)
+        assertEquals("", errorShown)
+        tapBalanceEye()
+        assertPinPrompts(2)
+        assertTrue(balanceRevealed)
+        assertEquals(insufficientFunds, errorShown)
+    }
+
+    @Test
+    fun aPinForMax_doesNotCount_ifTheWalletLocksInAnotherWindowMeanwhile() {
+        open(quickScan = false)
+        lockedInOtherWindowDuringThePin(openOtherWindow()) { tapMax() }
+
+        assertFalse(enterAmount.didAuthorize)
+        assertFalse(enterAmount.maxSelected)
+        assertAmountIs(NeutralCoin.CENT)
+        tapMax()
+        assertPinPrompts(2)
+        assertAmountIs(NeutralCoin.COIN)
+    }
+
+    @Test
+    fun aPinAfterConfirm_doesNotCount_ifTheWalletLocksInAnotherWindowMeanwhile() {
+        open(quickScan = false)
+        tapSend()
+        val other = openOtherWindow()
+        timerLocks()
+        unlock(on = other)
+        assertNotNull(confirmation)
+
+        lockedInOtherWindowDuringThePin(other) { tapConfirm() }
+
+        assertPinPrompts(2)
+        assertSubmitted(0)
+        tapSend()
+        tapConfirm()
+        assertPinPrompts(3)
+        assertSubmitted(1)
+    }
+
+    @Test
+    fun aFinger_counts_overTheSystemsPrompt() {
+        biometricsEnabled = true
+        open(quickScan = false)
+        promptWithBiometrics()
+        tapBalanceEye()
+        controller.pause()
+        idle()
+
+        acceptFinger()
+        controller.resume()
+        idle()
+
+        assertTrue(balanceRevealed)
+        tapSend()
+        assertPinPrompts(1)
+        assertNotNull(confirmation)
+    }
+
+    @Test
+    fun aFingerForSend_counts_thoughItsPromptReplacesTheLockScreensInAnotherWindow() {
+        biometricsEnabled = true
+        open(quickScan = true)
+        sessionTimedOut = true
+        val other = openOtherWindow()
+        assertTrue(other.lockScreenDisplayed)
+        promptWithBiometrics()
+
+        tapSend()
+        assertEquals(listOf("lock screen prompt", "send prompt"), biometricEvents)
+        acceptFinger()
+
+        assertNotNull(confirmation)
+        assertPinPrompts(1)
+    }
+
+    @Test
+    fun aLockWhileTheScreenIsDestroyed_hidesTheShortfall() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+        assertEquals(insufficientFunds, errorShown)
+
+        destroyAndRestore(whileDestroyed = {
+            timerLocks()
+            sessionTimedOut = false
+        })
+
+        assertEquals("", errorShown)
+        tapBalanceEye()
+        assertPinPrompts(1)
+        assertEquals(insufficientFunds, errorShown)
+    }
+
+    @Test
+    fun aRestoredScreen_keepsShowingTheShortfall_withoutALock() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+
+        destroyAndRestore()
+
+        assertEquals(insufficientFunds, errorShown)
+        assertPinPrompts(0)
+    }
+
+    @Test
+    fun aRotation_keepsAnEarlierLock_andAddsNone() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+        timerLocks()
+        unlock()
+        assertEquals("", errorShown)
+
+        destroyAndRestore()
+        assertEquals("", errorShown)
+
+        tapBalanceEye()
+        assertPinPrompts(1)
+        assertEquals(insufficientFunds, errorShown)
+    }
+
+    @Test
+    fun inANewProcess_withTheSameLockCount_theLockedSessionHidesTheShortfall() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+        val savedCount = autoLogout.lockCount.value
+
+        destroyAndRestore(whileDestroyed = {
+            autoLogout = newAutoLogout().apply { every { lockCount } returns MutableStateFlow(savedCount) }
+        })
+
+        assertEquals("", errorShown)
+    }
+
+    /** One lock, and its unlock, before the send screen is opened or restored. */
+    private fun startAndUnlockOtherWindow() {
+        sessionTimedOut = true
+        val other = openOtherWindow()
+        assertTrue(other.lockScreenDisplayed)
+        unlock(on = other)
+        autoLogout.keepLockedUntilPinEntered = false
+    }
+
+    @Test
+    fun inANewProcess_unlockedAfterAsManyLocks_theShortfallIsHidden() {
+        payingMoreThanTheBalance()
+        startAndUnlockOtherWindow()
+        open(quickScan = false)
+        assertEquals(insufficientFunds, errorShown)
+
+        destroyAndRestore(whileDestroyed = {
+            autoLogout = newAutoLogout()
+            startAndUnlockOtherWindow()
+        })
+
+        assertFalse(activity.isWalletLockedNow)
+        assertEquals("", errorShown)
+    }
+
+    @Test
+    fun inANewProcess_withAutoLogoutOff_theShortfallIsHiddenUntilThePin() {
+        autoLogoutEnabled = false
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+
+        destroyAndRestore(whileDestroyed = { autoLogout = newAutoLogout() })
+
+        assertEquals("", errorShown)
+        tapSend()
+        assertPinPrompts(1)
+        assertEquals(insufficientFunds, errorShown)
     }
 }

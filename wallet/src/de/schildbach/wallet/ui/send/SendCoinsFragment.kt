@@ -80,6 +80,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         private val log = LoggerFactory.getLogger(SendCoinsFragment::class.java)
         private const val SEND_COINS_SOUND = "send_coins_broadcast_1"
         private const val STATE_REACHED_WHILE_LOCKED = "send_coins_reached_while_locked"
+        private const val STATE_LOCK_COUNT = "send_coins_lock_count"
     }
 
     protected val binding by viewBinding(SendCoinsFragmentBinding::bind)
@@ -134,11 +135,12 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     /**
      * Calls [onSessionLocked] for each lock of the session, in any activity, from now on while the
      * fragment exists, stopped or not. The locks are counted, so none is missed because the wallet
-     * already read locked, was unlocked at once, or reads unlocked after a reset of the timer.
+     * already read locked, was unlocked at once, or reads unlocked after a reset of the timer. Nor
+     * is one missed while the fragment was destroyed: a restored one goes on from the saved count.
      */
-    private fun observeSessionLocks() {
+    private fun observeSessionLocks(savedInstanceState: Bundle?) {
         val lockCount = (requireActivity() as LockScreenActivity).walletApplication.autoLogout.lockCount
-        val locksBefore = lockCount.value
+        val locksBefore = savedInstanceState?.getLong(STATE_LOCK_COUNT) ?: lockCount.value
         lifecycleScope.launch {
             lockCount.filter { it != locksBefore }.collect { onSessionLocked() }
         }
@@ -146,7 +148,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        observeSessionLocks()
+        observeSessionLocks(savedInstanceState)
     }
 
     /** Takes back the amount Max entered, and closes a confirmation of it, whose total is the balance. */
@@ -323,6 +325,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_REACHED_WHILE_LOCKED, reachedWhileLocked)
+        outState.putLong(STATE_LOCK_COUNT, (requireActivity() as LockScreenActivity).lockCount)
     }
 
     /**
@@ -388,9 +391,12 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
 
     /** Asks for the PIN (or biometrics); true if it now counts for this screen. */
     private suspend fun authenticate(pinOnly: Boolean): Boolean {
+        val locksBefore = (activity as? LockScreenActivity)?.lockCount
         authManager.authenticate(requireActivity(), pinOnly) ?: return false
-        // The wallet locked while the PIN was being checked: that lock ends it too.
-        if ((activity as? LockScreenActivity)?.lockScreenDisplayed != false) return false
+        // The wallet locked while the PIN was being checked, here or in another activity: that lock
+        // ends it too.
+        val host = activity as? LockScreenActivity
+        if (host?.lockScreenDisplayed != false || host.lockCount != locksBefore) return false
         userAuthorizedDuring = true
         return true
     }

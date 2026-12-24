@@ -155,6 +155,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     override val lockScreenDisplayed: Boolean
         get() = !lockScreenUiReady || binding.rootViewSwitcher.displayedChild == 0
 
+    override val lockCount: Long
+        get() = autoLogout.lockCount.value
+
     private val _walletLocked = MutableStateFlow(true)
     val walletLocked = _walletLocked.asStateFlow()
     private val lockGeneration = java.util.concurrent.atomic.AtomicLong()
@@ -162,7 +165,6 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
     private fun markWalletLocked() {
         lockGeneration.incrementAndGet()
-        autoLogout.countLock()
         _walletLocked.value = true
     }
 
@@ -829,6 +831,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     // Called once the lock screen is displayed (lockScreenDisplayed is true): handleWhenResumed
     // reads it when a dialog this dismisses reports no answer, to ask again on unlock.
     private fun handleLockScreenActivated() {
+        // Counted here only: an update of a lock screen that is already up (its fingerprint prompt
+        // was cancelled, say) is no new lock, and must not refuse a PIN being checked elsewhere.
+        autoLogout.countLock()
         markWalletLocked()
         if (this::alertDialog.isInitialized) {
             alertDialog.dismissDialog()

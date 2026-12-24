@@ -28,6 +28,7 @@ import android.os.Handler;
 import org.dash.wallet.common.Configuration;
 import org.dash.wallet.common.InteractionAwareActivity;
 
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 import kotlinx.coroutines.flow.MutableStateFlow;
@@ -51,7 +52,7 @@ public class AutoLogout {
 
     public boolean deviceWasLocked = false;
 
-    private final MutableStateFlow<Long> lockCount = StateFlowKt.MutableStateFlow(0L);
+    private final MutableStateFlow<Long> lockCount = StateFlowKt.MutableStateFlow(new Random().nextLong());
 
     @SuppressWarnings("FieldCanBeLocal")
     private SharedPreferences.OnSharedPreferenceChangeListener configListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
@@ -70,8 +71,10 @@ public class AutoLogout {
     }
 
     /**
-     * Changes each time the lock screen of any activity goes up (or is updated while up). Unlike
-     * {@link #shouldLogout()}, it still tells of a lock after the timer was reset.
+     * Changes each time the wallet locks, or an activity starts on a locked one: not when a lock
+     * screen that is already up is updated. Unlike {@link #shouldLogout()}, it still tells of a lock
+     * after the timer was reset. Starts at random, so that a count saved by an earlier process
+     * reads as a lock.
      */
     public StateFlow<Long> getLockCount() {
         return lockCount;

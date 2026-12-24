@@ -350,9 +350,12 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
 
     private suspend fun onMaxAmountButtonClick() {
         if (!didAuthorize && requirePinForBalance) {
+            val locksBefore = (activity as? LockScreenHost)?.lockCount
             authManager.authenticate(requireActivity(), false) ?: return
-            // The wallet locked while the PIN was being checked: that lock ends it too.
-            if ((activity as? LockScreenHost)?.lockScreenDisplayed == true) return
+            // The wallet locked while the PIN was being checked, here or in another activity: that
+            // lock ends it too.
+            val host = activity as? LockScreenHost
+            if (host?.lockScreenDisplayed == true || host?.lockCount != locksBefore) return
             didAuthorize = true
         }
 
