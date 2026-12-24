@@ -1331,12 +1331,21 @@ internal fun planL1DisplaySync(
                             )
                     )
             if (serviceSendMisread) {
+                // A row cached as "Received" holds the change, the wrong sign, so it
+                // takes the record's amount at once. An "Internal" row already holds
+                // a debit and keeps it until the fee is known, as a send row does
+                // below (and [giftCardRowFromRecord]).
+                val cachedAsReceipt = updated.title == resolve(R.string.transaction_row_status_received)
                 updated = updated.copy(
                     title = resolve(plan.titleRes),
                     iconType = plan.iconType,
                     iconBgType = plan.iconBgType,
                     filterFlags = plan.filterFlags,
-                    valueSatoshis = plan.valueDuffs,
+                    valueSatoshis = if (cachedAsReceipt || record.feeDuffs != null) {
+                        plan.valueDuffs
+                    } else {
+                        updated.valueSatoshis
+                    },
                     statusText = if (plan.statusRes != -1) resolve(plan.statusRes) else ""
                 )
             } else if (restampFromDefinitiveRecord &&
@@ -1352,12 +1361,29 @@ internal fun planL1DisplaySync(
                     updated.title == resolve(R.string.transaction_row_status_sending) ||
                         updated.title == resolve(R.string.transaction_row_status_sent)
                     ) &&
-                updated.valueSatoshis != record.sentValueWithoutFeeDuffs
+                (
+                    updated.valueSatoshis != record.sentValueWithoutFeeDuffs ||
+                        updated.iconType == TxDisplayCacheEntry.ICON_RECEIVED ||
+                        (updated.filterFlags and TxDisplayCacheEntry.FLAG_RECEIVED) != 0
+                    )
             ) {
                 // A send the first per-account event authored with that account's
                 // slice (a coin from a DashPay receiving account, its change in
-                // another account) takes the wallet-wide amount. Amount only.
-                updated = updated.copy(valueSatoshis = record.sentValueWithoutFeeDuffs)
+                // another account) takes the wallet-wide amount. One that event drew
+                // as a receipt also takes the send's icon and the Sent filter; a
+                // merchant icon and every other filter flag stay the row's.
+                val drawnAsReceipt = updated.iconType == TxDisplayCacheEntry.ICON_RECEIVED
+                updated = updated.copy(
+                    valueSatoshis = record.sentValueWithoutFeeDuffs,
+                    iconType = if (drawnAsReceipt) plan.iconType else updated.iconType,
+                    iconBgType = if (drawnAsReceipt) plan.iconBgType else updated.iconBgType,
+                    filterFlags = if ((updated.filterFlags and TxDisplayCacheEntry.FLAG_RECEIVED) != 0) {
+                        (updated.filterFlags and TxDisplayCacheEntry.FLAG_RECEIVED.inv()) or
+                            TxDisplayCacheEntry.FLAG_SENT
+                    } else {
+                        updated.filterFlags
+                    }
+                )
             } else if (record.direction == L1TxUiDirection.INTERNAL &&
                 kindByTxid[record.txidHex] == null &&
                 contact == null &&
@@ -1369,15 +1395,20 @@ internal fun planL1DisplaySync(
                 // history agrees with the detail screen and the CSV export. The
                 // service tag stays. Any net: a pair from two or more spending
                 // accounts can combine to a positive one. The amount changes only
-                // once the fee is known, as in the repairs beside it; until then
-                // the cached amount stays.
+                // from a negative net with a known fee, as in the repairs beside
+                // it; a positive pair net is partial, so the cached amount stays
+                // until the store's record supplies the wallet-wide one.
                 if (updated.title in plainDirectionTitles) {
                     updated = updated.copy(
                         title = resolve(plan.titleRes),
                         iconType = plan.iconType,
                         iconBgType = plan.iconBgType,
                         filterFlags = plan.filterFlags,
-                        valueSatoshis = if (record.feeDuffs != null) plan.valueDuffs else updated.valueSatoshis,
+                        valueSatoshis = if (record.feeDuffs != null && record.netAmountDuffs < 0L) {
+                            plan.valueDuffs
+                        } else {
+                            updated.valueSatoshis
+                        },
                         statusText = ""
                     )
                 } else if (restampFromDefinitiveRecord &&
