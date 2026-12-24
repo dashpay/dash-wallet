@@ -162,15 +162,65 @@ fun parseDecimalOrNull(text: String): BigDecimal? = try {
     null
 }
 
-/** Dash → fiat at [rate] (fiat value of 1 DASH); null when no rate. */
-fun Dash.toFiatAt(rate: Fiat?): Fiat? = rate?.let {
-    org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).coinToFiat(Coin.valueOf(duffs)).toNeutralFiat()
+/**
+ * Dash → fiat at [rate] (fiat value of 1 DASH); null when no rate or one that is not
+ * positive (no usable rate), or when the fiat value is more than a `Long` of fiat units holds (a
+ * huge amount): never a crash.
+ */
+fun Dash.toFiatAt(rate: Fiat?): Fiat? = rate?.takeIf { it.isPositive }?.let {
+    try {
+        org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).coinToFiat(Coin.valueOf(duffs)).toNeutralFiat()
+    } catch (e: ArithmeticException) {
+        null
+    }
 }
 
-/** Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate. */
-fun Fiat.toDashAt(rate: Fiat?): Dash? = rate?.let {
-    Dash(org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).fiatToCoin(this.toDashjFiat()).value)
+/**
+ * Fiat → Dash at [rate] (fiat value of 1 DASH); null when no rate or one that is not
+ * positive (no usable rate), when [rate] is of another currency (a rate not yet updated after the
+ * currency changed), or when the amount is more Dash than a `Long` of duffs holds (a huge typed
+ * fiat amount): never a crash.
+ */
+fun Fiat.toDashAt(rate: Fiat?): Dash? = rate?.takeIf { it.isPositive }?.let {
+    try {
+        Dash(org.bitcoinj.utils.ExchangeRate(Coin.COIN, it.toDashjFiat()).fiatToCoin(this.toDashjFiat()).value)
+    } catch (e: ArithmeticException) {
+        null
+    } catch (e: IllegalArgumentException) {
+        // ExchangeRate.fiatToCoin refuses a fiat in another currency than the rate's.
+        null
+    }
 }
+
+/**
+ * Typed fiat [text] in [fiatCode] as Dash at [rate]: null when it does not parse, without a
+ * rate, or when it is not a whole number of fiat units or more than a `Long` holds (in fiat
+ * units or in duffs). Exact: a huge amount is never wrapped into another one.
+ */
+internal fun fiatTextToDashOrNull(text: String, fiatCode: String, rate: Fiat?): Dash? {
+    val value = parseDecimalOrNull(text) ?: return null
+    val units = try {
+        // BigDecimal's own: BigInteger.longValueExact is missing before Android 12 (API 31).
+        value.scaleByPowerOfTen(Fiat.SMALLEST_UNIT_EXPONENT).longValueExact()
+    } catch (e: ArithmeticException) {
+        return null
+    }
+    return Fiat.valueOf(fiatCode, units).toDashAt(rate)
+}
+
+/**
+ * Whether fiat [text], shown in [fiatCode], can stand for this exact (Max or pinned) amount at
+ * [rate]: false when the amount has no fiat value there, or [rate] is of another currency (the
+ * currency just changed). Without a rate [text] is still its rendering at the last one, unless it
+ * is zero (nothing could be rendered, or the currency changed since) or its currency
+ * is not read yet (it would show as DASH).
+ */
+internal fun Dash.isShownAsFiat(text: String, fiatCode: String?, rate: Fiat?): Boolean =
+    if (rate != null) {
+        toFiatAt(rate)?.currencyCode == fiatCode
+    } else {
+        fiatCode != null && (parseDecimalOrNull(text)?.signum() ?: 0) > 0
+    }
 
 /** "$50.00"-style formatted fiat string. */
 fun Fiat.toDisplay(): String = toFormattedString()

@@ -33,9 +33,11 @@ import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.InternalTransferServiceImpl
 import de.schildbach.wallet.service.platform.sdk.PlatformMnemonicProvider
 import de.schildbach.wallet.service.platform.sdk.SdkMessageSigner
+import de.schildbach.wallet.service.platform.sdk.SdkShieldedSpendPlanner
 import de.schildbach.wallet.service.platform.sdk.SecurityGuardMnemonicProvider
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceServiceImpl
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
 import javax.inject.Singleton
 
 /**
@@ -89,6 +91,10 @@ abstract class PlatformSdkModule {
     @Singleton
     @Binds
     abstract fun bindInternalTransferService(service: InternalTransferServiceImpl): InternalTransferService
+
+    /** The shielded spend planner of a username payment (MO-1246), on the SDK's `shieldedPlanSpend`. */
+    @Binds
+    abstract fun bindShieldedSpendPlanner(planner: SdkShieldedSpendPlanner): ShieldedSpendPlanner
 
     /**
      * The SDK message-signing seam behind

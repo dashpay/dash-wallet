@@ -542,7 +542,11 @@ private val retryLog = LoggerFactory.getLogger("de.schildbach.wallet.service.pla
  * read an intermediate balance, so neither is offered as spendable.
  */
 internal fun sendableShieldedBalance(balance: Dash, status: ShieldedSyncStatus, reconciling: Boolean): Dash? =
-    if (status == ShieldedSyncStatus.READY && !reconciling) balance else null
+    if (shieldedBalanceSettled(status, reconciling)) balance else null
+
+/** Whether a shielded balance may be offered as spendable: see [sendableShieldedBalance]. */
+internal fun shieldedBalanceSettled(status: ShieldedSyncStatus, reconciling: Boolean): Boolean =
+    status == ShieldedSyncStatus.READY && !reconciling
 
 /**
  * Whether an External Send outcome may have changed one of THIS wallet's Platform-address

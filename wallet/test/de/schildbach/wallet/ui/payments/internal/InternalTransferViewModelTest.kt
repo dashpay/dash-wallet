@@ -140,6 +140,9 @@ class InternalTransferViewModelTest {
     /** The Settings "Advanced mode" switch; most tests cover Advanced mode. */
     private val advancedMode = MutableStateFlow(true)
 
+    /** The selected currency; [MutableSharedFlow], so the same one can be emitted again. */
+    private val currency = MutableSharedFlow<String>(replay = 1).apply { tryEmit("USD") }
+
     private val mainDispatcher = UnconfinedTestDispatcher()
 
     @Before
@@ -156,7 +159,7 @@ class InternalTransferViewModelTest {
 
     private fun buildViewModel(savedState: SavedStateHandle = SavedStateHandle()): InternalTransferViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
-            every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
+            every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns currency
             every { observeAdvancedMode() } returns advancedMode
         }
         val rates = mockk<ExchangeRatesProvider> {
@@ -1113,6 +1116,157 @@ class InternalTransferViewModelTest {
         rate.value = ExchangeRate("USD", "50")
         assertEquals("100", viewModel.state.amountText)
         assertEquals(twoDash, viewModel.state.amount)
+    }
+
+    @Test
+    fun `a typed fiat amount too large to hold is no amount`() {
+        rate.value = ExchangeRate("USD", "100")
+        service.balances.getValue(CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.onCurrencySelected(dashMode = false)
+        viewModel.type("184467440737.10") // more units than a Long holds: it wrapped to 0.00004483 DASH
+        assertEquals("184467440737.10", viewModel.state.amountText)
+        assertEquals(Dash.ZERO, viewModel.state.amount)
+        assertFalse(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `a currency change hides the pinned or Max amount until a rate in the new currency`() {
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        service.max[CORE to SHIELDED] = twoDash
+        fun copyOf(saved: SavedStateHandle) = SavedStateHandle(saved.keys().associateWith { saved.get<Any?>(it) })
+        for (max in listOf(false, true)) {
+            currency.tryEmit("USD")
+            rate.value = ExchangeRate("USD", "100")
+            val saved = SavedStateHandle()
+            val viewModel = buildViewModel(saved)
+            if (max) viewModel.onMaxClick() else viewModel.type("2")
+            viewModel.onCurrencySelected(dashMode = false)
+            // The same currency again, and its rate lost: the number still stands.
+            currency.tryEmit("USD")
+            rate.value = null
+            assertEquals("200.00", viewModel.state.amountText)
+            assertTrue(viewModel.state.canContinue)
+            // As does a restored one: its currency is read for the first time.
+            with(buildViewModel(copyOf(saved)).state) {
+                assertEquals("200.00", amountText)
+                assertTrue(canContinue)
+            }
+
+            // The new currency's flow first emits the old currency's rate, then none.
+            rate.value = ExchangeRate("USD", "100")
+            currency.tryEmit("EUR")
+            val atLateRate = viewModel.state
+            rate.value = null
+            assertFalse(viewModel.state.canContinue)
+            assertEquals("0", viewModel.state.amountText)
+            assertEquals(twoDash, viewModel.state.amount)
+            assertNull(atLateRate.rate)
+            assertEquals("0", atLateRate.amountText)
+            assertFalse(buildViewModel(copyOf(saved)).state.canContinue)
+
+            rate.value = ExchangeRate("EUR", "50")
+            assertEquals("100.00", viewModel.state.amountText)
+            assertEquals(twoDash, viewModel.state.amount)
+            assertEquals(max, viewModel.state.isMax)
+            assertTrue(viewModel.state.canContinue)
+
+            // Back to DASH works without a rate too.
+            currency.tryEmit("GBP")
+            viewModel.onCurrencySelected(dashMode = true)
+            assertEquals("2", viewModel.state.amountText)
+            assertTrue(viewModel.state.canContinue)
+        }
+    }
+
+    @Test
+    fun `a typed fiat amount is no amount until a rate in the new currency`() {
+        rate.value = ExchangeRate("USD", "100")
+        service.balances.getValue(CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.onCurrencySelected(dashMode = false)
+        viewModel.type("50")
+        currency.tryEmit("EUR") // its flow still has the USD rate
+        assertEquals("50", viewModel.state.amountText)
+        assertEquals(Dash.ZERO, viewModel.state.amount)
+        assertFalse(viewModel.state.canContinue)
+        rate.value = ExchangeRate("EUR", "50")
+        assertEquals(oneDash, viewModel.state.amount)
+    }
+
+    @Test
+    fun `a typed fiat amount is no amount at a rate too large to hold`() {
+        rate.value = ExchangeRate("USD", "100")
+        service.balances.getValue(CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.onCurrencySelected(dashMode = false)
+        viewModel.type("0.01")
+        assertTrue(viewModel.state.amount.isPositive)
+        rate.value = ExchangeRate("USD", "184467440737.09551617") // it wrapped to 0.00000001
+        assertEquals(Dash.ZERO, viewModel.state.amount)
+        assertFalse(viewModel.state.canContinue)
+    }
+
+    /** One DASH has a fiat value at the first rate, 2 DASH do not; the others are no usable rate. */
+    private val ratesWithNoFiatValue = listOf("90000000000", "0", "-30").map { ExchangeRate("USD", it) }
+
+    @Test
+    fun `an amount with no fiat value is not switched to fiat`() {
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        ratesWithNoFiatValue.forEach { unusable ->
+            rate.value = unusable
+            val viewModel = buildViewModel()
+            viewModel.type("2")
+            assertNull(viewModel.state.secondaryAmountText)
+
+            viewModel.onCurrencySelected(dashMode = false)
+            assertTrue("$unusable", viewModel.state.dashMode)
+            assertEquals("2", viewModel.state.amountText)
+            assertTrue(viewModel.state.canContinue)
+        }
+    }
+
+    @Test
+    fun `a rate with no fiat value for the pinned or Max amount blocks Continue in fiat`() {
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        service.max[CORE to SHIELDED] = twoDash
+        for (max in listOf(false, true)) {
+            ratesWithNoFiatValue.forEach { unusable ->
+                rate.value = ExchangeRate("USD", "100")
+                val viewModel = buildViewModel()
+                if (max) viewModel.onMaxClick() else viewModel.type("2")
+                viewModel.onCurrencySelected(dashMode = false)
+                assertEquals("200.00", viewModel.state.amountText)
+                assertTrue(viewModel.state.canContinue)
+
+                rate.value = unusable
+                assertFalse("$unusable max=$max", viewModel.state.canContinue)
+                rate.value = null // it still shows no amount
+                assertFalse(viewModel.state.canContinue)
+
+                viewModel.onCurrencySelected(dashMode = true)
+                assertEquals("2", viewModel.state.amountText)
+                assertEquals(twoDash, viewModel.state.amount)
+                assertTrue(viewModel.state.canContinue)
+            }
+        }
+    }
+
+    @Test
+    fun `without a rate a pinned amount continues while its number stands, a Max tapped then does not`() {
+        rate.value = ExchangeRate("USD", "100")
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        service.max[CORE to SHIELDED] = twoDash
+        val viewModel = buildViewModel()
+        viewModel.type("2")
+        viewModel.onCurrencySelected(dashMode = false)
+        rate.value = null
+        assertEquals("200.00", viewModel.state.amountText)
+        assertTrue(viewModel.state.canContinue)
+
+        viewModel.onMaxClick()
+        assertEquals("0", viewModel.state.amountText)
+        assertFalse(viewModel.state.canContinue)
     }
 
     // ── amount entry: insufficient funds and the pair minimums ───────────────

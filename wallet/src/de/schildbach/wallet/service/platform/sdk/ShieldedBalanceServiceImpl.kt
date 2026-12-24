@@ -76,7 +76,11 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
+import org.dashfoundation.dashsdk.wallet.ShieldedTipSource
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount as SdkShieldedSpendAmount
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan as SdkShieldedSpendPlan
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.nio.ByteBuffer
@@ -1061,13 +1065,17 @@ interface ShieldedSource {
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
 
     /**
-     * The SDK's review of a shielded payment from [walletId] to [username], whose contact is
-     * [contactIdentityId] (`reviewShieldedTip`). Requires a prior bind; uses the running SDK only
-     * and starts nothing (throws when it is not running). Default throws: only the production
-     * source (and fakes that exercise it) need it.
+     * The SDK's review of a shielded payment from [walletId]'s [tipSource] to [username], whose
+     * contact is [contactIdentityId] (`reviewShieldedTip`). Requires a prior bind; uses the
+     * running SDK only and starts nothing (throws when it is not running). Default throws: only
+     * the production source (and fakes that exercise it) need it.
      */
-    suspend fun reviewShieldedTip(walletId: ByteArray, username: String, contactIdentityId: ByteArray?): ShieldedTipReview =
-        throw UnsupportedOperationException("shielded tip reviews not supported by this source")
+    suspend fun reviewShieldedTip(
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        username: String,
+        contactIdentityId: ByteArray?
+    ): ShieldedTipReview = throw UnsupportedOperationException("shielded tip reviews not supported by this source")
 
     /**
      * The shielded balance of the wallet identity [identityId]'s own account, as the SDK
@@ -1077,6 +1085,28 @@ interface ShieldedSource {
      */
     suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
+
+    /**
+     * [identityShieldedBalance] from the running SDK only: null when it is not running, never a
+     * start (a plan is no reason to start the SDK). Default throws: only the production source
+     * (and fakes that exercise it) need it.
+     */
+    suspend fun runningIdentityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance? =
+        throw UnsupportedOperationException("identity shielded accounts not supported by this source")
+
+    /**
+     * The SDK's plan of a shielded transfer of [amount] from [account]'s notes on [walletId]
+     * (`shieldedPlanSpend` with [ShieldedSpendKind.Transfer]): the notes it would select now and
+     * their exact fee. Reserves and sends nothing. Requires a prior bind; uses the running SDK
+     * only and starts nothing (throws when it is not running). Default throws: only the
+     * production source (and fakes that exercise it) need it.
+     */
+    suspend fun planShieldedTransfer(
+        walletId: ByteArray,
+        account: Int,
+        amount: SdkShieldedSpendAmount
+    ): SdkShieldedSpendPlan =
+        throw UnsupportedOperationException("shielded spend plans not supported by this source")
 
     /**
      * An own DIP-17 Platform address (bech32m) for self-payments — the
@@ -1318,16 +1348,32 @@ internal class DashSdkShieldedSource(
 
     override suspend fun reviewShieldedTip(
         walletId: ByteArray,
+        tipSource: ShieldedTipSource,
         username: String,
         contactIdentityId: ByteArray?
     ): ShieldedTipReview {
         // The running manager only, never ensureStarted(): a review is no reason to start the SDK.
         val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
-        return manager.reviewShieldedTip(walletId, username, contactIdentityId)
+        return manager.reviewShieldedTip(walletId, tipSource, username, contactIdentityId)
     }
 
     override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
         manager().shieldedIdentityBalance(walletId, identityId)
+
+    override suspend fun runningIdentityShieldedBalance(
+        walletId: ByteArray,
+        identityId: ByteArray
+    ): ShieldedIdentityBalance? = service.walletManagerOrNull()?.shieldedIdentityBalance(walletId, identityId)
+
+    override suspend fun planShieldedTransfer(
+        walletId: ByteArray,
+        account: Int,
+        amount: SdkShieldedSpendAmount
+    ): SdkShieldedSpendPlan {
+        // The running manager only, never ensureStarted(): a plan is no reason to start the SDK.
+        val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
+        return manager.shieldedPlanSpend(walletId, ShieldedSpendKind.Transfer, amount, account)
+    }
 
     override suspend fun ownPlatformAddressOrNull(
         walletId: ByteArray,
@@ -2903,7 +2949,11 @@ class ShieldedBalanceServiceImpl internal constructor(
         return PreparedIdentityShieldedAddress(walletIdHex, address)
     }
 
-    override suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String?): ContactTipReview? {
+    override suspend fun reviewShieldedTip(
+        paySource: ShieldedPaySource,
+        username: String,
+        contactIdentityIdBase58: String?
+    ): ContactTipReview? {
         // Never a bring-up: a review the pay choice abandoned at its deadline keeps running, and
         // must not start (or restart after a stop) the shielded runtime. Only a runtime already
         // published is used, the same predicate as a forced pass ([forcedShieldedSync]).
@@ -2914,8 +2964,54 @@ class ShieldedBalanceServiceImpl internal constructor(
         val contactId = contactIdentityIdBase58?.let {
             requireNotNull(decodeIdentityId(it)) { "malformed contact identity id" }
         }
-        val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, username, contactId) }
+        // The identity is read only for Identity Shielded (as [planShieldedTransfer]): a Shielded
+        // review from account 0 needs no payer identity. An unreadable identity record is
+        // unknown, as [observeIdentityShieldedBalance] reads it, never "no identity".
+        val tipSource = tipSourceOf(paySource) {
+            try {
+                ownIdentityId().first()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("tip review: identity record unreadable: {}", e.javaClass.simpleName)
+                return null
+            }
+        } ?: return null
+        val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, tipSource, username, contactId) }
         return ContactTipReview(walletIdHex, review)
+    }
+
+    override suspend fun planShieldedTransfer(
+        paySource: ShieldedPaySource,
+        amount: SdkShieldedSpendAmount
+    ): PlannedShieldedTransfer? {
+        // Never a bring-up, as [reviewShieldedTip]: a plan the amount screen abandoned keeps
+        // running, and must not start (or restart after a stop) the shielded runtime.
+        val walletIdHex = synchronized(readyMonitor) {
+            readyWalletIdHex.value?.takeIf { readyGeneration.get() != NO_GENERATION }
+        } ?: return null
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        val account = when (paySource) {
+            ShieldedPaySource.SHIELDED -> DEFAULT_SHIELDED_ACCOUNT
+            // The identity's own account as the SDK reports it for the identity
+            // ([observeIdentityShieldedBalance]'s read): the account a tip paid from the
+            // identity spends, so the plan is one the tip accepts. Not proved in this session
+            // or its ledger not established: nothing to plan from yet (the balance reader
+            // proves it), never a guessed account. Read from the running SDK only: an SDK
+            // stopped meanwhile is not started again for a plan.
+            ShieldedPaySource.IDENTITY_SHIELDED -> {
+                val identityId = ownIdentityId().first()?.let(::decodeIdentityId) ?: return null
+                val read = withContext(Dispatchers.IO) { source.runningIdentityShieldedBalance(walletId, identityId) }
+                when (read) {
+                    is ShieldedIdentityBalance.Available -> read.account
+                    is ShieldedIdentityBalance.Unavailable -> return null
+                    ShieldedIdentityBalance.Unverified -> return null
+                    null -> return null
+                }
+            }
+        }
+        val plan = withContext(Dispatchers.IO) { source.planShieldedTransfer(walletId, account, amount) }
+        return PlannedShieldedTransfer(walletIdHex, account, plan)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

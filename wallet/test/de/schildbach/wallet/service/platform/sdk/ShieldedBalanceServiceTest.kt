@@ -62,6 +62,7 @@ import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
+import org.dashfoundation.dashsdk.wallet.ShieldedTipSource
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,6 +83,8 @@ import org.junit.Test
  */
 /** The shielded account of the wallet's first identity (Rust's `SHIELDED_IDENTITY_ACCOUNT_BASE` + 0). */
 private const val IDENTITY_ACCOUNT = 0x4000_0000
+
+private val SdkSweepAll = org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount.SweepAll
 
 class ShieldedBalanceServiceTest {
     @Before
@@ -311,8 +314,23 @@ class ShieldedBalanceServiceTest {
         override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
             identityBalance(prepareCalls.get() > 0)
 
-        /** Every tip review the service asked for: wallet id, username, contact id. */
-        val tipReviews = java.util.Collections.synchronizedList(mutableListOf<Triple<ByteArray, String, ByteArray?>>())
+        /** Whether the SDK is running for [runningIdentityShieldedBalance] (it never starts it). */
+        @Volatile
+        var sdkRunning = true
+
+        /** Every non-starting identity balance read. */
+        val runningIdentityReads = java.util.concurrent.atomic.AtomicInteger()
+
+        override suspend fun runningIdentityShieldedBalance(
+            walletId: ByteArray,
+            identityId: ByteArray
+        ): ShieldedIdentityBalance? {
+            runningIdentityReads.incrementAndGet()
+            return if (sdkRunning) identityBalance(prepareCalls.get() > 0) else null
+        }
+
+        /** Every tip review the service asked for. */
+        val tipReviews = java.util.Collections.synchronizedList(mutableListOf<TipReviewCall>())
 
         /** The SDK's tip review answer; throws to refuse. */
         @Volatile
@@ -326,11 +344,26 @@ class ShieldedBalanceServiceTest {
 
         override suspend fun reviewShieldedTip(
             walletId: ByteArray,
+            tipSource: ShieldedTipSource,
             username: String,
             contactIdentityId: ByteArray?
         ): ShieldedTipReview {
-            tipReviews += Triple(walletId, username, contactIdentityId)
+            tipReviews += TipReviewCall(walletId, tipSource, username, contactIdentityId)
             return tipReview()
+        }
+
+        /** Every transfer plan the service asked for: wallet id, account, amount. */
+        val transferPlans = java.util.Collections.synchronizedList(
+            mutableListOf<Triple<ByteArray, Int, org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount>>()
+        )
+
+        override suspend fun planShieldedTransfer(
+            walletId: ByteArray,
+            account: Int,
+            amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount
+        ): org.dashfoundation.dashsdk.wallet.ShieldedSpendPlan {
+            transferPlans += Triple(walletId, account, amount)
+            return sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000)
         }
 
         /** Suspending hook inside the prover warm-up — the last suspend before ready (review 2026-09-27). */
@@ -1832,7 +1865,7 @@ class ShieldedBalanceServiceTest {
         val source = readySource()
         val service = service(source, enabled = false)
 
-        assertNull(service.reviewShieldedTip("bob", ownIdentityBase58))
+        assertNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", ownIdentityBase58))
         assertTrue(source.tipReviews.isEmpty())
     }
 
@@ -1841,7 +1874,7 @@ class ShieldedBalanceServiceTest {
         val source = readySource()
         val service = service(source)
 
-        assertNull(service.reviewShieldedTip("bob", ownIdentityBase58))
+        assertNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", ownIdentityBase58))
         assertEquals("no bind from a review", 0, source.bindCalls)
         assertEquals("no sync loop from a review", 0, source.startCalls)
         assertEquals(ShieldedSyncStatus.NOT_READY, service.shieldedSyncStatus.value)
@@ -1855,7 +1888,7 @@ class ShieldedBalanceServiceTest {
         assertTrue(service.ensureShieldedReady())
         service.stop()
 
-        assertNull(service.reviewShieldedTip("bob", ownIdentityBase58))
+        assertNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", ownIdentityBase58))
         assertEquals(1, source.bindCalls)
         assertEquals(1, source.startCalls)
         assertEquals(ShieldedSyncStatus.NOT_READY, service.shieldedSyncStatus.value)
@@ -1869,16 +1902,163 @@ class ShieldedBalanceServiceTest {
         assertTrue(service.ensureShieldedReady())
         val bindsBefore = source.bindCalls
 
-        val result = service.reviewShieldedTip("bob", ownIdentityBase58)
+        val result = service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", ownIdentityBase58)
 
         assertNotNull(result)
         assertEquals(walletIdHex, result?.walletIdHex)
         assertFalse(result?.review?.unresolved ?: true)
-        val (walletId, username, contactId) = source.tipReviews.single()
-        assertArrayEquals(ByteArray(32) { 0xab.toByte() }, walletId)
-        assertEquals("bob", username)
-        assertArrayEquals(org.bitcoinj.core.Base58.decode(ownIdentityBase58), contactId)
+        val call = source.tipReviews.single()
+        assertArrayEquals(ByteArray(32) { 0xab.toByte() }, call.walletId)
+        assertEquals("bob", call.username)
+        assertArrayEquals(org.bitcoinj.core.Base58.decode(ownIdentityBase58), call.contactIdentityId)
+        assertEquals("Shielded is reviewed from account 0", ShieldedTipSource.Account(0), call.tipSource)
         assertEquals("the review binds nothing", bindsBefore, source.bindCalls)
+    }
+
+    @Test
+    fun reviewShieldedTip_fromIdentityShielded_reviewsFromTheIdentityItself() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        assertNotNull(service.reviewShieldedTip(ShieldedPaySource.IDENTITY_SHIELDED, "bob", null))
+
+        val call = source.tipReviews.single()
+        // The identity, never an account number: Rust resolves the identity's account and
+        // refuses the account number of a slot that holds an identity.
+        assertEquals(
+            ShieldedTipSource.Identity(org.bitcoinj.core.Base58.decode(ownIdentityBase58)),
+            call.tipSource
+        )
+        assertNull(call.contactIdentityId)
+        assertEquals("the source needs no account read", 0, source.runningIdentityReads.get())
+    }
+
+    @Test
+    fun reviewShieldedTip_fromIdentityShieldedWithoutAnIdentity_isUnknown_andAsksTheSdkNothing() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flowOf(null) })
+        assertTrue(service.ensureShieldedReady())
+
+        assertNull(service.reviewShieldedTip(ShieldedPaySource.IDENTITY_SHIELDED, "bob", null))
+        assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
+    fun reviewShieldedTip_fromShielded_neverReadsTheIdentity_soAnUnreadableRecordDoesNotStopIt() = runBlocking {
+        val source = readySource()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val service = service(
+            source,
+            ownIdentityId = {
+                flow {
+                    reads.incrementAndGet()
+                    throw java.io.IOException("datastore unreadable")
+                }
+            }
+        )
+        assertTrue(service.ensureShieldedReady())
+        val readsBefore = reads.get()
+
+        assertNotNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", null))
+
+        assertEquals("account 0 needs no payer identity", ShieldedTipSource.Account(0), source.tipReviews.single().tipSource)
+        assertEquals("the review never reads the identity", readsBefore, reads.get())
+    }
+
+    @Test
+    fun reviewShieldedTip_fromIdentityShieldedWithAnUnreadableRecord_isUnknown_andAsksTheSdkNothing() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flow { throw java.io.IOException("datastore unreadable") } })
+        assertTrue(service.ensureShieldedReady())
+
+        assertNull(service.reviewShieldedTip(ShieldedPaySource.IDENTITY_SHIELDED, "bob", null))
+        assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
+    fun reviewShieldedTip_fromIdentityShieldedWithAMalformedIdentity_isUnknown_andAsksTheSdkNothing() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flowOf("not-an-identity-id") })
+        assertTrue(service.ensureShieldedReady())
+
+        assertNull(service.reviewShieldedTip(ShieldedPaySource.IDENTITY_SHIELDED, "bob", null))
+        assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
+    fun planShieldedTransfer_runtimeNotReady_isNothingToPlan_andNeverBringsItUp() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.SHIELDED, SdkSweepAll))
+        assertEquals("no bind from a plan", 0, source.bindCalls)
+        assertEquals("no sync loop from a plan", 0, source.startCalls)
+        assertTrue(source.transferPlans.isEmpty())
+    }
+
+    @Test
+    fun planShieldedTransfer_shielded_plansAccountZeroOfTheReadyWallet() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        assertTrue(service.ensureShieldedReady())
+
+        val planned = service.planShieldedTransfer(ShieldedPaySource.SHIELDED, SdkSweepAll)
+
+        assertEquals(walletIdHex, planned?.walletIdHex)
+        assertEquals(0, planned?.account)
+        val (walletId, account, amount) = source.transferPlans.single()
+        assertArrayEquals(ByteArray(32) { 0xab.toByte() }, walletId)
+        assertEquals(0, account)
+        assertEquals(SdkSweepAll, amount)
+    }
+
+    @Test
+    fun planShieldedTransfer_identity_plansTheAccountTheSdkReportsForTheIdentity() = runBlocking {
+        val source = readySource()
+        source.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT + 2, 9_000L) }
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        val exact = org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount.Exact(5_000)
+        val planned = service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, exact)
+
+        assertEquals(IDENTITY_ACCOUNT + 2, planned?.account)
+        assertEquals(IDENTITY_ACCOUNT + 2 to exact, source.transferPlans.single().let { it.second to it.third })
+    }
+
+    @Test
+    fun planShieldedTransfer_identity_withoutAnEstablishedAccount_isNothingToPlan() = runBlocking {
+        val source = readySource()
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        // Not proved in this session: never a guessed account, and a plan proves nothing.
+        source.identityBalance = { ShieldedIdentityBalance.Unverified }
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertEquals(0, source.prepareAttempts.get())
+        // Proved, but its ledger is not established: its notes may be incomplete.
+        source.identityBalance = { ShieldedIdentityBalance.Unavailable(IDENTITY_ACCOUNT) }
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertTrue(source.transferPlans.isEmpty())
+
+        val noIdentity = service(readySource())
+        assertTrue(noIdentity.ensureShieldedReady())
+        assertNull(noIdentity.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+    }
+
+    @Test
+    fun planShieldedTransfer_identity_readsTheAccountFromTheRunningSdkOnly() = runBlocking {
+        val source = readySource()
+        source.identityBalance = { ShieldedIdentityBalance.Available(IDENTITY_ACCOUNT, 9_000L) }
+        val service = service(source, ownIdentityId = { flowOf(ownIdentityBase58) })
+        assertTrue(service.ensureShieldedReady())
+
+        // The SDK stopped after the ready snapshot: nothing to plan from, and nothing started.
+        source.sdkRunning = false
+        assertNull(service.planShieldedTransfer(ShieldedPaySource.IDENTITY_SHIELDED, SdkSweepAll))
+        assertEquals(1, source.runningIdentityReads.get())
+        assertTrue(source.transferPlans.isEmpty())
     }
 
     @Test
@@ -1889,7 +2069,7 @@ class ShieldedBalanceServiceTest {
         assertTrue(service.ensureShieldedReady())
 
         val thrown = try {
-            service.reviewShieldedTip("bob", ownIdentityBase58)
+            service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", ownIdentityBase58)
             null
         } catch (e: DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch) {
             e
@@ -7939,3 +8119,11 @@ class ShieldedBalanceServiceTest {
         }
     }
 }
+
+/** One `reviewShieldedTip` the service asked the SDK for. */
+private class TipReviewCall(
+    val walletId: ByteArray,
+    val tipSource: ShieldedTipSource,
+    val username: String,
+    val contactIdentityId: ByteArray?
+)

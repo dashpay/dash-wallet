@@ -33,6 +33,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.dash.wallet.common.data.WalletUIConfig
+import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.junit.After
@@ -169,6 +170,29 @@ class ShieldedSendViewModelTest {
         vm.typeAmount("1")
         assertTrue(vm.uiState.value.canContinue)
         status.value = ShieldedSyncStatus.SYNCING
+        assertFalse(vm.uiState.value.canContinue)
+    }
+
+    @Test
+    fun typedFiatAmountTooLargeToHold_isNoAmount() = runTest(dispatcher) {
+        every { exchangeRates.observeExchangeRate(any()) } returns flowOf(ExchangeRate("USD", "100"))
+        val vm = viewModel()
+        vm.onAddressChanged(address)
+        vm.onCurrencySelected(dashMode = false)
+        vm.typeAmount("184467440737.10") // more units than a Long holds: it wrapped to 0.00004483 DASH
+        assertEquals("184467440737.10", vm.uiState.value.amountText)
+        assertEquals(Dash.ZERO, vm.uiState.value.amount)
+        assertFalse(vm.uiState.value.canContinue)
+    }
+
+    @Test
+    fun typedFiatAmount_isNoAmount_atARateTooLargeToHold() = runTest(dispatcher) {
+        every { exchangeRates.observeExchangeRate(any()) } returns flowOf(ExchangeRate("USD", "184467440737.09551617"))
+        val vm = viewModel()
+        vm.onAddressChanged(address)
+        vm.onCurrencySelected(dashMode = false)
+        vm.typeAmount("0.01") // the rate wrapped to 0.00000001
+        assertEquals(Dash.ZERO, vm.uiState.value.amount)
         assertFalse(vm.uiState.value.canContinue)
     }
 

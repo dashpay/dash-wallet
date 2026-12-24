@@ -35,13 +35,13 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.os.BundleCompat
 import androidx.core.os.bundleOf
-import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.fragment.app.setFragmentResult
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.ui.payments.username.ShieldedPayRecipient
 import de.schildbach.wallet_test.R
 import org.dash.wallet.common.databinding.DialogComposeSheetBinding
 import org.dash.wallet.common.ui.components.ActionItem
@@ -50,7 +50,6 @@ import org.dash.wallet.common.ui.components.Menu
 import org.dash.wallet.common.ui.components.MyImages
 import org.dash.wallet.common.ui.components.Style
 import org.dash.wallet.common.ui.components.TopNavBase
-import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
 import org.dash.wallet.common.ui.viewBinding
 
@@ -61,8 +60,8 @@ import org.dash.wallet.common.ui.viewBinding
  * (`ContactPayChoiceSheet.swift`).
  *
  * The host shows it on its child FragmentManager ([show]) and gets the choice back as a fragment
- * result ([REQUEST_KEY]): Core continues to the host's own Core payment; Shielded to the
- * placeholder ([showShieldedComingSoon]) until the amount screen exists.
+ * result ([REQUEST_KEY]): Core continues to the host's own Core payment; Shielded to the amount
+ * screen (MO-1246), with the recipient the check read ([shieldedRecipientOf]).
  */
 @AndroidEntryPoint
 class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layout.dialog_compose_sheet) {
@@ -77,6 +76,11 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
         const val KEY_CONTACT_USERNAME = "contact_username"
         const val CHOICE_CORE = "core"
         const val CHOICE_SHIELDED = "shielded"
+
+        /** Shielded only: the recipient as the check read it ([shieldedRecipientOf]). */
+        private const val KEY_USERNAME = "username"
+        private const val KEY_DISPLAY_NAME = "display_name"
+        private const val KEY_CONTACT_ID = "contact_id"
 
         private const val ARG_PROFILE = "profile"
 
@@ -94,14 +98,21 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
             newInstance(profile).showNow(fragmentManager, TAG)
         }
 
-        /** The Shielded choice's placeholder until the amount and confirm screens land (MO-1246/1247). */
-        fun showShieldedComingSoon(activity: FragmentActivity) {
-            AdaptiveDialog.create(
-                R.drawable.ic_info_blue,
-                activity.getString(R.string.contact_pay_choice_shielded),
-                activity.getString(R.string.contact_pay_choice_shielded_coming_soon),
-                activity.getString(R.string.button_ok)
-            ).show(activity)
+        /**
+         * The recipient of a Shielded choice's [result]: whom the check found payable, with the
+         * display name of their freshly read profile. Null for any other result, or one without
+         * a username or identity id.
+         */
+        fun shieldedRecipientOf(result: Bundle): ShieldedPayRecipient? {
+            if (result.getString(KEY_CHOICE) != CHOICE_SHIELDED) return null
+            val identityId = result.getString(KEY_CONTACT_USER_ID)?.takeIf { it.isNotBlank() } ?: return null
+            val username = result.getString(KEY_USERNAME)?.takeIf { it.isNotBlank() } ?: return null
+            return ShieldedPayRecipient(
+                username = username,
+                identityId = identityId,
+                displayName = result.getString(KEY_DISPLAY_NAME),
+                contactId = result.getString(KEY_CONTACT_ID)
+            )
         }
     }
 
@@ -127,11 +138,27 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
                     state = state,
                     onClose = ::dismiss,
                     onCore = { choose(CHOICE_CORE, state.contactUserId, state.username) },
-                    onShielded = { choose(CHOICE_SHIELDED, state.contactUserId, state.username) },
+                    onShielded = { chooseShielded(state) },
                     onCheckAgain = viewModel::recheck
                 )
             }
         }
+    }
+
+    /** Shielded is chosen only while the check found the recipient payable (its row is live then). */
+    private fun chooseShielded(state: ContactPayChoiceUIState) {
+        val available = state.shielded as? ShieldedAvailability.Available ?: return
+        setFragmentResult(
+            REQUEST_KEY,
+            bundleOf(
+                KEY_CHOICE to CHOICE_SHIELDED,
+                KEY_CONTACT_USER_ID to available.contactUserId,
+                KEY_USERNAME to state.username,
+                KEY_DISPLAY_NAME to available.displayName,
+                KEY_CONTACT_ID to available.contactId
+            )
+        )
+        dismiss()
     }
 
     private fun choose(choice: String, contactUserId: String, username: String) {

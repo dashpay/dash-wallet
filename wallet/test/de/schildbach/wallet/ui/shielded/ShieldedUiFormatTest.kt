@@ -75,4 +75,26 @@ class ShieldedUiFormatTest {
             Locale.setDefault(originalLocale)
         }
     }
+
+    @Test
+    fun `conversions that do not fit or mix currencies are null, never a crash`() {
+        val usd = Fiat.parseFiat("USD", "30")
+        // 4 000 000 000 DASH at $30 is more fiat units than a Long holds.
+        assertEquals(null, Dash.parse("4000000000").toFiatAt(usd))
+        assertEquals(Fiat.parseFiat("USD", "30"), Dash.parse("1").toFiatAt(usd))
+        // More duffs than a Long holds (the largest fiat amount at a tiny rate).
+        assertEquals(null, Fiat.valueOf("USD", Long.MAX_VALUE).toDashAt(Fiat.parseFiat("USD", "0.0001")))
+        // A fiat in another currency than the rate's (a rate not yet updated after a currency change).
+        assertEquals(null, Fiat.parseFiat("EUR", "30").toDashAt(usd))
+        assertEquals(Dash.parse("1"), Fiat.parseFiat("USD", "30").toDashAt(usd))
+    }
+
+    @Test
+    fun `a rate that is not positive is no rate, never a crash`() {
+        listOf("0", "-30").forEach { rate ->
+            assertEquals(null, Dash.parse("1").toFiatAt(Fiat.parseFiat("USD", rate)))
+            assertEquals(null, Dash.ZERO.toFiatAt(Fiat.parseFiat("USD", rate)))
+            assertEquals(null, Fiat.parseFiat("USD", "30").toDashAt(Fiat.parseFiat("USD", rate)))
+        }
+    }
 }

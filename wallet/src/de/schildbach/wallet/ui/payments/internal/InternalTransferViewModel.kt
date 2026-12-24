@@ -41,9 +41,9 @@ import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
 import de.schildbach.wallet.ui.payments.send.isTopUpMinimumRefusal
+import de.schildbach.wallet.ui.shielded.fiatTextToDashOrNull
+import de.schildbach.wallet.ui.shielded.isShownAsFiat
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
-import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
-import de.schildbach.wallet.ui.shielded.toDashAt
 import de.schildbach.wallet.ui.shielded.toFiatAt
 import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
@@ -66,7 +66,6 @@ import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
-import org.dash.wallet.common.util.toFiat
 import javax.inject.Inject
 
 /** Which balance picker sheet is open. */
@@ -183,19 +182,18 @@ data class InternalTransferUIState(
 
     val isMax: Boolean get() = maxAmount != null
 
-    /** The amount in Dash (fiat converted at [rate]); zero when unparseable or no rate. */
+    /** The amount in Dash (fiat converted at [rate]); zero when unparseable, too large or no rate. */
     val amount: Dash
         get() = maxAmount ?: pinnedAmount ?: if (dashMode) {
             parseDashOrNull(amountText) ?: Dash.ZERO
         } else {
-            val code = fiatCode
-            if (code == null) Dash.ZERO else parseDecimalOrNull(amountText)?.toFiat(code)?.toDashAt(rate) ?: Dash.ZERO
+            fiatCode?.let { code -> fiatTextToDashOrNull(amountText, code, rate) } ?: Dash.ZERO
         }
 
-    /** The amount in the other currency, '.'-separated for the amount page; null without a rate. */
+    /** The amount in the other currency, '.'-separated for the amount page; null without a fiat value. */
     val secondaryAmountText: String?
         get() = if (dashMode) {
-            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals() ?: if (rate == null) null else "0"
+            amount.toFiatAt(rate)?.toKeypadStringTwoDecimals()
         } else {
             amount.toKeypadString()
         }
@@ -234,7 +232,7 @@ data class InternalTransferUIState(
             limit != null &&
             !insufficientBalance &&
             amountProblem == null &&
-            (dashMode || rate != null || pinnedAmount != null || maxAmount != null) &&
+            (dashMode || amount.isShownAsFiat(amountText, fiatCode, rate)) &&
             formEditable
 }
 
@@ -320,7 +318,7 @@ class InternalTransferViewModel @Inject constructor(
 
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)
             .filterNotNull()
-            .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
+            .onEach(::onCurrencyChanged)
             .flatMapLatest(exchangeRates::observeExchangeRate)
             .onEach { rate -> onRateChanged(rate?.fiat) }
             .launchIn(viewModelScope)
@@ -461,12 +459,33 @@ class InternalTransferViewModel @Inject constructor(
     }
 
     /**
+     * The fiat currency is [code] now. When it was another one, that one's rate is dropped, and the
+     * text of a Max or pinned amount, which was rendered in it, with it: it shows zero, which cannot
+     * continue, until a rate in the new currency renders it again ([onRateChanged]).
+     */
+    private fun onCurrencyChanged(code: String) {
+        val before = _uiState.value
+        val changed = before.fiatCode != null && before.fiatCode != code
+        val rendered = !before.dashMode && (before.maxAmount != null || before.pinnedAmount != null)
+        _uiState.update {
+            it.copy(
+                fiatCode = code,
+                rate = if (changed) null else it.rate,
+                amountText = if (changed && rendered) "0" else it.amountText
+            )
+        }
+        if (changed && rendered) saveAmount()
+    }
+
+    /**
      * A typed fiat amount stays authoritative (its Dash value follows the rate, as [amount]
      * computes it). A Max or pinned amount is authoritative in Dash: in fiat mode its text is
-     * only a rendering, so it is re-rendered at the new rate.
+     * only a rendering, so it is re-rendered at the new rate. A late rate of the currency
+     * selected before is no rate.
      */
-    private fun onRateChanged(rate: Fiat?) {
+    private fun onRateChanged(newRate: Fiat?) {
         _uiState.update {
+            val rate = newRate?.takeIf { rate -> rate.currencyCode == it.fiatCode }
             val coinAuthoritative = it.maxAmount != null || it.pinnedAmount != null
             if (!it.dashMode && coinAuthoritative && rate != null) {
                 it.copy(rate = rate, amountText = displayTextFor(it.amount, dashMode = false, rate = rate))
@@ -620,6 +639,8 @@ class InternalTransferViewModel @Inject constructor(
         if (state.dashMode == dashMode) return
         if (!dashMode && state.rate == null) return
         val amount = state.amount
+        // An amount with no fiat value (a huge one, or an unusable rate) is not shown in fiat.
+        if (!dashMode && !amount.isZero && amount.toFiatAt(state.rate) == null) return
         val text = if (amount.isZero) "0" else displayTextFor(amount, dashMode, state.rate)
         _uiState.update {
             it.copy(

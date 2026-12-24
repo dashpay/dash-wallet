@@ -123,7 +123,9 @@ class SendToUsernameFragment : Fragment() {
                 ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) {
                     payOnCore(contactUserId, bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USERNAME))
                 }
-                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
+                ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.shieldedRecipientOf(bundle)?.let {
+                    UsernamePayAmountFragment.open(requireActivity(), it)
+                }
             }
         }
     }

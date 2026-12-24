@@ -213,7 +213,8 @@ private fun AmountPage(uiState: InternalTransferUIState, actions: InternalTransf
         secondaryAmount = uiState.secondaryAmountText,
         showPrimaryChevron = false,
         keypadEnabled = uiState.formEditable,
-        onCurrencySelected = if (fiatCode != null && uiState.rate != null) {
+        // Entering fiat needs a rate; going back to DASH never does.
+        onCurrencySelected = if (fiatCode != null && (uiState.rate != null || !uiState.dashMode)) {
             { index -> actions.onCurrencySelected(index == 0) }
         } else {
             null

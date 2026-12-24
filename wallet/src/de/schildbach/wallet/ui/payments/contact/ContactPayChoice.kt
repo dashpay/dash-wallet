@@ -31,6 +31,7 @@ import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.payments.send.localContactOf
+import de.schildbach.wallet.ui.payments.username.DEFAULT_USERNAME_PAY_SOURCE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -92,10 +93,17 @@ sealed interface ShieldedAvailability {
     data object Checking : ShieldedAvailability
 
     /**
-     * Payable: the review, made on the SDK wallet it names, for the selected contact
-     * [contactUserId]. The later amount and confirm screens take it from here.
+     * Payable: the review, made on the SDK wallet it names, for the selected recipient
+     * [contactUserId] (their identity id). [displayName] is the one their profile, read fresh
+     * for this check, publishes (null when none); [contactId] is set only for a contact (the
+     * wallet holds their request). The amount screen (MO-1246) takes them from here.
      */
-    data class Available(val tipReview: ContactTipReview, val contactUserId: String) : ShieldedAvailability {
+    data class Available(
+        val tipReview: ContactTipReview,
+        val contactUserId: String,
+        val displayName: String? = null,
+        val contactId: String? = null
+    ) : ShieldedAvailability {
         override fun toString(): String = "Available(<redacted>)"
     }
 
@@ -123,20 +131,31 @@ internal fun shieldedPrecheck(profile: OwnProfileRead?): ShieldedAvailability? {
  * The tip review's answer: payable unless an earlier payment is unresolved. A null review (the
  * shielded runtime is not ready) is unknown.
  */
-internal fun shieldedAvailabilityOf(review: ContactTipReview?, contactUserId: String): ShieldedAvailability = when {
+internal fun shieldedAvailabilityOf(
+    review: ContactTipReview?,
+    contactUserId: String,
+    displayName: String? = null,
+    contactId: String? = null
+): ShieldedAvailability = when {
     review == null -> ShieldedAvailability.CouldNotCheck
     review.review.unresolved -> ShieldedAvailability.Unavailable(ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING)
-    else -> ShieldedAvailability.Available(review, contactUserId)
+    else -> ShieldedAvailability.Available(review, contactUserId, displayName, contactId)
 }
 
 /**
- * A refused review. Only the name-moved refusal is typed in this SDK build; every other failure
- * (a `WalletOperation` with Rust's reason, recovery errors, network and proof failures) could not
- * be checked. Never maps a failure to "not published".
+ * A refused review. The SDK (5.2.0-int07) types three refusals, each Rust's proven reading of
+ * Platform: the name moved to another identity than the contact's, the name does not exist, and
+ * the profile publishes no valid shielded address. Every other failure (a `WalletOperation` with
+ * Rust's reason, an unbound wallet, recovery errors, network and proof failures) could not be
+ * checked: an untyped failure is never read as "not found" or "not published".
  */
 internal fun shieldedAvailabilityOf(error: Throwable): ShieldedAvailability = when (error) {
     is DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch ->
         ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_MOVED)
+    is DashSdkError.PlatformWallet.ShieldedTipNameNotFound ->
+        ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_NOT_FOUND)
+    is DashSdkError.PlatformWallet.ShieldedTipNoShieldedAddress ->
+        ShieldedAvailability.Unavailable(ShieldedUnavailableReason.NOT_PUBLISHED)
     else -> ShieldedAvailability.CouldNotCheck
 }
 
@@ -300,14 +319,17 @@ class ContactPayChoiceRepository internal constructor(
         withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
 
     /**
-     * [ShieldedBalanceService.reviewShieldedTip]; null when the shielded runtime is not already
-     * ready (the review never brings it up), or when no answer came within [reviewTimeoutMs]. The
+     * [ShieldedBalanceService.reviewShieldedTip] from the source the amount screen opens on
+     * ([DEFAULT_USERNAME_PAY_SOURCE]): what is on file for another source (an earlier tip from it)
+     * is not read here, so a payment from another source needs its own review. Null when the
+     * shielded runtime is not already ready (the review never brings it up), or when no answer
+     * came within [reviewTimeoutMs]. The
      * review ends in a blocking native call that cancellation cannot interrupt, so it runs outside
      * the caller's job ([boundedSdkPlatformQuery]): the caller stops waiting at the deadline, or
      * when it is cancelled, and a late answer is dropped. The abandoned call only reads.
      */
     suspend fun reviewShieldedTip(username: String, contactUserId: String?): ContactTipReview? =
         boundedSdkPlatformQuery("payChoice.reviewShieldedTip", reviewTimeoutMs) {
-            shieldedBalanceService.reviewShieldedTip(username, contactUserId)
+            shieldedBalanceService.reviewShieldedTip(DEFAULT_USERNAME_PAY_SOURCE, username, contactUserId)
         }?.orElse(null)
 }

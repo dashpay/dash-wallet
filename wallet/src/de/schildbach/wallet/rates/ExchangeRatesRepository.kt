@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.CurrencyInfo
@@ -17,6 +18,7 @@ import org.dash.wallet.common.data.ExchangeRatesConfig.Companion.EXCHANGE_RATES_
 import org.dash.wallet.common.data.ExchangeRatesConfig.Companion.EXCHANGE_RATES_RETRIEVAL_FAILURE
 import org.dash.wallet.common.data.ExchangeRatesConfig.Companion.EXCHANGE_RATES_RETRIEVAL_TIME
 import org.dash.wallet.common.data.entity.ExchangeRate
+import org.dash.wallet.common.data.entity.usableRateOrNull
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.services.RateRetrievalState
 import org.slf4j.LoggerFactory
@@ -132,9 +134,9 @@ class ExchangeRatesRepository @Inject constructor(
         return lastUpdated == 0L || now - lastUpdated > UPDATE_FREQ_MS
     }
 
-    // This will return null if not found
+    // This will return null if not found, or if the stored rate is not a usable one
     override suspend fun getExchangeRate(currencyCode: String): ExchangeRate? =
-        exchangeRatesDao.getExchangeRateForCurrency(currencyCode)
+        exchangeRatesDao.getExchangeRateForCurrency(currencyCode)?.takeIf { usableRateOrNull(it) != null }
 
     override suspend fun cleanupObsoleteCurrencies() {
         exchangeRatesDao.delete(CurrencyInfo.obsoleteCurrencyMap.keys)
@@ -147,11 +149,12 @@ class ExchangeRatesRepository @Inject constructor(
         return exchangeRatesDao.observeAll()
     }
 
-    override fun observeExchangeRate(currencyCode: String): Flow<ExchangeRate> {
+    // Emits null while there is no rate, or the stored one is not usable (see usableRateOrNull)
+    override fun observeExchangeRate(currencyCode: String): Flow<ExchangeRate?> {
         if (shouldRefresh()) {
             refreshRates()
         }
-        return exchangeRatesDao.observeRate(currencyCode)
+        return exchangeRatesDao.observeRate(currencyCode).map { rate -> rate.takeIf { usableRateOrNull(it) != null } }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

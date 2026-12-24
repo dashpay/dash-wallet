@@ -6400,6 +6400,7 @@ class CutoverUiDataService internal constructor(
                 exchangeRatesDao
                     ?.getRateSync(walletUIConfig.getExchangeCurrencyCodeBlocking())
                     ?.fiat
+                    ?.takeIf { it.isPositive }
             }.getOrNull()
 
             // Classify INTERNAL/COINJOIN rows as Platform-funding asset locks so

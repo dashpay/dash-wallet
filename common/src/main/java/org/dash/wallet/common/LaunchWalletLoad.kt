@@ -200,11 +200,15 @@ class LaunchWalletLoadWait {
     /**
      * After super.onCreate when not waiting: an intent delivered while the
      * screen waited becomes its intent, as it would have without the wait.
-     * It comes from this app's own saved state, never from an extra.
+     * It comes from this app's own saved state, never from an extra. Returns
+     * true when it did: the intent is then a new request, never a replay of
+     * the launch.
      */
-    fun restoreDeliveredIntent(activity: ComponentActivity) {
-        deliveredIntent?.let { activity.intent = it }
+    fun restoreDeliveredIntent(activity: ComponentActivity): Boolean {
+        val delivered = deliveredIntent ?: return false
+        activity.intent = delivered
         deliveredIntent = null
+        return true
     }
 
     /**

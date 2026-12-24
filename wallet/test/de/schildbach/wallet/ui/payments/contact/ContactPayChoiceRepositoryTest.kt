@@ -21,6 +21,7 @@ import de.schildbach.wallet.database.dao.DashPayContactRequestDao
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
+import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import io.mockk.coEvery
 import io.mockk.mockk
@@ -63,7 +64,7 @@ class ContactPayChoiceRepositoryTest {
     fun aReviewBlockedInANativeCall_isAbandonedAtTheDeadline_andItsLateAnswerDropped() = runBlocking {
         val release = CountDownLatch(1)
         // Blocks the thread as `bindShielded` / the native review do: no suspension point.
-        coEvery { shielded.reviewShieldedTip("bob", "contact") } answers {
+        coEvery { shielded.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", "contact") } answers {
             release.await(30, TimeUnit.SECONDS)
             review
         }
@@ -81,13 +82,13 @@ class ContactPayChoiceRepositoryTest {
 
     @Test
     fun anAnswerInTime_andARefusal_passThrough() = runBlocking {
-        coEvery { shielded.reviewShieldedTip("bob", "contact") } returns review
+        coEvery { shielded.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", "contact") } returns review
         assertEquals(review, repository(timeoutMs = 5_000).reviewShieldedTip("bob", "contact"))
 
-        coEvery { shielded.reviewShieldedTip("bob", "contact") } returns null
+        coEvery { shielded.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", "contact") } returns null
         assertNull(repository(timeoutMs = 5_000).reviewShieldedTip("bob", "contact"))
 
-        coEvery { shielded.reviewShieldedTip("bob", "contact") } throws
+        coEvery { shielded.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", "contact") } throws
             DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("moved")
         val thrown = runCatching { repository(timeoutMs = 5_000).reviewShieldedTip("bob", "contact") }.exceptionOrNull()
         assertTrue(thrown is DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch)
