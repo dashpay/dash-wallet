@@ -71,10 +71,11 @@ class PreparedIdentityShieldedAddress(val walletIdHex: String, address: ByteArra
 
 /**
  * The SDK's review of a shielded payment to a contact's username
- * ([ShieldedBalanceService.reviewShieldedTip]), made on the SDK wallet [walletIdHex]: whom the
- * name pays now and whether an earlier payment to it is unresolved ([review]). Recipient data:
- * never log it.
+ * ([ShieldedBalanceService.reviewShieldedTip]), made on the SDK wallet [walletIdHex] from
+ * [source] (the SDK compares the recipient with what is on file for that source): whom the name
+ * pays now and whether an earlier payment to it is unresolved ([review]). In memory only.
+ * Recipient data: never log it.
  */
-class ContactTipReview(val walletIdHex: String, val review: ShieldedTipReview) {
-    override fun toString(): String = "ContactTipReview(unresolved=${review.unresolved})"
+class ContactTipReview(val walletIdHex: String, val review: ShieldedTipReview, val source: ShieldedPaySource) {
+    override fun toString(): String = "ContactTipReview($source, unresolved=${review.unresolved})"
 }

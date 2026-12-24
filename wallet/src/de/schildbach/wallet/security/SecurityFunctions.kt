@@ -115,12 +115,14 @@ class SecurityFunctions @Inject constructor(
                         activity.getString(R.string.button_dismiss),
                         activity.getString(R.string.authenticate_switch_to_pin)
                     ).show(activity) { usePin ->
-                        if (usePin == true) {
-                            log.info("authenticate with pin")
-                            CheckPinDialog.show(activity) { pin ->
-                                callback.invoke(pin)
-                            }
-                        }
+                        onBiometricErrorChoice(
+                            usePin,
+                            askPin = { onPin ->
+                                log.info("authenticate with pin")
+                                CheckPinDialog.show(activity, onPin)
+                            },
+                            callback = callback
+                        )
                     }
                 } else {
                     callback.invoke(pin)
@@ -327,5 +329,24 @@ internal suspend fun signMessageViaSdk(
             "message signing is unavailable",
             ex
         )
+    }
+}
+
+/**
+ * The user's answer [usePin] to the biometric error dialog of
+ * [SecurityFunctions.authenticate]: "Switch to PIN" (true) asks for the PIN with [askPin] and
+ * completes with its answer; any other dismissal (Dismiss, Back, outside: false or null)
+ * completes with null, not authenticated. Either way [callback] runs exactly once, so a caller
+ * waiting on the authentication (the suspend `authenticate`) always gets an answer.
+ */
+internal fun onBiometricErrorChoice(
+    usePin: Boolean?,
+    askPin: (onPin: (String?) -> Unit) -> Unit,
+    callback: (String?) -> Unit
+) {
+    if (usePin == true) {
+        askPin { pin -> callback.invoke(pin) }
+    } else {
+        callback.invoke(null)
     }
 }

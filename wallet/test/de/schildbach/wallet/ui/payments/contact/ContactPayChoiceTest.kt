@@ -21,6 +21,7 @@ import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
+import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
@@ -54,7 +55,8 @@ class ContactPayChoiceTest {
             recipient = ShieldedTipRecipient(ByteArray(32) { 2 }, ByteArray(43) { 4 }),
             change = ShieldedTipRecipientChange.New,
             unresolved = unresolved
-        )
+        ),
+        ShieldedPaySource.SHIELDED
     )
 
     private val notPublished = ShieldedAvailability.Unavailable(ShieldedUnavailableReason.NOT_PUBLISHED)

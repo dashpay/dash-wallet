@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.payments.contact
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
+import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
@@ -74,7 +75,8 @@ class ContactPayChoiceViewModelTest {
             recipient = ShieldedTipRecipient(ByteArray(32) { 2 }, ByteArray(43) { 4 }),
             change = ShieldedTipRecipientChange.New,
             unresolved = unresolved
-        )
+        ),
+        ShieldedPaySource.SHIELDED
     )
 
     private fun established() = mockk<UsernameSearchResult> {
@@ -387,7 +389,8 @@ class ContactPayChoiceViewModelTest {
                     recipient = ShieldedTipRecipient(ByteArray(32) { 7 }, ByteArray(43) { 4 }),
                     change = ShieldedTipRecipientChange.New,
                     unresolved = false
-                )
+                ),
+                ShieldedPaySource.SHIELDED
             )
             givenReads(contact = null, tip = someoneElse)
             val changed = viewModel()

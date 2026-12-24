@@ -30,8 +30,15 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendAmount
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlanner
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipNotSentReason
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendRequest
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendResult
+import de.schildbach.wallet.service.platform.sdk.ContactTipReview
+import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.service.platform.sdk.dashToCredits
 import de.schildbach.wallet.service.platform.sdk.shieldedBalanceSettled
+import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceViewModel
+import de.schildbach.wallet.ui.payments.contact.reviewMatchesRecipient
 import de.schildbach.wallet.ui.shielded.fiatTextToDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDashOrNull
 import de.schildbach.wallet.ui.shielded.parseDecimalOrNull
@@ -41,6 +48,7 @@ import de.schildbach.wallet.ui.shielded.toKeypadString
 import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +75,7 @@ import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
 import org.dash.wallet.common.util.readRetryDelayMs
 import org.dash.wallet.common.util.retryReadErrors
 import org.slf4j.LoggerFactory
+import java.util.concurrent.TimeoutException
 import javax.inject.Inject
 
 /** What the username payment's amount screen reads. Each flow never throws for an unreadable value: it emits unknown. */
@@ -79,6 +88,19 @@ interface UsernamePayAmountReads {
 
     /** Whether the user has a username; null while it cannot be read. */
     fun observeHasUsername(): Flow<Boolean?>
+
+    /**
+     * A fresh tip review of [username] from [source], the source the payment is paid from
+     * ([ShieldedBalanceService.reviewShieldedTip]), with the contact's identity id
+     * [contactIdBase58] for a contact: null when the shielded runtime is not ready (never
+     * brought up for it) or [source] has no account to review from. Throws the SDK's refusal,
+     * and [java.util.concurrent.TimeoutException] when no answer came in time.
+     */
+    suspend fun reviewRecipient(
+        source: ShieldedPaySource,
+        username: String,
+        contactIdBase58: String?
+    ): ContactTipReview?
 }
 
 class UsernamePayAmountRepository @Inject constructor(
@@ -119,8 +141,25 @@ class UsernamePayAmountRepository @Inject constructor(
             }
             .distinctUntilChanged()
 
+    // The review ends in a blocking native call that cancellation cannot interrupt, so it runs
+    // outside the caller's job: the caller stops waiting at the deadline, and the abandoned call
+    // only reads.
+    override suspend fun reviewRecipient(
+        source: ShieldedPaySource,
+        username: String,
+        contactIdBase58: String?
+    ): ContactTipReview? {
+        val answer = boundedSdkPlatformQuery("usernamePay.reviewShieldedTip", REVIEW_DEADLINE_MS) {
+            shieldedBalanceService.reviewShieldedTip(source, username, contactIdBase58)
+        } ?: throw TimeoutException("tip review did not answer within ${REVIEW_DEADLINE_MS}ms")
+        return answer.orElse(null)
+    }
+
     companion object {
         private val log = LoggerFactory.getLogger(UsernamePayAmountRepository::class.java)
+
+        /** As the pay choice's review ([ContactPayChoiceViewModel.READ_DEADLINE_MS]). */
+        private const val REVIEW_DEADLINE_MS = ContactPayChoiceViewModel.READ_DEADLINE_MS
     }
 }
 
@@ -149,7 +188,15 @@ data class UsernamePayAmountUIState(
     val amountPlan: PlanReading? = null,
     val maxPlan: PlanReading? = null,
     /** Bumped to plan Max again after its plan failed ([UsernamePayAmountViewModel.onMaxClick]). */
-    val maxAttempt: Int = 0
+    val maxAttempt: Int = 0,
+    /** Bumped to plan the typed amount again after its confirmed plan stopped holding (`ShieldedPlanChanged`). */
+    val amountAttempt: Int = 0,
+    /** The confirm sheet (MO-1247), over this screen; null while closed. */
+    val confirm: UsernamePayConfirm? = null,
+    /** The send the [UsernamePayExecutor] runs, mirrored. */
+    val status: UsernamePayStatus = UsernamePayStatus.Idle,
+    /** The user closed a terminal outcome (sent, or may have gone through): the screen leaves. */
+    val finished: Boolean = false
 ) {
     /**
      * The sources the picker lists ([usernamePaySources]), and the selected one while it is only
@@ -179,6 +226,19 @@ data class UsernamePayAmountUIState(
 
     val recipientLabel: RecipientLabel?
         get() = recipient?.let { recipientLabelOf(it.displayName, it.username) }
+
+    /**
+     * The username the payment of [status] was sent to, when that is another identity than this
+     * screen's [recipient]: the executor runs one payment for the whole app, so this screen can
+     * show one that another recipient's screen started. Null for this recipient's own payment,
+     * and for a previous process's (not known whose).
+     */
+    val otherRecipientUsername: String?
+        get() {
+            val request = usernamePayRequestOf(status) ?: return null
+            val own = recipient != null && reviewMatchesRecipient(request.review, recipient.identityId)
+            return if (own) null else usernameForDisplay(request.username)
+        }
 
     /** What Max is planned for now: null while the balance is not known. */
     val maxPlanKey: PlanKey?
@@ -225,7 +285,7 @@ data class UsernamePayAmountUIState(
             } catch (e: ArithmeticException) {
                 return null // more credits than a Long holds: never planned
             }
-            return PlanKey(source, ShieldedSpendAmount.Exact(credits), known)
+            return PlanKey(source, ShieldedSpendAmount.Exact(credits), known, amountAttempt)
         }
 
     /** The plan of what Continue would pay: the Max plan for a Max, else the typed amount's. */
@@ -264,7 +324,7 @@ data class UsernamePayAmountUIState(
      */
     val canContinue: Boolean
         get() = recipient != null && amount.isPositive && currentPlan is ShieldedSpendPlan.Planned && problem == null &&
-            (dashMode || amount.toFiatAt(rate) != null)
+            (dashMode || amount.toFiatAt(rate) != null) && confirm == null && status == UsernamePayStatus.Idle && !finished
 
     /**
      * Whether the amount page offers the DASH/fiat picker. Entering fiat needs a rate
@@ -289,7 +349,12 @@ data class UsernamePayAmountUIState(
  * being made when its key changes is cancelled. While there is nothing to plan from
  * ([ShieldedSpendPlan.Unavailable]) the same key is planned again until there is.
  *
- * Nothing is sent here: Continue leads to the confirm step (MO-1247).
+ * Continue opens the confirm sheet (MO-1247) on exactly the current plan, and reviews the
+ * recipient afresh there ([onContinue]); Confirm is enabled only once that review says the
+ * recipient is payable. The fragment then asks for the PIN/biometric and hands the captured
+ * request ([confirmedRequest]) to the app-scoped [UsernamePayExecutor] ([submit]), whose state
+ * this screen mirrors ([UsernamePayAmountUIState.status]). A plan that stopped holding brings
+ * the user back here to plan again ([onResultAcknowledged]); nothing is ever resent by itself.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
@@ -298,7 +363,8 @@ class UsernamePayAmountViewModel internal constructor(
     private val planner: ShieldedSpendPlanner,
     walletUIConfig: WalletUIConfig,
     exchangeRates: ExchangeRatesProvider,
-    private val savedState: SavedStateHandle
+    private val savedState: SavedStateHandle,
+    private val executor: UsernamePayExecutor
 ) : ViewModel() {
 
     @Inject
@@ -307,8 +373,9 @@ class UsernamePayAmountViewModel internal constructor(
         planner: ShieldedSpendPlanner,
         walletUIConfig: WalletUIConfig,
         exchangeRates: ExchangeRatesProvider,
-        savedState: SavedStateHandle
-    ) : this(repository as UsernamePayAmountReads, planner, walletUIConfig, exchangeRates, savedState)
+        savedState: SavedStateHandle,
+        executor: UsernamePayExecutor
+    ) : this(repository as UsernamePayAmountReads, planner, walletUIConfig, exchangeRates, savedState, executor)
 
     companion object {
         private const val DASH_DECIMALS = 8
@@ -365,7 +432,17 @@ class UsernamePayAmountViewModel internal constructor(
     )
     val uiState: StateFlow<UsernamePayAmountUIState> = _uiState.asStateFlow()
 
+    /** The running review of the open confirm sheet. */
+    private var reviewJob: Job? = null
+
+    /** Tells one confirm opening from the next. */
+    private var confirmGeneration = 0
+
     init {
+        executor.state
+            .onEach { execution -> _uiState.update { it.withStatus(usernamePayStatusOf(execution)) } }
+            .launchIn(viewModelScope)
+
         reads.observeShieldedBalance()
             .onEach { balance -> _uiState.update { it.copy(shieldedBalance = shieldedSourceBalanceOf(balance)) } }
             .launchIn(viewModelScope)
@@ -448,6 +525,18 @@ class UsernamePayAmountViewModel internal constructor(
             if (plan != ShieldedSpendPlan.Unavailable) return
             delay(readRetryDelayMs(attempt++))
         }
+    }
+
+    /**
+     * This state mirroring [status]. This recipient's own terminal outcome (sent, or may have gone
+     * through) that is replaced was acknowledged, here or on another recipient's screen opened
+     * over this one: either way it ends this flow, so its paid draft is never offered again.
+     */
+    private fun UsernamePayAmountUIState.withStatus(status: UsernamePayStatus): UsernamePayAmountUIState {
+        val shown = this.status as? UsernamePayStatus.Done
+        val ended = shown?.execution is UsernamePayExecution.Finished && status != shown &&
+            shown.result !is ShieldedTipSendResult.NotSent && otherRecipientUsername == null
+        return copy(status = status, finished = finished || ended)
     }
 
     private suspend fun plan(key: PlanKey): ShieldedSpendPlan = try {
@@ -616,6 +705,158 @@ class UsernamePayAmountViewModel internal constructor(
             }
         }
         saveDraft()
+    }
+
+    // ── Confirm (MO-1247) ───────────────────────────────────────────────────
+
+    /**
+     * Continue: open the confirm sheet on exactly the current plan (the one whose amount and fee
+     * the sheet shows), with the rate shown here, and review the recipient afresh. Confirm stays
+     * disabled until the review says the recipient is payable; a review that cannot be made (the
+     * runtime is not ready, it failed or timed out) keeps it disabled with the reason. Nothing is
+     * reserved or sent by opening or closing the sheet.
+     */
+    fun onContinue() {
+        val state = _uiState.value
+        if (!state.canContinue) return
+        val recipient = state.recipient ?: return
+        val plan = state.currentPlan as? ShieldedSpendPlan.Planned ?: return
+        val generation = ++confirmGeneration
+        _uiState.update {
+            it.copy(
+                confirm = UsernamePayConfirm(
+                    generation = generation,
+                    recipient = recipient,
+                    source = state.source,
+                    plan = plan,
+                    rate = state.rate,
+                    fiatCode = state.fiatCode
+                )
+            )
+        }
+        reviewJob?.cancel()
+        reviewJob = viewModelScope.launch {
+            val review = try {
+                // From the source this payment is paid from: the SDK reads what is on file for it.
+                usernamePayReviewOf(
+                    reads.reviewRecipient(state.source, recipient.username, recipient.contactId),
+                    recipient,
+                    plan,
+                    state.source
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("username payment: recipient review refused: {}", e.javaClass.simpleName)
+                usernamePayReviewOf(e)
+            } catch (e: LinkageError) {
+                // The SDK's native library could not load (an Error, not an Exception).
+                log.warn("username payment: SDK native library unavailable for the review")
+                UsernamePayReview.Blocked(UsernamePayBlockedReason.CHECK_FAILED)
+            }
+            _uiState.update { state ->
+                val confirm = state.confirm
+                if (confirm?.generation == generation) state.copy(confirm = confirm.copy(review = review)) else state
+            }
+        }
+    }
+
+    /** Cancel on the sheet (or Back): nothing was reserved or sent. Ignored while a Confirm is being authorized. */
+    fun onDismissConfirm() {
+        if (_uiState.value.confirm?.authorizing == true) return
+        reviewJob?.cancel()
+        _uiState.update { it.copy(confirm = null) }
+    }
+
+    /**
+     * The first Confirm tap: the exact request the sheet shows, captured BEFORE authentication,
+     * and the sheet marked authorizing, so a second tap (or one while the PIN is asked) gets null
+     * and sends nothing. Null when Confirm is not enabled.
+     */
+    fun confirmedRequest(): ShieldedTipSendRequest? {
+        var request: ShieldedTipSendRequest? = null
+        _uiState.update { state ->
+            val confirm = state.confirm
+            if (confirm == null || !confirm.canConfirm || state.status != UsernamePayStatus.Idle) {
+                request = null
+                state
+            } else {
+                request = confirm.requestOrNull()
+                if (request == null) state else state.copy(confirm = confirm.copy(authorizing = true))
+            }
+        }
+        return request
+    }
+
+    /**
+     * Authenticated: send [request]. Refused unless it is still the request of the sheet on
+     * show; one attempt, through the app-scoped [executor], which refuses while another send
+     * runs or an outcome is unacknowledged. The sheet closes once the send is accepted.
+     */
+    fun submit(request: ShieldedTipSendRequest): Boolean {
+        val confirm = _uiState.value.confirm ?: return false
+        if (!confirm.authorizing || !isRequestOf(confirm, request)) return false
+        if (!executor.submit(request)) return false
+        _uiState.update { state -> if (state.confirm === confirm) state.copy(confirm = null) else state }
+        return true
+    }
+
+    /**
+     * The PIN/biometric for [request] ended (cancelled, failed, or the send was handed over):
+     * Confirm can be tapped again on the sheet still showing it. Cancelling sends nothing and
+     * reserves nothing.
+     */
+    fun onAuthorizationEnded(request: ShieldedTipSendRequest) {
+        _uiState.update { state ->
+            val confirm = state.confirm
+            if (confirm != null && confirm.authorizing && isRequestOf(confirm, request)) {
+                state.copy(confirm = confirm.copy(authorizing = false))
+            } else {
+                state
+            }
+        }
+    }
+
+    /**
+     * Confirm's authorization of [request] (from [confirmedRequest]): [authenticate] (the
+     * PIN/biometric; null = cancelled, failed or dismissed) and, once it answers with a PIN,
+     * [submit]. Whatever happens, the sheet is released afterwards ([onAuthorizationEnded]),
+     * also when the caller is cancelled. Returns whether the send was accepted.
+     */
+    suspend fun authorizeAndSubmit(request: ShieldedTipSendRequest, authenticate: suspend () -> String?): Boolean {
+        try {
+            if (authenticate() == null) return false
+            return submit(request)
+        } finally {
+            onAuthorizationEnded(request)
+        }
+    }
+
+    private fun isRequestOf(confirm: UsernamePayConfirm, request: ShieldedTipSendRequest): Boolean {
+        val review = (confirm.review as? UsernamePayReview.Ready)?.review ?: return false
+        return request.plan === confirm.plan && request.review === review && request.source == confirm.source
+    }
+
+    /**
+     * The user closed the outcome. Not sent: back to the amount, and for a plan that stopped
+     * holding the amount (and Max) is planned again, for the user to review the new fee before
+     * confirming again; nothing is resent by itself. Sent and "may have gone through" end the
+     * flow ([UsernamePayAmountUIState.finished]); neither is ever retried. The outcome of a
+     * payment to another recipient ([UsernamePayAmountUIState.otherRecipientUsername]) never ends
+     * this one's: closing it goes back to this recipient's draft.
+     */
+    fun onResultAcknowledged() {
+        val state = _uiState.value
+        val status = state.status as? UsernamePayStatus.Done ?: return
+        val result = status.result
+        if (result is ShieldedTipSendResult.NotSent) {
+            if (result.reason == ShieldedTipNotSentReason.PLAN_CHANGED) {
+                _uiState.update { it.copy(amountAttempt = it.amountAttempt + 1, maxAttempt = it.maxAttempt + 1) }
+            }
+        } else if (state.otherRecipientUsername == null) {
+            _uiState.update { it.copy(finished = true, confirm = null, showSourceSheet = false) }
+        }
+        executor.acknowledge(status.execution)
     }
 
     private fun displayTextFor(amount: Dash, dashMode: Boolean, rate: Fiat?): String =

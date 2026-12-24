@@ -60,6 +60,8 @@ import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
 import de.schildbach.wallet.ui.payments.send.awaitAdvancedMode
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecution
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecutor
 import de.schildbach.wallet.util.getTimeSkew
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -144,7 +146,8 @@ class MainViewModel @Inject constructor(
     private val contactRequestNotificationService: ContactRequestNotificationService,
     private val swapProvider: DispatchingSwapProvider,
     sdkBindRetryService: de.schildbach.wallet.service.platform.sdk.SdkBindRetryService,
-    private val shieldedBalanceService: ShieldedBalanceService
+    private val shieldedBalanceService: ShieldedBalanceService,
+    private val usernamePayExecutor: UsernamePayExecutor
 ) : BaseContactsViewModel(blockchainIdentityDataDao, dashPayProfileDao, dashPayContactRequestDao) {
     var restoringBackup: Boolean = false
 
@@ -372,6 +375,25 @@ class MainViewModel @Inject constructor(
      */
     val sdkBindBlocker: StateFlow<de.schildbach.wallet.service.platform.sdk.SdkBindBlocker?> =
         sdkBindRetryService.blocker
+
+    /**
+     * A previous process died while a private payment to a username may have been in flight
+     * ([UsernamePayExecution.InterruptedByRestart]): MainActivity shows the pay flow's "payment
+     * status unknown" notice at launch, so a user who never reopens that flow still learns of it.
+     * Injecting [usernamePayExecutor] here runs its restore at launch (a marker read only; an
+     * unreadable marker is an interruption). Both screens read the executor's one state, so an
+     * acknowledgement in either clears it for both.
+     */
+    val usernamePayInterrupted: Flow<Boolean> =
+        usernamePayExecutor.state.map { it == UsernamePayExecution.InterruptedByRestart }.distinctUntilChanged()
+
+    val isUsernamePayInterrupted: Boolean
+        get() = usernamePayExecutor.state.value == UsernamePayExecution.InterruptedByRestart
+
+    /** The user closed the launch notice: the executor clears the marker (once) and returns to Idle. */
+    fun acknowledgeUsernamePayInterrupted() {
+        usernamePayExecutor.acknowledge(UsernamePayExecution.InterruptedByRestart)
+    }
 
     val sendContactRequestState = SendContactRequestOperation.allOperationsStatus(walletApplication)
     val seriousErrorLiveData = SeriousErrorLiveData(platformRepo)

@@ -20,11 +20,13 @@ package de.schildbach.wallet.ui.payments.send
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -45,11 +47,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
@@ -133,6 +137,10 @@ internal fun SheetOverlay(onDismiss: () -> Unit, content: @Composable ColumnScop
  * @param notes the System messages under the rows, in order.
  * @param confirmEnabled false while what Confirm would send is not known yet (a Core → Core
  *   Max's fee): Confirm is shown disabled.
+ * @param pinnedWarning what the user must see before Confirm: outside the scrolling details, right
+ *   above the buttons. The details shrink for it, so it normally shows in full. In a window too
+ *   short even so it scrolls together with the details, and Confirm is enabled only while they
+ *   are scrolled to its end.
  */
 @Composable
 internal fun SendConfirmSheet(
@@ -148,9 +156,14 @@ internal fun SendConfirmSheet(
     notes: List<ConfirmNote>,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
-    confirmEnabled: Boolean = true
+    confirmEnabled: Boolean = true,
+    pinnedWarning: ConfirmNote? = null
 ) {
     val unknown = stringResource(R.string.external_send_value_unknown)
+    // Keyed, so another warning starts unread. It can scroll forward until it is measured, then
+    // while its end is out of sight.
+    val warningScroll = key(pinnedWarning) { rememberScrollState() }
+    val warningShown = pinnedWarning == null || !warningScroll.canScrollForward
     SheetOverlay(onDismiss = onDismiss) {
         TopNavBase(
             leadingPart = false,
@@ -159,12 +172,7 @@ internal fun SendConfirmSheet(
         )
         // Weighted (not filling) so the scrolling details shrink on a short screen or with large
         // text and the Cancel/Confirm row below always keeps its height.
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState())
-        ) {
+        ConfirmDetails(pinnedWarning, warningScroll, modifier = Modifier.weight(1f, fill = false)) {
             ConfirmAmount(amount, rate, fiatCode, unknown)
             Spacer(modifier = Modifier.height(20.dp))
             Menu {
@@ -205,12 +213,61 @@ internal fun SendConfirmSheet(
                 text = stringResource(R.string.button_confirm),
                 style = Style.FilledBlue,
                 size = Size.Large,
-                isEnabled = confirmEnabled,
+                isEnabled = confirmEnabled && warningShown,
                 onClick = onConfirm
             )
         }
     }
 }
+
+/**
+ * The confirm sheet's scrolling [details], with [pinnedWarning] (if any) below them.
+ *
+ * The warning stays in full view below the details, which scroll in the height it leaves. When
+ * that is less than [MIN_DETAILS_HEIGHT] (and than the details need), the details take their whole
+ * height instead and scroll together with the warning, so both can always be reached.
+ * [warningScroll] scrolls only in that case, and its end is the warning's end.
+ */
+@Composable
+private fun ConfirmDetails(
+    pinnedWarning: ConfirmNote?,
+    warningScroll: ScrollState,
+    modifier: Modifier = Modifier,
+    details: @Composable ColumnScope.() -> Unit
+) {
+    val detailsScroll = rememberScrollState()
+    if (pinnedWarning == null) {
+        Column(modifier = modifier.fillMaxWidth().verticalScroll(detailsScroll), content = details)
+        return
+    }
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val available = constraints.maxHeight
+        Layout(
+            content = {
+                Column(modifier = Modifier.fillMaxWidth().verticalScroll(detailsScroll)) {
+                    details()
+                    // Its gap scrolls with the details, so a short window spends no height on it.
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+                ConfirmNoteMessage(note = pinnedWarning, modifier = Modifier.padding(horizontal = 20.dp))
+            },
+            modifier = Modifier.verticalScroll(warningScroll)
+        ) { (detailsColumn, warningNote), constraints ->
+            val warning = warningNote.measure(constraints.copy(minHeight = 0))
+            val wholeDetails = detailsColumn.maxIntrinsicHeight(constraints.maxWidth)
+            val left = available - warning.height
+            val detailsHeight = if (left >= minOf(wholeDetails, MIN_DETAILS_HEIGHT.roundToPx())) left else wholeDetails
+            val shown = detailsColumn.measure(constraints.copy(minHeight = 0, maxHeight = detailsHeight))
+            layout(constraints.maxWidth, shown.height + warning.height) {
+                shown.place(0, 0)
+                warning.place(0, shown.height)
+            }
+        }
+    }
+}
+
+/** The least height the confirm sheet's details scroll in on their own: one row with the largest text. */
+private val MIN_DETAILS_HEIGHT = 60.dp
 
 /** A confirm row whose value is a Dash amount: the Dash symbol before it, or [unknown] alone. */
 @Composable
@@ -265,10 +322,10 @@ private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown
 }
 
 /**
- * A confirm-sheet System message (Figma 7107:48594): its text and its leading icon, drawn at the
- * icon's own Figma size.
+ * A confirm-sheet System message (Figma 7107:48594): its text (formatted with [args]) and its
+ * leading icon, drawn at the icon's own Figma size.
  */
-internal data class ConfirmNote(@StringRes val text: Int, @DrawableRes val icon: Int) {
+internal data class ConfirmNote(@StringRes val text: Int, @DrawableRes val icon: Int, val args: List<String> = emptyList()) {
     companion object {
         /** Something takes time (icon `info-rect-small`). */
         fun notInstant(@StringRes text: Int) = ConfirmNote(text, R.drawable.ic_system_message_info)
@@ -288,15 +345,19 @@ private fun ConfirmNotes(notes: List<ConfirmNote>) {
             .padding(start = 10.dp, end = 10.dp, top = 18.dp, bottom = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        notes.forEach { note ->
-            SystemMessage(
-                description = stringResource(note.text),
-                // At the icon's own Figma size, centred in the 30dp leading slot: `iconRes`
-                // would draw every icon at 18dp.
-                icon = { Image(painter = painterResource(note.icon), contentDescription = null) }
-            )
-        }
+        notes.forEach { note -> ConfirmNoteMessage(note) }
     }
+}
+
+@Composable
+private fun ConfirmNoteMessage(note: ConfirmNote, modifier: Modifier = Modifier) {
+    SystemMessage(
+        modifier = modifier,
+        description = stringResource(note.text, *note.args.toTypedArray()),
+        // At the icon's own Figma size, centred in the 30dp leading slot: `iconRes`
+        // would draw every icon at 18dp.
+        icon = { Image(painter = painterResource(note.icon), contentDescription = null) }
+    )
 }
 
 /**
@@ -327,10 +388,10 @@ internal fun AmountProblemText(problem: AmountEntryProblem?) {
 
 /**
  * The send is running on the app scope. Leaving does not cancel it; the outcome shows when the
- * user opens the external send again.
+ * user opens the external send again. [recipient]: as [ResultContent.recipient].
  */
 @Composable
-internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit) {
+internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit, recipient: String? = null) {
     val colors = LocalDashColors.current
     Box(
         modifier = Modifier
@@ -349,7 +410,7 @@ internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit) {
         ) {
             CircularProgressIndicator(color = colors.dashBlue)
             Text(
-                text = stringResource(R.string.external_send_sending_title),
+                text = overlayTitle(R.string.external_send_sending_title, recipient),
                 style = MyTheme.Typography.TitleMediumSemibold,
                 color = colors.textPrimary,
                 textAlign = TextAlign.Center
@@ -386,8 +447,13 @@ internal fun SendingOverlay(shieldedLeg: Boolean, onLeave: () -> Unit) {
  */
 @Composable
 internal fun ResultOverlay(result: ExternalSendResult, afterRestart: Boolean, onClose: () -> Unit) {
+    ResultOverlay(resultContentFor(result, afterRestart), onClose)
+}
+
+/** [ResultOverlay] showing [content]: for flows whose outcomes are not an [ExternalSendResult]. */
+@Composable
+internal fun ResultOverlay(content: ResultContent, onClose: () -> Unit) {
     val colors = LocalDashColors.current
-    val content = resultContentFor(result, afterRestart)
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -429,7 +495,7 @@ internal fun ResultOverlay(result: ExternalSendResult, afterRestart: Boolean, on
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = stringResource(content.title),
+                        text = overlayTitle(content.title, content.recipient),
                         style = MyTheme.SubtitleSemibold,
                         textAlign = TextAlign.Center,
                         color = colors.textPrimary
@@ -455,12 +521,23 @@ internal fun ResultOverlay(result: ExternalSendResult, afterRestart: Boolean, on
     }
 }
 
-/** What the outcome overlay shows for [result]. */
+/** An overlay's title, followed by whom the payment was to when [recipient] says so. */
+@Composable
+private fun overlayTitle(@StringRes title: Int, recipient: String?): String {
+    val text = stringResource(title)
+    return if (recipient == null) text else stringResource(R.string.username_pay_confirm_recipient, text, recipient)
+}
+
+/**
+ * What the outcome overlay shows for [result]. [recipient]: whom the payment was to, named after
+ * the title when it is not the recipient of the screen below the overlay; null otherwise.
+ */
 internal data class ResultContent(
     @DrawableRes val icon: Int,
     @StringRes val title: Int,
     @StringRes val message: Int,
-    @StringRes val button: Int
+    @StringRes val button: Int,
+    val recipient: String? = null
 )
 
 internal fun resultContentFor(result: ExternalSendResult, afterRestart: Boolean = false): ResultContent = when (result) {
