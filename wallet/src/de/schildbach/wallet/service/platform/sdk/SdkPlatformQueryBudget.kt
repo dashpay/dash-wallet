@@ -63,9 +63,12 @@ import java.util.Optional
  *
  * The bound therefore stays as a routing choice for the adapters that still
  * have a legacy fallback. The identity reads in [SdkIdentityQueries], the DPNS
- * name reads in [SdkUsernameQueries] and the vote-state reads in
- * [SdkVotingQueries] have no fallback and use [SDK_IDENTITY_READ_TIMEOUT_MS],
- * [SDK_DPNS_READ_TIMEOUT_MS] and [SDK_VOTE_STATE_READ_TIMEOUT_MS] instead.
+ * name reads in [SdkUsernameQueries], the vote-state reads in
+ * [SdkVotingQueries] and the verification-link reads in
+ * [SdkIdentityVerifyQueries] have no fallback and use
+ * [SDK_IDENTITY_READ_TIMEOUT_MS], [SDK_DPNS_READ_TIMEOUT_MS],
+ * [SDK_VOTE_STATE_READ_TIMEOUT_MS] and [SDK_VERIFY_LINK_READ_TIMEOUT_MS]
+ * instead.
  *
  * ## Why 6 s
  *
@@ -136,6 +139,15 @@ internal const val SDK_DPNS_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
  * the same reason. A timeout is unknown, never "nobody contests this name".
  */
 internal const val SDK_VOTE_STATE_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
+
+/**
+ * Wall-clock ceiling for ONE Kotlin-SDK verification-link round trip in
+ * [SdkIdentityVerifyQueries].
+ *
+ * No legacy fallback, so the same bound as [SDK_DPNS_READ_TIMEOUT_MS] and for
+ * the same reason. A timeout is unknown, never "no link was published".
+ */
+internal const val SDK_VERIFY_LINK_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
 
 /**
  * Wall-clock ceiling for ONE LEGACY (`org.dashj.platform` / `DapiClient`)

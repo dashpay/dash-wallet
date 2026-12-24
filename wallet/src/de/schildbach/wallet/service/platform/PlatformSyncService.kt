@@ -100,7 +100,6 @@ import org.dashj.platform.dashpay.ContactRequest
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.wallet.IdentityVerify
 import org.dashj.platform.wallet.TxMetadataItem
 import org.dash.wallet.common.data.TxId
 import org.slf4j.Logger
@@ -2683,6 +2682,7 @@ class PlatformSynchronizationService @Inject constructor(
                             return@let
                         }
                         val votes = usernameVoteDao.getVotes(name)
+                        val pollRequests = arrayListOf<ContenderRequest>()
 
                         voteContender.map.forEach { (identifier, contender) ->
 
@@ -2691,21 +2691,8 @@ class PlatformSynchronizationService @Inject constructor(
                                 val contestedLabel = contender.label
 
                                 if (contestedLabel != null) {
-                                    // dashpay/platform#4088 (light way): the contender's
-                                    // verification link via the Kotlin SDK's generic
-                                    // document search behind USE_KOTLIN_SDK_DPNS_READS
-                                    // (default off); null = flag off or SDK path failed —
-                                    // fall through to the unchanged dashj query.
-                                    // Optional.empty() = the SDK definitively reported no
-                                    // link, so dashj is NOT queried again.
-                                    val sdkUrl = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
-                                    val verificationUrl = if (sdkUrl != null) {
-                                        sdkUrl.orElse(null)
-                                    } else {
-                                        IdentityVerify(platform.platform).get(identifier, name)?.url
-                                    }
-
                                     val requestId = UsernameRequest.getRequestId(identifier.toString(), normalizedLabel)
+                                    val linkRead = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
                                     val lastVote = votes.lastOrNull()
                                     val usernameRequest = UsernameRequest(
                                         requestId = requestId,
@@ -2713,12 +2700,12 @@ class PlatformSynchronizationService @Inject constructor(
                                         normalizedLabel = name,
                                         createdAt = contender.createdAt ?: -1L,
                                         identity = identifier.toString(),
-                                        link = verificationUrl,
+                                        link = linkRead?.orElse(null),
                                         votes = contender.votes,
                                         lockVotes = voteContender.lockVoteTally,
                                         isApproved = lastVote?.let { it.identity == identifier.toString() } ?: false
                                     )
-                                    usernameRequestDao.insert(usernameRequest)
+                                    pollRequests.add(ContenderRequest(usernameRequest, linkKnown = linkRead != null))
                                     currentRequestList.remove(usernameRequest)
                                 } else {
                                     // No winner and no request document for this contender. A
@@ -2739,6 +2726,7 @@ class PlatformSynchronizationService @Inject constructor(
                                 usernameVoteDao.remove(name)
                             }
                         }
+                        storePollRequests(normalizedLabel, pollRequests)
                     }
                 } catch (e: Exception) {
                     log.warn("problem getting vote polls", e)
@@ -2780,11 +2768,52 @@ class PlatformSynchronizationService @Inject constructor(
     }
 
     /**
+     * One contender's request as a refresh read it. [linkKnown] says whether its verification
+     * link was answered, with a link or with none; without it the request's link is unknown, not
+     * absent.
+     */
+    private class ContenderRequest(val request: UsernameRequest, val linkKnown: Boolean)
+
+    /**
+     * Stores the [requests] a refresh read for the open poll [normalizedLabel], whose verification
+     * links come through the Kotlin SDK's document search (dashpay/platform#4088, the generic API).
+     *
+     * A request whose link is known replaces its stored row. One whose link is unknown never
+     * writes the link column: its stored row is updated by one statement that leaves the link
+     * alone, so a failed read cannot blank a link, not even one another refresh stored in the
+     * meantime.
+     *
+     * The poll is stored whole or not at all. A contender whose link is unknown and who has no
+     * stored row can neither be stored with "no link" nor be left out: Quick Vote picks the first
+     * request among the stored ones, and the list hides a name with a single stored request. So
+     * [UsernameRequestDao.storePoll] looks for such a contender before it writes anything, in one
+     * transaction with the writes, and when it finds one nothing is written for this poll in this
+     * pass: no other contender's row is refreshed either. What was stored for it stays, and the
+     * next pass that can read every link stores it.
+     */
+    private suspend fun storePollRequests(normalizedLabel: String, requests: List<ContenderRequest>) {
+        if (requests.isEmpty()) return
+        val (linkKnown, linkUnknown) = requests.partition { it.linkKnown }
+        val stored = usernameRequestDao.storePoll(
+            linkKnown = linkKnown.map { it.request },
+            linkUnknown = linkUnknown.map { it.request }
+        )
+        if (!stored) {
+            log.warn(
+                "a verification link for {} could not be read for a contender not stored yet: " +
+                    "the poll is left as stored in this pass",
+                normalizedLabel
+            )
+        }
+    }
+
+    /**
      * update databases for a single username (normalized)
      */
     override suspend fun updateUsernameRequestWithVotes(name: String) {
         try {
             val voteContender = platformRepo.getVoteContenders(name)
+            val pollRequests = arrayListOf<ContenderRequest>()
 
             voteContender.map.forEach { (identifier, contender) ->
                 // The label as the contender typed it; null when Platform holds no request document.
@@ -2793,18 +2822,8 @@ class PlatformSynchronizationService @Inject constructor(
 
                 if (!hasWinner) {
                     if (contestedLabel != null) {
-                        // dashpay/platform#4088 (light way): same routing as
-                        // updateUsernameRequestsWithVotes above — SDK first
-                        // behind USE_KOTLIN_SDK_DPNS_READS, dashj fallback
-                        // only when the SDK path was not used.
-                        val sdkUrl = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
-                        val verificationUrl = if (sdkUrl != null) {
-                            sdkUrl.orElse(null)
-                        } else {
-                            IdentityVerify(platform.platform).get(identifier, name)?.url
-                        }
-
                         val requestId = UsernameRequest.getRequestId(identifier.toString(), name)
+                        val linkRead = sdkIdentityVerifyQueries.getVerificationUrl(identifier, name)
                         val votes = usernameVoteDao.getVotes(name)
                         val lastVote = votes.lastOrNull()
 
@@ -2814,12 +2833,12 @@ class PlatformSynchronizationService @Inject constructor(
                             normalizedLabel = name,
                             createdAt = contender.createdAt ?: -1L,
                             identity = identifier.toString(),
-                            link = verificationUrl,
+                            link = linkRead?.orElse(null),
                             votes = contender.votes,
                             lockVotes = voteContender.lockVoteTally,
                             isApproved = lastVote?.let { it.identity == identifier.toString() } ?: false
                         )
-                        usernameRequestDao.insert(usernameRequest)
+                        pollRequests.add(ContenderRequest(usernameRequest, linkKnown = linkRead != null))
                     }
                 } else {
                     // voting is complete
@@ -2830,6 +2849,7 @@ class PlatformSynchronizationService @Inject constructor(
                     usernameVoteDao.remove(name)
                 }
             }
+            storePollRequests(name, pollRequests)
         } catch (e: Exception) {
             log.info("problem obtaining votes for {}:", name, e)
         }

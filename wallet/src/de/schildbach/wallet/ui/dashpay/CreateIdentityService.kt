@@ -31,6 +31,7 @@ import de.schildbach.wallet.service.platform.TopUpRepository
 import de.schildbach.wallet.service.platform.sdk.ContestedUsernameFees
 import de.schildbach.wallet.service.platform.sdk.contestedTopUpFor
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
+import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkL1InviteCreation
 import de.schildbach.wallet.service.platform.sdk.SdkShieldedUsernameCreation
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
@@ -363,6 +364,7 @@ class CreateIdentityService : LifecycleService() {
     @Inject lateinit var shieldedInviteOverageTopUp: ShieldedInviteOverageTopUp
     @Inject lateinit var dashSdkService: DashSdkService
     @Inject lateinit var dashPayConfig: DashPayConfig
+    @Inject lateinit var sdkIdentityVerifyQueries: SdkIdentityVerifyQueries
     @Inject lateinit var secretWriteFence: de.schildbach.wallet.service.platform.sdk.WalletSecretWriteFence
     private lateinit var securityGuard: SecurityGuard
 
@@ -1915,9 +1917,10 @@ class CreateIdentityService : LifecycleService() {
                                 }
                                 label = contestedLabel
                             }
-                            // Devnets have no identity-verify contract in SystemContractIds.
-                            val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
-                                IdentityVerify(platformRepo.platform.platform).get(blockchainIdentity.uniqueIdentifier, name)
+                            // Devnets have no identity-verify contract in SystemContractIds. Elsewhere a
+                            // link that cannot be read throws: the request must not be stored without one.
+                            val verificationLink = if (blockchainIdentity.params is DevNetParams) null else {
+                                sdkIdentityVerifyQueries.verificationUrlOrThrow(blockchainIdentity.uniqueIdentifier, name)
                             }
 
                             usernameRequestDao.insert(
@@ -1930,7 +1933,7 @@ class CreateIdentityService : LifecycleService() {
                                     name,
                                     votingStartedAt,
                                     blockchainIdentity.uniqueIdString,
-                                    verifyDocument?.url, // get it from the document
+                                    verificationLink,
                                     documentWithVotes.votes,
                                     voteContenders.lockVoteTally,
                                     false

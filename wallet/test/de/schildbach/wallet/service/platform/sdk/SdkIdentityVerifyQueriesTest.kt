@@ -18,15 +18,13 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import com.google.gson.JsonParser
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import io.mockk.coEvery
-import io.mockk.mockk
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Optional
@@ -140,31 +138,8 @@ class SdkIdentityVerifyQueriesTest {
         }
     }
 
-    private fun config(enabled: Boolean?): DashPayConfig = mockk {
-        if (enabled == null) {
-            coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) } throws
-                IllegalStateException("datastore unavailable")
-        } else {
-            coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) } returns enabled
-        }
-    }
-
-    private fun queries(source: FakeSource, enabled: Boolean? = true) =
-        SdkIdentityVerifyQueries(source, config(enabled))
-
-    @Test
-    fun flagOff_returnsNull_withoutSdkCalls() = runBlocking {
-        val source = FakeSource()
-        assertNull(queries(source, enabled = false).getVerificationUrl(ownerId, "alice"))
-        assertEquals(0, source.calls)
-    }
-
-    @Test
-    fun flagReadFailure_returnsNull_withoutSdkCalls() = runBlocking {
-        val source = FakeSource()
-        assertNull(queries(source, enabled = null).getVerificationUrl(ownerId, "alice"))
-        assertEquals(0, source.calls)
-    }
+    private fun queries(source: SdkIdentityVerifySearchSource, timeoutMs: Long = SDK_VERIFY_LINK_READ_TIMEOUT_MS) =
+        SdkIdentityVerifyQueries(source, timeoutMs)
 
     @Test
     fun found_returnsUrl_withLegacyQueryShape() = runBlocking {
@@ -183,38 +158,66 @@ class SdkIdentityVerifyQueriesTest {
 
     @Test
     fun noDocument_returnsEmptyOptional_notNull() = runBlocking {
-        // Empty result and null payload both mean "the SDK answered: no
-        // document" — the caller must NOT re-query via dashj.
+        // An empty documents array is the SDK's answer "no link was published", in both shapes.
         val emptyArray = FakeSource(onSearch = { _, _, _ -> "[]" })
         assertEquals(Optional.empty<String>(), queries(emptyArray).getVerificationUrl(ownerId, "alice"))
 
-        val nullPayload = FakeSource(onSearch = { _, _, _ -> null })
-        assertEquals(Optional.empty<String>(), queries(nullPayload).getVerificationUrl(ownerId, "alice"))
+        val emptyDocuments = FakeSource(onSearch = { _, _, _ -> """{"documents":[],"total_count":0}""" })
+        assertEquals(Optional.empty<String>(), queries(emptyDocuments).getVerificationUrl(ownerId, "alice"))
     }
 
     @Test
-    fun malformedPayload_returnsNull_forDashjFallback() = runBlocking {
+    fun aCallThatCompletesWithNoPayload_isUnknown_neverNoLink() = runBlocking {
+        // The search answers "nothing matched" with an empty array, never with no payload.
+        val noPayload = FakeSource(onSearch = { _, _, _ -> null })
+
+        assertNull(queries(noPayload).getVerificationUrl(ownerId, "alice"))
+    }
+
+    @Test
+    fun malformedPayload_returnsNull_asUnknown() = runBlocking {
         val source = FakeSource(onSearch = { _, _, _ -> "not json" })
         assertNull(queries(source).getVerificationUrl(ownerId, "alice"))
     }
 
     @Test
-    fun searchFailure_returnsNull_forDashjFallback() = runBlocking {
+    fun searchFailure_returnsNull_asUnknown() = runBlocking {
         val source = FakeSource(onSearch = { _, _, _ -> throw DashSdkError.NetworkError("dapi down") })
         assertNull(queries(source).getVerificationUrl(ownerId, "alice"))
         assertEquals(1, source.calls)
     }
 
     @Test
-    fun fallbackContract_nullMeansFallback_optionalMeansAnswered() {
-        // Documentation-level sanity of the three-state contract consumed by
-        // PlatformSynchronizationService: null → run dashj; Optional → done.
-        val fallback: Optional<String>? = null
-        val answeredNone: Optional<String>? = Optional.empty()
-        val answeredUrl: Optional<String>? = Optional.of(url)
+    fun aReadThatRunsPastItsBound_isUnknown_neverNoLink() = runBlocking {
+        val hanging = object : SdkIdentityVerifySearchSource {
+            override suspend fun search(whereJson: String, orderByJson: String?, limit: Int): String? =
+                awaitCancellation()
+        }
 
-        assertNull(fallback)
-        assertFalse(answeredNone!!.isPresent)
-        assertEquals(url, answeredUrl!!.get())
+        assertNull(queries(hanging, timeoutMs = 50).getVerificationUrl(ownerId, "alice"))
+    }
+
+    @Test
+    fun theDefaultBound_isTheNoFallbackOne() {
+        // With no second route, the routing bound would cut off the SDK's own failover.
+        assertEquals(SDK_IDENTITY_READ_TIMEOUT_MS, SDK_VERIFY_LINK_READ_TIMEOUT_MS)
+        assertTrue(SDK_VERIFY_LINK_READ_TIMEOUT_MS > SDK_PLATFORM_QUERY_TIMEOUT_MS)
+    }
+
+    @Test
+    fun recoveryRead_returnsTheLinkOrNone_andThrowsOnUnknown() = runBlocking {
+        val found = FakeSource(onSearch = { _, _, _ -> """[{"url":"$url"}]""" })
+        assertEquals(url, queries(found).verificationUrlOrThrow(ownerId, "alice"))
+
+        val none = FakeSource(onSearch = { _, _, _ -> "[]" })
+        assertNull(queries(none).verificationUrlOrThrow(ownerId, "alice"))
+
+        // Unknown must not be stored as "the request has no link".
+        for (answer in listOf<() -> String?>({ null }, { "not json" }, { throw DashSdkError.NetworkError("down") })) {
+            val unknown = FakeSource(onSearch = { _, _, _ -> answer() })
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { queries(unknown).verificationUrlOrThrow(ownerId, "alice") }
+            }
+        }
     }
 }

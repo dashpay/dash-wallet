@@ -359,17 +359,20 @@ open class DashPayConfig @Inject constructor(
 
         /**
          * Phase 3c/3d of the dashj → Kotlin SDK migration
-         * (`docs/kotlin-sdk-migration-plan.md`): route the profile and
-         * identity-verify reads through the Dash Platform Kotlin SDK instead
-         * of dashj-platform. Off leaves their dashj paths untouched, and any
-         * SDK-path failure falls back to dashj per call. Re-read on every
-         * lookup, so toggling either direction is instant (no restart).
+         * (`docs/kotlin-sdk-migration-plan.md`): route the profile reads
+         * through the Dash Platform Kotlin SDK instead of dashj-platform. Off
+         * leaves their dashj path untouched, and any SDK-path failure falls
+         * back to dashj per call. Re-read on every lookup, so toggling either
+         * direction is instant (no restart).
          *
          * The DPNS name reads
-         * ([de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries]) and
+         * ([de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries]),
          * the contested-name vote-state reads
-         * ([de.schildbach.wallet.service.platform.sdk.SdkVotingQueries]) no
-         * longer consult it: they always use the SDK and have no dashj path.
+         * ([de.schildbach.wallet.service.platform.sdk.SdkVotingQueries]) and
+         * the verification-link reads
+         * ([de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries])
+         * no longer consult it: they always use the SDK and have no dashj
+         * path.
          */
         val USE_KOTLIN_SDK_DPNS_READS = booleanPreferencesKey("use_kotlin_sdk_dpns_reads")
 

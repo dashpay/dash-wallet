@@ -324,16 +324,19 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   existing identity via DIP-9 discovery, and stores identity private keys (`ensureIdentityKeysSignable`).
   Single-flight (`Mutex`), idempotent latch, **never throws** (except cancellation), never prompts — callers pass a
   `WalletUnlock`.
-- **Reads:** `SdkProfileQueries` and `SdkIdentityVerifyQueries` follow one contract: return `null` when the SDK
-  must not be used (flag off, bootstrap failure, native failure, malformed payload, **6 s timeout**) and the
-  caller then runs the legacy dashj-platform code. The 6 s budget and why it exists (mainnet DAPI nodes with
-  expired TLS certs): `service/platform/sdk/SdkPlatformQueryBudget.kt`.
+- **Reads:** `SdkProfileQueries` returns `null` when the SDK must not be used (flag off, bootstrap failure, native
+  failure, malformed payload, **6 s timeout**) and the caller then runs the legacy dashj-platform code. The 6 s
+  budget and why it exists (mainnet DAPI nodes with expired TLS certs):
+  `service/platform/sdk/SdkPlatformQueryBudget.kt`.
   `SdkUsernameQueries` (DPNS resolve, search, an identity's names) and `SdkVotingQueries` (a contested name's
   vote state) have **no legacy route and no flag**: their `null` means *unknown*, each call site turns it into
   its own error (`PlatformRepo.getUsername` returns `Resource.error`, `getVoteContendersOrThrow` and the other
   name reads throw), and they use the 45 s no-fallback bound (`SDK_DPNS_READ_TIMEOUT_MS`,
   `SDK_VOTE_STATE_READ_TIMEOUT_MS`). A contender comes back as a wallet-owned `VoteContender` with the `label`
   and `createdAt` the SDK decoded; the wallet never decodes a contender's document itself.
+  `SdkIdentityVerifyQueries` (a contender's verification link) is the same: no legacy route, no flag, 45 s bound
+  (`SDK_VERIFY_LINK_READ_TIMEOUT_MS`). On unknown the voting list keeps the link it has stored, the reconciler
+  waits, and identity recovery throws (`verificationUrlOrThrow`).
 - **Writes:** `SdkDashPayWrites` (contact requests, profiles) behind `USE_KOTLIN_SDK_DASHPAY_WRITES`, called from
   `PlatformDocumentBroadcastService` (`service/platform/PlatformBroadcastService.kt:149`, `:297`, `:432`).
 - **Contacts sync:** `PlatformSynchronizationService` (`service/platform/PlatformSyncService.kt`, 3,204 lines) runs
