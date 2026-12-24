@@ -58,6 +58,8 @@ import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedActivityEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
+import org.dashfoundation.dashsdk.wallet.ShieldedBalanceSource
+import org.dashfoundation.dashsdk.wallet.ShieldedLocalAccountBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
@@ -439,6 +441,16 @@ class ShieldedBalanceServiceTest {
         @Volatile
         var outgoingFailure: Throwable? = null
 
+        /** The scan position of each account ([lastSyncedNoteIndex]); may throw. */
+        var lastSyncedIndex: (Int) -> Long? = { null }
+
+        override suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long? = lastSyncedIndex(account)
+
+        /** Whether an account's last completed scan found the tree empty ([completedEmptyScan]); may throw. */
+        var emptyScan: (Int) -> Boolean = { false }
+
+        override suspend fun completedEmptyScan(walletId: ByteArray, account: Int): Boolean = emptyScan(account)
+
         override fun observeAllNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
             combine(notesFlow, spentNotesFlow) { unspent, spent -> unspent + spent }
 
@@ -739,7 +751,8 @@ class ShieldedBalanceServiceTest {
         ownIdentityId: () -> Flow<String?> = { flowOf(null) },
         sweepScope: CoroutineScope? = null,
         fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock =
-            de.schildbach.wallet.payments.FundingSelectionLock()
+            de.schildbach.wallet.payments.FundingSelectionLock(),
+        tipRecipients: ShieldedTipRecipientRecorder = ShieldedTipRecipientRecorder.NONE
     ) = ShieldedBalanceServiceImpl(
         source = source,
         dashPayConfig = config(enabled, l1ShadowEnabled, lastBalanceDuffs, consumed),
@@ -761,7 +774,8 @@ class ShieldedBalanceServiceTest {
         ownIdentityId = ownIdentityId,
         sweepScope = sweepScope,
         identityBalanceBusyRetryMs = 10L,
-        identityBalanceRetryDelayMs = { 10L }
+        identityBalanceRetryDelayMs = { 10L },
+        tipRecipients = tipRecipients
     )
 
     /** In-memory [PlatformFundingStore]: a pending record, a completion-unconfirmed set, or a read failure. */
@@ -2230,6 +2244,70 @@ class ShieldedBalanceServiceTest {
         assertTrue(source.sentTips.isEmpty())
     }
 
+    // ── The recipient record (MO-1248) ───────────────────────────────────────
+
+    /** In-memory [ShieldedTipRecipientRecorder] keyed by (address, identity), as the app database. */
+    private class Recipients(private val sentTips: () -> Int) : ShieldedTipRecipientRecorder {
+        val rows = java.util.Collections.synchronizedMap(
+            LinkedHashMap<Pair<String, String>, de.schildbach.wallet.database.entity.ShieldedTipRecipient>()
+        )
+        var sentWhenRecorded: Int? = null
+        var failRecord: Exception? = null
+        var failRefresh: Exception? = null
+
+        override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient): Boolean {
+            failRecord?.let { throw it }
+            sentWhenRecorded = sentTips()
+            return rows.putIfAbsent(recipient.addressHex to recipient.identityId, recipient) == null
+        }
+
+        override suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) {
+            failRefresh?.let { throw it }
+            rows.computeIfPresent(recipient.addressHex to recipient.identityId) { _, _ -> recipient }
+        }
+
+        override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) {
+            rows.remove(recipient.addressHex to recipient.identityId)
+        }
+    }
+
+    @Test
+    fun sendShieldedTip_recordsWhomItPays_beforeTheSdkIsCalled() = runBlocking {
+        val source = readySource()
+        val recipients = Recipients { source.sentTips.size }
+        val service = service(source, tipRecipients = recipients)
+        assertTrue(service.ensureShieldedReady())
+        val review = checkNotNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", null))
+        val plan = ShieldedSpendPlan.Planned(sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000), walletIdHex)
+        val request = ShieldedTipSendRequest(ShieldedPaySource.SHIELDED, "bob", null, review, plan, displayName = "Bob B")
+
+        assertEquals(ShieldedTipSendResult.Sent, service.sendShieldedTip(request))
+
+        assertEquals("recorded before the SDK call", 0, recipients.sentWhenRecorded)
+        val record = recipients.rows.values.single()
+        assertEquals(tipAddressHexOf(review.review.recipient.address), record.addressHex)
+        assertEquals(org.bitcoinj.core.Base58.encode(review.review.recipient.identityId), record.identityId)
+        assertEquals("bob", record.username)
+        assertEquals("Bob B", record.displayName)
+        assertEquals(1, source.sentTips.size)
+    }
+
+    @Test
+    fun sendShieldedTip_whoseRecipientCannotBeRecorded_isNotSent_andNeverReachesTheSdk() = runBlocking {
+        val source = readySource()
+        val recipients = Recipients { source.sentTips.size }.apply { failRecord = java.io.IOException("disk full") }
+        val service = service(source, tipRecipients = recipients)
+        assertTrue(service.ensureShieldedReady())
+
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC),
+            service.sendShieldedTip(tipRequest(service))
+        )
+        assertTrue(source.sentTips.isEmpty())
+        // Nothing was submitted: no pending reconciliation was left behind either.
+        assertFalse(service.shieldedSpendReconciling.value)
+    }
+
     @Test
     fun reviewShieldedTip_fromIdentityShielded_reviewsFromTheIdentityItself() = runBlocking {
         val source = readySource()
@@ -2299,6 +2377,88 @@ class ShieldedBalanceServiceTest {
 
         assertNull(service.reviewShieldedTip(ShieldedPaySource.IDENTITY_SHIELDED, "bob", null))
         assertTrue(source.tipReviews.isEmpty())
+    }
+
+    @Test
+    fun aRefusedTip_dropsTheRecordItCreated_butNeverOneAnEarlierPaymentWrote() = runBlocking {
+        // One store across attempts (the app database); each attempt on a fresh runtime.
+        var sent = 0
+        val recipients = Recipients { sent }
+        suspend fun attempt(sdk: () -> Unit): ShieldedTipSendResult {
+            val source = readySource()
+            source.tipSend = sdk
+            val service = service(source, tipRecipients = recipients)
+            assertTrue(service.ensureShieldedReady())
+            return service.sendShieldedTip(tipRequest(service)).also { sent += source.sentTips.size }
+        }
+
+        // Refused by the SDK with nothing sent: the record this attempt created goes again.
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.RECIPIENT_CHANGED),
+            attempt { throw DashSdkError.PlatformWallet.ShieldedTipRecipientChanged("changed") }
+        )
+        assertTrue(recipients.rows.isEmpty())
+
+        // A payment that went through keeps its record…
+        assertEquals(ShieldedTipSendResult.Sent, attempt {})
+        assertEquals(1, recipients.rows.size)
+
+        // …and a later refused payment to the same recipient does not drop it.
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.PLAN_CHANGED),
+            attempt { throw DashSdkError.PlatformWallet.ShieldedPlanChanged("moved") }
+        )
+        assertEquals(1, recipients.rows.size)
+
+        // An unconfirmed outcome may have paid: the record it created stays.
+        recipients.rows.clear()
+        assertEquals(
+            ShieldedTipSendResult.MayHaveGoneThrough,
+            attempt { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unknown") }
+        )
+        assertEquals(1, recipients.rows.size)
+    }
+
+    @Test
+    fun aRepeatTip_renamesTheRecipient_onlyOnceItMayHavePaid() = runBlocking {
+        val recipients = Recipients { 0 }
+        suspend fun attempt(displayName: String, sdk: () -> Unit): ShieldedTipSendResult {
+            val source = readySource()
+            source.tipSend = sdk
+            val service = service(source, tipRecipients = recipients)
+            assertTrue(service.ensureShieldedReady())
+            val review = checkNotNull(service.reviewShieldedTip(ShieldedPaySource.SHIELDED, "bob", null))
+            val sdkPlan = sdkTransferPlan(feeCredits = 1_000, recipientCredits = 5_000_000)
+            val plan = ShieldedSpendPlan.Planned(sdkPlan, walletIdHex)
+            return service.sendShieldedTip(
+                ShieldedTipSendRequest(ShieldedPaySource.SHIELDED, "bob", null, review, plan, displayName = displayName)
+            )
+        }
+        fun recordedName() = recipients.rows.values.single().displayName
+
+        assertEquals(ShieldedTipSendResult.Sent, attempt("Bob B") {})
+        assertEquals("Bob B", recordedName())
+
+        // Refused, nothing sent: the earlier payment keeps the name it was made under.
+        assertEquals(
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.PLAN_CHANGED),
+            attempt("Renamed") { throw DashSdkError.PlatformWallet.ShieldedPlanChanged("moved") }
+        )
+        assertEquals("Bob B", recordedName())
+
+        // It may have paid, or it did: the latest snapshot wins.
+        assertEquals(
+            ShieldedTipSendResult.MayHaveGoneThrough,
+            attempt("Robert") { throw DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed("unknown") }
+        )
+        assertEquals("Robert", recordedName())
+        assertEquals(ShieldedTipSendResult.Sent, attempt("Bobby") {})
+        assertEquals("Bobby", recordedName())
+
+        // A refresh that fails never changes what happened to the payment.
+        recipients.failRefresh = java.io.IOException("disk full")
+        assertEquals(ShieldedTipSendResult.Sent, attempt("Rob") {})
+        assertEquals("Bobby", recordedName())
     }
 
     @Test
@@ -3179,6 +3339,53 @@ class ShieldedBalanceServiceTest {
             service.notePositionsByCmx(walletIdHex)
         )
         assertEquals(emptyMap<String, Long>(), service.notePositionsByCmx("zz"))
+    }
+
+    @Test
+    fun lastScannedNotePosition_isOneBelowTheNextIndexOfTheWalletsOwnAccount_failedReadThrows() = runBlocking {
+        val source = readySource()
+        val service = service(source)
+        source.lastSyncedIndex = { account -> if (account == 0) 101L else 7L }
+        assertEquals(100L, service.lastScannedNotePosition(walletIdHex))
+        assertNull(service.lastScannedNotePosition("zz"))
+        // Rewound by a rescan: no position, never -1.
+        source.lastSyncedIndex = { 0L }
+        assertNull(service.lastScannedNotePosition(walletIdHex))
+        // A completed scan of an empty tree: nothing precedes the first note.
+        source.emptyScan = { account -> account == 0 }
+        assertEquals(-1L, service.lastScannedNotePosition(walletIdHex))
+        // Nothing stored: unknown, whatever was announced.
+        source.lastSyncedIndex = { null }
+        assertNull(service.lastScannedNotePosition(walletIdHex))
+
+        source.lastSyncedIndex = { 0L }
+        source.emptyScan = { throw IllegalStateException("manager gone") }
+        try {
+            service.lastScannedNotePosition(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+
+        source.lastSyncedIndex = { throw IllegalStateException("db closed") }
+        try {
+            service.lastScannedNotePosition(walletIdHex)
+            fail("expected ShieldedStoreReadException")
+        } catch (expected: ShieldedStoreReadException) {
+        }
+    }
+
+    @Test
+    fun aCompletedEmptyScan_isOnlyOneThatEndedAtZeroInThisSession() {
+        fun account(lastScannedIndex: Long?, source: ShieldedBalanceSource) =
+            ShieldedLocalAccountBalance(0L, established = true, lastScannedIndex = lastScannedIndex, source = source)
+
+        assertTrue(isCompletedEmptyScan(account(0L, ShieldedBalanceSource.SCANNED_THIS_SESSION)))
+        // A rescan keeps the index the last completed scan reached.
+        assertFalse(isCompletedEmptyScan(account(9L, ShieldedBalanceSource.SCANNED_THIS_SESSION)))
+        // A rewound index restored after a restart, or no scan at all.
+        assertFalse(isCompletedEmptyScan(account(0L, ShieldedBalanceSource.RESTORED)))
+        assertFalse(isCompletedEmptyScan(account(null, ShieldedBalanceSource.NO_HISTORY)))
+        assertFalse(isCompletedEmptyScan(null))
     }
 
     @Test

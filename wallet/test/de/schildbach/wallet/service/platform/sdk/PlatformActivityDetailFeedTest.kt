@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 import de.schildbach.wallet_test.R
 import io.mockk.coEvery
 import io.mockk.every
@@ -323,5 +324,70 @@ class PlatformActivityDetailFeedTest {
         runCurrent()
         assertEquals(R.string.transaction_details_status_confirmed, states.last().statusRes())
         assertTrue(states.none { it is PlatformActivityDetailState.Unavailable })
+    }
+
+    // ── The recipient of a private payment to a username (MO-1248) ──────
+
+    private val tipAddress = ByteArray(43) { 4 }
+    private val bob = ShieldedTipRecipient("04".repeat(43), "BobIdentityBase58", "bob", "Bob B", 500L)
+
+    private fun sentToBob() = entry(ShieldedActivityStatus.CONFIRMED, kindTag = ShieldedActivityKindTag.SENT)
+        .copy(counterparty = tipAddress)
+
+    private fun List<PlatformActivityDetailState>.lastDetail() = (last() as PlatformActivityDetailState.Shown).detail
+
+    @Test
+    fun aSentWithARecordedRecipient_carriesThem_asHistoryNamesIt() = runTest {
+        val run = mutableListOf<PlatformActivityDetailState>()
+        val svc = service(MutableStateFlow(ShieldedActivitySnapshot(walletA, listOf(sentToBob())))) {
+            CounterpartyOwnership.UNKNOWN
+        }
+        backgroundScope.launch {
+            platformActivityDetailFeed(svc, rowId, tipRecipients = { listOf(bob) }).collect { run += it }
+        }
+        runCurrent()
+        assertEquals(bob, run.lastDetail().toRecipient)
+        // The address it was paid at is still carried, for its own row.
+        assertTrue(run.lastDetail().toAddress != null)
+    }
+
+    @Test
+    fun aFailedRecipientRead_showsTheEntryUnnamed_neverAGuess() = runTest {
+        val run = mutableListOf<PlatformActivityDetailState>()
+        val svc = service(MutableStateFlow(ShieldedActivitySnapshot(walletA, listOf(sentToBob())))) {
+            CounterpartyOwnership.UNKNOWN
+        }
+        backgroundScope.launch {
+            platformActivityDetailFeed(
+                svc,
+                rowId,
+                tipRecipients = { throw IllegalStateException("db closed") }
+            ).collect { run += it }
+        }
+        runCurrent()
+        assertNull(run.lastDetail().toRecipient)
+        assertTrue(run.lastDetail().toAddress != null)
+    }
+
+    @Test
+    fun aRecordForAnotherAddress_orAnEntryThatIsNoSend_namesNothing_andIsNotRead() = runTest {
+        var reads = 0
+        val records: suspend () -> List<ShieldedTipRecipient> = { reads++; listOf(bob.copy(addressHex = "05".repeat(43))) }
+        val run = mutableListOf<PlatformActivityDetailState>()
+        val svc = service(MutableStateFlow(ShieldedActivitySnapshot(walletA, listOf(sentToBob())))) {
+            CounterpartyOwnership.UNKNOWN
+        }
+        backgroundScope.launch { platformActivityDetailFeed(svc, rowId, tipRecipients = records).collect { run += it } }
+        runCurrent()
+        assertNull(run.lastDetail().toRecipient)
+        assertEquals(1, reads)
+
+        // Not a Sent (an identity create): the record is never read.
+        val other = mutableListOf<PlatformActivityDetailState>()
+        val svc2 = service(MutableStateFlow(ShieldedActivitySnapshot(walletA, listOf(entry(ShieldedActivityStatus.CONFIRMED)))))
+        backgroundScope.launch { platformActivityDetailFeed(svc2, rowId, tipRecipients = records).collect { other += it } }
+        runCurrent()
+        assertNull(other.lastDetail().toRecipient)
+        assertEquals(1, reads)
     }
 }

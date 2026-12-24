@@ -527,7 +527,7 @@ class PlatformRepo @Inject constructor(
     }
 
     suspend fun getLocalUserDataByUsername(username: String): UsernameSearchResult? {
-        log.info("requesting local user data for $username")
+        log.info("requesting local user data by username")
         val profile = dashPayProfileDao.loadByUsername(username)
         return loadContactRequestsAndReturn(profile)
     }
@@ -545,14 +545,15 @@ class PlatformRepo @Inject constructor(
     }
 
     suspend fun getLocalUserDataByUserId(userId: String): UsernameSearchResult? {
-        log.info("requesting local user data for $userId")
+        log.info("requesting local user data by user id")
         val profile = dashPayProfileDao.loadByUserId(userId)
         return loadContactRequestsAndReturn(profile)
     }
 
     suspend fun loadContactRequestsAndReturn(profile: DashPayProfile?): UsernameSearchResult? {
         return profile?.run {
-            log.info("successfully obtained local user data for $profile")
+            // Never the profile: it names whom a private payment paid.
+            log.info("successfully obtained local user data")
             val receivedContactRequest = dashPayContactRequestDao.loadToOthers(userId).firstOrNull()
             val sentContactRequest = dashPayContactRequestDao.loadFromOthers(userId).firstOrNull()
             UsernameSearchResult(this.username, this, sentContactRequest, receivedContactRequest)

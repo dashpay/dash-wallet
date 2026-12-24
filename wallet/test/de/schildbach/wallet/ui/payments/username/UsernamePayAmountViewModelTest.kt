@@ -1313,6 +1313,33 @@ class UsernamePayAmountViewModelTest {
     }
 
     @Test
+    fun anotherRecipientsSuccess_namesThatRecipient_opensOnce_andKeepsThisDraft() = runTest {
+        val bob = confirming()
+        val alice = aliceScreen()
+        assertTrue(bob.submit(bob.confirmedRequest()!!))
+
+        val success = alice.state.openSuccess!!
+        assertEquals("bob", success.username)
+        assertEquals("Bob Lee", success.displayName)
+        assertEquals(recipientId, success.recipientIdentityId)
+        assertEquals(1_000_000L, success.amountDuffs)
+        assertTrue(alice.takeSuccess(success))
+
+        // As the fragment does right after opening the result screen.
+        alice.onResultAcknowledged()
+        assertNull(alice.state.openSuccess)
+        assertNull(alice.openSuccess.value)
+        assertFalse("opened once", alice.takeSuccess(success))
+        assertFalse(alice.state.finished)
+        assertEquals("0.02", alice.state.amountText)
+        assertTrue(alice.state.canContinue)
+
+        // Bob's own screen below never opens it again: his flow is over.
+        assertNull(bob.state.openSuccess)
+        assertTrue(bob.state.finished)
+    }
+
+    @Test
     fun aPaymentAcknowledgedOnAnotherRecipientsScreen_stillEndsItsOwnFlow() = runTest {
         // Bob's screen stays below alice's on the back stack: its paid draft is not offered again.
         val bob = confirming()

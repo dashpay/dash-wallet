@@ -48,6 +48,9 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.assetLockTitleRes
 import de.schildbach.wallet.service.platform.sdk.shieldSendSheet
 import de.schildbach.wallet.ui.DashPayUserActivity
+import de.schildbach.wallet.ui.payments.username.ShieldedPaymentSuccess
+import de.schildbach.wallet.ui.payments.username.recipientLabelOf
+import de.schildbach.wallet.ui.payments.username.shieldedPaySourceNameRes
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.TransactionResultContentBinding
 import org.bitcoinj.core.Address
@@ -99,6 +102,9 @@ class TransactionResultViewBinder(
 
     /** Non-null after [bindPlatformActivityDetail]: a shielded-pool entry with no Core tx. */
     private var platformDetail: PlatformActivityDetail? = null
+
+    /** Non-null after [bindShieldedPaymentSuccess]: a private payment to a username, no Core tx. */
+    private var shieldedSuccess: ShieldedPaymentSuccess? = null
 
     /** The fiat rate of the shielded-activity row ([setPlatformActivityRate]); null = none recorded. */
     private var platformRate: org.bitcoinj.utils.ExchangeRate? = null
@@ -262,12 +268,14 @@ class TransactionResultViewBinder(
 
         val exchangeRate = tx.exchangeRate
         if (exchangeRate != null) {
-            binding.fiatValue.setFiatAmount(
+            // False when the value overflows a Long of fiat units: no fiat line, never a crash.
+            val shown = binding.fiatValue.setFiatAmount(
                 value,
                 exchangeRate,
                 Constants.LOCAL_FORMAT,
                 exchangeRate.fiat?.toNeutralFiat()?.currencySymbol
             )
+            if (!shown) binding.fiatValue.isVisible = false
         } else {
             binding.fiatValue.isVisible = false
         }
@@ -379,11 +387,12 @@ class TransactionResultViewBinder(
         binding.inputAddressesLabel.setText(R.string.external_send_from)
         binding.outputAddressesLabel.setText(R.string.external_send_to)
         setStringInputs(listOfNotNull(detail.fromBalanceRes?.let(context::getString)), inflater)
-        val toBalance = detail.toBalanceRes?.takeIf { detail.toAddress == null }?.let(context::getString)
-        setStringOutputs(listOfNotNull(toBalance), false, inflater)
+        // A private payment to a username names its recipient in To; its address keeps a row.
+        val toRows = platformToRowsOf(detail, context::getString)
+        setStringOutputs(toRows.toLines, false, inflater)
 
-        detail.toAddress?.let { addPlatformCopyableRow(binding.platformRowsMiddle, R.string.external_send_to, it, inflater) }
-        detail.ownAddress?.let {
+        toRows.copyableTo?.let { addPlatformCopyableRow(binding.platformRowsMiddle, R.string.external_send_to, it, inflater) }
+        toRows.copyableAddresses.forEach {
             addPlatformCopyableRow(binding.platformRowsMiddle, R.string.external_send_address_title, it, inflater)
         }
         addPlatformInfoRow(binding.platformRowsMiddle, R.string.transaction_details_status, context.getString(detail.statusRes), inflater)
@@ -399,6 +408,53 @@ class TransactionResultViewBinder(
         // The memo is the Type row's text: no separate memo row.
         binding.paymentMemoContainer.isVisible = false
 
+        binding.errorContainer.isVisible = false
+        binding.openTaxCategoryCard.isVisible = false
+        binding.privateMemo.isVisible = false
+        binding.openExplorerCard.isVisible = false
+        binding.openProviderExplorerCard.isVisible = false
+        binding.reportIssueCard.isVisible = false
+    }
+
+    /**
+     * Bind the success of a private payment to a username (MO-1248) on the screen a Core
+     * payment ends on: "Amount Sent", the amount the recipient receives and its fiat value at
+     * the rate the user confirmed, From (the balance paid from), To (the recipient's display
+     * name and username), the plan's exact fee and the time the SDK confirmed it. All of it from
+     * the completed operation ([success]), never a balance delta. Everything txid-keyed (block
+     * explorer, tax category, private memo, report issue) is hidden: there is no Core
+     * transaction. The icon is the shield ([resultIconOverrideRes]), never a Core send's check mark.
+     */
+    fun bindShieldedPaymentSuccess(success: ShieldedPaymentSuccess) {
+        this.shieldedSuccess = success
+        bindHeader(
+            outgoing = true,
+            title = context.getText(R.string.transaction_details_amount_sent),
+            amountDuffs = success.amountDuffs,
+            feeDuffs = success.feeDuffs,
+            timestampMs = success.completedAtMs
+        )
+        val code = success.rateFiatCode
+        val value = success.rateFiatValue
+        if (code != null && value != null && value > 0) {
+            val rate = org.bitcoinj.utils.ExchangeRate(Coin.COIN, org.bitcoinj.utils.Fiat.valueOf(code, value))
+            bindFiatValue(success.amountDuffs, rate)
+        }
+
+        val inflater = LayoutInflater.from(context)
+        binding.transactionInputAddressesContainer.removeAllViews()
+        binding.transactionOutputAddressesContainer.removeAllViews()
+        binding.transactionOutputOpReturnsContainer.removeAllViews()
+        binding.inputAddressesLabel.setText(R.string.external_send_from)
+        binding.outputAddressesLabel.setText(R.string.transaction_details_sent_to)
+        setStringInputs(listOf(context.getString(shieldedPaySourceNameRes(success.source))), inflater)
+        setStringOutputs(listOfNotNull(success.displayName, success.username), false, inflater)
+
+        binding.platformRowsTop.isVisible = false
+        binding.platformRowsMiddle.isVisible = false
+        binding.platformRowsBottom.isVisible = false
+        binding.platformRestoreNote.isVisible = false
+        binding.paymentMemoContainer.isVisible = false
         binding.errorContainer.isVisible = false
         binding.openTaxCategoryCard.isVisible = false
         binding.privateMemo.isVisible = false
@@ -460,13 +516,20 @@ class TransactionResultViewBinder(
             binding.fiatValue.isVisible = false
             return
         }
-        binding.fiatValue.setFiatAmount(
-            Coin.valueOf(detail.principalDuffs),
+        bindFiatValue(detail.principalDuffs, rate)
+    }
+
+    /**
+     * Show [duffs] in fiat at [rate], or hide the fiat line when that value is more than a `Long`
+     * of fiat units holds ([org.dash.wallet.common.ui.CurrencyTextView.setFiatAmount] reports it).
+     */
+    private fun bindFiatValue(duffs: Long, rate: org.bitcoinj.utils.ExchangeRate) {
+        binding.fiatValue.isVisible = binding.fiatValue.setFiatAmount(
+            Coin.valueOf(duffs),
             rate,
             Constants.LOCAL_FORMAT,
             rate.fiat?.toNeutralFiat()?.currencySymbol
         )
-        binding.fiatValue.isVisible = true
     }
 
     /**
@@ -637,7 +700,7 @@ class TransactionResultViewBinder(
         val sdkDetail = this.sdkDetail
         val sdkOverride = this.sdkOverride
         val platformDetail = this.platformDetail
-        if (!::transaction.isInitialized && sdkDetail == null && platformDetail == null) {
+        if (!::transaction.isInitialized && sdkDetail == null && platformDetail == null && shieldedSuccess == null) {
             return
         }
 
@@ -646,12 +709,8 @@ class TransactionResultViewBinder(
         pendingIconReveal?.let { binding.checkIcon.removeCallbacks(it) }
         pendingIconReveal = null
 
-        val iconRes = if (isError) {
-            R.drawable.ic_transaction_failed
-        } else if (iconRes != null) {
-            iconRes!!
-        } else if (platformDetail != null) {
-            TxDisplayCacheEntry.iconResFor(platformDetail.iconType)
+        val iconRes = resultIconOverrideRes(isError, shieldedSuccess != null, this.iconRes) ?: if (platformDetail != null) {
+            platformDetailIconRes(platformDetail)
         } else if (sdkDetail != null) {
             when {
                 !sdkDetail.isSent -> R.drawable.ic_transaction_received
@@ -911,6 +970,77 @@ class TransactionResultViewBinder(
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         setReturns(transactionVersion, transactionType, outputAddresses, outputAssetLocks, LayoutInflater.from(context), error, completed)
     }
+}
+
+/**
+ * The result icon chosen before the transaction's own direction: a failure's, then a private
+ * (shielded) payment's shield, then the host's [explicitIconRes] (a Core send's animated check
+ * mark, a gift card, ...); null when none applies. The check mark is for a Core transaction
+ * only: a shielded transfer always shows the shield, whatever its host asked for. Pure.
+ */
+@DrawableRes
+internal fun resultIconOverrideRes(isError: Boolean, shieldedSuccess: Boolean, explicitIconRes: Int?): Int? = when {
+    isError -> R.drawable.ic_transaction_failed
+    shieldedSuccess -> R.drawable.ic_shielded_balance
+    else -> explicitIconRes
+}
+
+/**
+ * The shielded-activity sheet's top icon: the shield for a payment within the pool
+ * ([PlatformActivityDetail.shieldedTransfer], a shielded send or receipt), else the kind's
+ * own icon (an internal move's, or the arrow of a kind that leaves the pool for a transparent
+ * balance: an unshield or withdrawal to someone else, an identity funding).
+ * The History row keeps the arrow ([PlatformActivityDetail.iconType]); a failure's icon comes
+ * first ([resultIconOverrideRes]). Pure.
+ */
+@DrawableRes
+internal fun platformDetailIconRes(detail: PlatformActivityDetail): Int =
+    if (detail.shieldedTransfer && detail.iconType != TxDisplayCacheEntry.ICON_INTERNAL) {
+        R.drawable.ic_shielded_balance
+    } else {
+        TxDisplayCacheEntry.iconResFor(detail.iconType)
+    }
+
+/**
+ * The To side of the shielded-activity sheet.
+ *
+ * @property toLines the plain lines of the To row.
+ * @property copyableTo a full address (or identity id) shown as a copyable "To" row, or null.
+ * @property copyableAddresses full addresses shown as copyable "Address" rows.
+ */
+internal data class PlatformToRows(
+    val toLines: List<String>,
+    val copyableTo: String?,
+    val copyableAddresses: List<String>
+) {
+    /** Recipient data: never logged. */
+    override fun toString(): String = "PlatformToRows(<redacted>)"
+}
+
+/**
+ * The To side of [detail]: with a recorded recipient ([PlatformActivityDetail.toRecipient], a
+ * private payment to a username) the To row names them as the payment's success screen did
+ * (display name, then username) and the address they were paid at gets its own copyable
+ * "Address" row. Otherwise as before: the balance name, or a copyable To address when there is
+ * a counterparty. The wallet's own destination ([PlatformActivityDetail.ownAddress]) is an
+ * "Address" row in both. Pure.
+ */
+internal fun platformToRowsOf(detail: PlatformActivityDetail, resolveString: (Int) -> String): PlatformToRows {
+    val recipient = detail.toRecipient
+    if (recipient != null) {
+        val label = recipientLabelOf(recipient.displayName, recipient.username)
+        return PlatformToRows(
+            toLines = listOfNotNull(label.displayName, label.username),
+            copyableTo = null,
+            copyableAddresses = listOfNotNull(detail.toAddress, detail.ownAddress)
+        )
+    }
+    val toBalance = detail.toBalanceRes?.takeIf { detail.toAddress == null }?.let(resolveString)
+    return PlatformToRows(
+        toLines = listOfNotNull(toBalance),
+        copyableTo = detail.toAddress,
+        copyableAddresses = listOfNotNull(detail.ownAddress)
+    )
 }
 
 /** The [androidx.fragment.app.FragmentActivity] behind this (possibly wrapped) context, or null. */

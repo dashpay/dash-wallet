@@ -225,7 +225,9 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
                 // txId resolves from the dashj tx when present and from the display-cache rowId
                 // otherwise, so an SDK-only payment row opens its details like any other.
                 if (item is NotificationItemPayment) {
-                    TransactionDetailsDialogFragment.newInstance(item.txId)
+                    // A shielded payment (a private payment to this user) has no txid: it
+                    // opens its Platform activity detail, as its History row does.
+                    TransactionDetailsDialogFragment.newInstance(item.txId, item.activityRowId)
                         .show(parentFragmentManager, null)
                 }
             },
@@ -647,20 +649,25 @@ private fun ColumnScope.ActivitySection(
     }
 }
 
-// A day's worth of activity items, used to render grouped, date-headed cards.
+// A day's worth of activity items, used to render grouped, date-headed cards. A null [date]
+// groups the payments whose date is unknown (a shielded payment History shows as "Date unknown").
 private data class NotificationDayGroup(
-    val date: LocalDate,
+    val date: LocalDate?,
     val items: List<NotificationItem>
 )
 
+/** Whether [item]'s date is unknown: a shielded payment whose History row is undated. */
+private fun isUndated(item: NotificationItem): Boolean =
+    item is NotificationItemPayment && item.activityRowId != null && item.getDate() <= 0
+
 // groupBy preserves the encounter order of both keys and values, so an input that is already
-// sorted newest-first stays newest-first; the trailing sort is a defensive no-op.
+// sorted newest-first stays newest-first; the trailing sort is a defensive no-op (unknown last).
 private fun groupNotificationsByDay(items: List<NotificationItem>): List<NotificationDayGroup> {
     val zone = ZoneId.systemDefault()
     return items
-        .groupBy { Instant.ofEpochMilli(it.getDate()).atZone(zone).toLocalDate() }
+        .groupBy { if (isUndated(it)) null else Instant.ofEpochMilli(it.getDate()).atZone(zone).toLocalDate() }
         .map { (date, dayItems) -> NotificationDayGroup(date, dayItems) }
-        .sortedByDescending { it.date }
+        .sortedWith(compareByDescending(nullsFirst()) { it.date })
 }
 
 /** "Today", "Yesterday", or a locale-ordered date ("2 May" / "May 2"), with the year when not current. */
@@ -702,16 +709,19 @@ private fun DayGroupCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val date = group.date
             Text(
-                text = dayLabel(group.date),
+                text = if (date != null) dayLabel(date) else stringResource(R.string.transaction_date_unknown),
                 style = MyTheme.Typography.FootnoteMedium,
                 color = colors.textPrimary
             )
-            Text(
-                text = DateTimeFormatter.ofPattern("EEEE", Locale.getDefault()).format(group.date),
-                style = MyTheme.Typography.Footnote,
-                color = colors.textSecondary
-            )
+            if (date != null) {
+                Text(
+                    text = DateTimeFormatter.ofPattern("EEEE", Locale.getDefault()).format(date),
+                    style = MyTheme.Typography.Footnote,
+                    color = colors.textSecondary
+                )
+            }
         }
         group.items.forEach { item ->
             NotificationRow(
@@ -811,7 +821,7 @@ private fun NotificationRow(
     // The day is conveyed by the group header; rows show only the time of day (e.g. "9:40 AM"),
     // localized and honoring the system 12/24-hour setting.
     val context = LocalContext.current
-    val timeText = DateUtils.formatDateTime(context, item.getDate(), DateUtils.FORMAT_SHOW_TIME)
+    val timeText = if (isUndated(item)) "" else DateUtils.formatDateTime(context, item.getDate(), DateUtils.FORMAT_SHOW_TIME)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -906,8 +916,11 @@ private fun NotificationRow(
                         style = MyTheme.Typography.TitleSmallMedium,
                         color = colors.textPrimary
                     )
+                    // A shielded payment also shows its History state ("Pending", "Failed", …),
+                    // as its History row does; a confirmed one has none.
+                    val state = corrected?.statusText?.takeIf { item.activityRowId != null && it.isNotEmpty() }
                     Text(
-                        text = timeText,
+                        text = listOfNotNull(timeText.ifEmpty { null }, state).joinToString(" · "),
                         style = MyTheme.Typography.BodyMedium,
                         color = colors.textSecondary
                     )

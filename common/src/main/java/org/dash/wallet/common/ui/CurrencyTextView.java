@@ -24,11 +24,13 @@ import android.graphics.Paint;
 import android.text.style.RelativeSizeSpan;
 import android.util.AttributeSet;
 
+import androidx.annotation.Nullable;
 import androidx.appcompat.widget.AppCompatTextView;
 
 import org.dash.wallet.common.money.Coin;
 import org.dash.wallet.common.money.Monetary;
 import org.dash.wallet.common.money.ExchangeRate;
+import org.dash.wallet.common.money.Fiat;
 import org.dash.wallet.common.money.MonetaryFormat;
 import org.dash.wallet.common.util.Constants;
 import org.dash.wallet.common.util.MonetarySpannable;
@@ -87,16 +89,35 @@ public class CurrencyTextView extends AppCompatTextView {
         }
     }
 
-    public void setFiatAmount(Coin amount, ExchangeRate exchangeRate, MonetaryFormat format,
+    /**
+     * Shows the fiat value of |amount| at exchangeRate, or a placeholder when there is no rate.
+     *
+     * @return false when that fiat value is more than a {@code long} of fiat units holds (a huge
+     *     amount at a huge rate): the view is left empty, never a crash, and the caller should hide
+     *     its fiat line. True otherwise.
+     */
+    public boolean setFiatAmount(Coin amount, ExchangeRate exchangeRate, MonetaryFormat format,
                               String exchangeCurrencyCode) {
         setAmount(null);  //clear the exchange rate first
         if (exchangeRate != null) {
             setFormat(format.code(0, exchangeCurrencyCode + " "));
-            Coin absCoin = Coin.valueOf(Math.abs(amount.value));
-            setAmount(exchangeRate.coinToFiat(absCoin));
+            Fiat fiat = absFiatValueOrNull(amount, exchangeRate);
+            setAmount(fiat);
+            return fiat != null;
         } else {
             setText(PREFIX_ALMOST_EQUAL_TO + exchangeCurrencyCode + " ----");
+            return true;
         }
+    }
+
+    /**
+     * The fiat value of |amount| at exchangeRate, as {@link #setFiatAmount} shows it, or null when
+     * it overflows a {@code long} of fiat units.
+     */
+    @Nullable
+    public static Fiat absFiatValueOrNull(Coin amount, ExchangeRate exchangeRate) {
+        if (amount.value == Long.MIN_VALUE) return null; // |MIN_VALUE| is not a long
+        return exchangeRate.coinToFiatOrNull(Coin.valueOf(Math.abs(amount.value)));
     }
 
     @Override

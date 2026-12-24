@@ -75,7 +75,10 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedActivityEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
+import org.dashfoundation.dashsdk.wallet.ShieldedBalanceSource
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedLocalAccountBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedLocalBalanceState
 import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
@@ -106,6 +109,15 @@ internal fun creditsToDash(credits: Long): Dash {
     require(credits >= 0) { "credits must be non-negative" }
     return Dash(credits / CREDITS_PER_DUFF)
 }
+
+/**
+ * Whether [account] completed a scan in this session that ended at index 0: the tree held no note
+ * then, so every note is newer. A rescan never looks like this: it rewinds the stored index to 0
+ * but keeps the last completed scan's index here, and an index restored from storage (a rewound
+ * one included) is `RESTORED`, not scanned. Pure.
+ */
+internal fun isCompletedEmptyScan(account: ShieldedLocalAccountBalance?): Boolean =
+    account != null && account.source == ShieldedBalanceSource.SCANNED_THIS_SESSION && account.lastScannedIndex == 0L
 
 /**
  * The credits of [notes] that belong to the wallet's own shielded account
@@ -1014,6 +1026,20 @@ interface ShieldedSource {
     fun observeAllNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>>
 
     /**
+     * How many commitment-tree positions [account] has scanned, i.e. the next one to scan
+     * (`shieldedDao().getSyncState`), or null when the SDK has stored none. Stored by the SDK in
+     * the transaction of the pass's notes, before it reports the pass completed. 0 is either a
+     * completed scan of an empty tree or the rewound start of a rescan: [completedEmptyScan].
+     */
+    suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long?
+
+    /**
+     * Whether the SDK last announced that [account] completed a scan in this session and the
+     * tree was empty ([isCompletedEmptyScan]); false while nothing was announced.
+     */
+    suspend fun completedEmptyScan(walletId: ByteArray, account: Int): Boolean
+
+    /**
      * The wallet's OVK-recovered sent notes (`shieldedDao().observeOutgoingNotesByWallet`)
      * — evidence that a scan has processed a spend's outputs to another wallet.
      */
@@ -1345,6 +1371,14 @@ internal class DashSdkShieldedSource(
 
     override fun observeAllNotes(walletId: ByteArray): Flow<List<ShieldedNoteEntity>> =
         flow { emitAll(database().shieldedDao().observeNotesByWallet(walletId)) }
+
+    override suspend fun lastSyncedNoteIndex(walletId: ByteArray, account: Int): Long? =
+        database().shieldedDao().getSyncState(walletId, account)?.lastSyncedIndex
+
+    override suspend fun completedEmptyScan(walletId: ByteArray, account: Int): Boolean {
+        val state = manager().shieldedBalances.value[wireHexOf(walletId)]?.state
+        return isCompletedEmptyScan((state as? ShieldedLocalBalanceState.Ready)?.snapshot?.accounts?.get(account))
+    }
 
     override fun observeOutgoingNotes(walletId: ByteArray): Flow<List<ShieldedOutgoingNoteEntity>> =
         flow { emitAll(database().shieldedDao().observeOutgoingNotesByWallet(walletId)) }
@@ -1857,7 +1891,13 @@ class ShieldedBalanceServiceImpl internal constructor(
     /** Delay before re-reading a busy Identity Shielded balance; injectable for tests. */
     private val identityBalanceBusyRetryMs: Long = IDENTITY_BALANCE_BUSY_RETRY_MS,
     /** [observeIdentityShieldedBalance]'s retry delay after a failed read; injectable for tests. */
-    private val identityBalanceRetryDelayMs: (Long) -> Long = ::readRetryDelayMs
+    private val identityBalanceRetryDelayMs: (Long) -> Long = ::readRetryDelayMs,
+    /**
+     * Where [sendShieldedTip] records whom a tip pays before sending it (MO-1248). Prod wires the
+     * app database ([de.schildbach.wallet.database.dao.ShieldedHistoryMetaDao]); the default
+     * records nothing, for constructions that do not exercise the tip.
+     */
+    private val tipRecipients: ShieldedTipRecipientRecorder = ShieldedTipRecipientRecorder.NONE
 ) : ShieldedBalanceService {
 
     @Inject
@@ -1871,7 +1911,8 @@ class ShieldedBalanceServiceImpl internal constructor(
         seamOutputLockRegistry: SeamOutputLockRegistry,
         fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate,
         platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>,
-        identityConfig: dagger.Lazy<de.schildbach.wallet.database.entity.BlockchainIdentityConfig>
+        identityConfig: dagger.Lazy<de.schildbach.wallet.database.entity.BlockchainIdentityConfig>,
+        shieldedHistoryMetaDao: de.schildbach.wallet.database.dao.ShieldedHistoryMetaDao
     ) : this(
         source = DashSdkShieldedSource(sdkService),
         dashPayConfig = dashPayConfig,
@@ -1898,7 +1939,17 @@ class ShieldedBalanceServiceImpl internal constructor(
         elapsedRealtime = SystemClock::elapsedRealtime,
         onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() },
         coreScriptToAddress = { script -> decodeCoreScriptAddress(script, Constants.NETWORK_PARAMETERS) },
-        ownIdentityId = { identityConfig.get().observeOwnRegisteredIdentityId() }
+        ownIdentityId = { identityConfig.get().observeOwnRegisteredIdentityId() },
+        tipRecipients = object : ShieldedTipRecipientRecorder {
+            override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
+                shieldedHistoryMetaDao.recordTipRecipient(recipient)
+
+            override suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
+                shieldedHistoryMetaDao.refreshTipRecipient(recipient)
+
+            override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) =
+                shieldedHistoryMetaDao.deleteTipRecipient(recipient.addressHex, recipient.identityId)
+        }
     )
 
     /**
@@ -3098,7 +3149,6 @@ class ShieldedBalanceServiceImpl internal constructor(
         if (request.review.source != request.source) {
             return notSent(ShieldedTipNotSentReason.GENERIC, "the review was made for another source")
         }
-        val sdkPlan = request.plan.sdkPlan
         // Under the wallet-wipe barrier every SDK submission holds shared
         // ([FundingSelectionLock.withSharedSubmission], as the External Send's
         // `submitUnderWipeBarrier` and [shieldFromWalletInternal]): a Reset Wallet either refuses
@@ -3159,13 +3209,75 @@ class ShieldedBalanceServiceImpl internal constructor(
                     "the running SDK is not bound to the plan's wallet"
                 )
             }
-            // The pending reconciliation is durable before anything is submitted; any outcome
-            // after that leaves it to settlement (as [runShieldedWrite]).
-            val spendStartedAtMs = clock()
-            if (!beginLocalSpend(spendStartedAtMs)) {
-                return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "could not record the pending spend")
+            // Whom the tip pays, durable before anything is submitted (MO-1248): the SDK's Sent
+            // row names only the address, so History names it from this record, also after a
+            // crash right after the send. Under the wipe barrier, so a Reset Wallet drains it
+            // before it clears the table. A record that cannot be made: nothing is sent.
+            val recipientRecord = shieldedTipRecipientOf(request, clock())
+                ?: return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "malformed reviewed recipient")
+            val recordCreated = try {
+                withContext(Dispatchers.IO) { tipRecipients.record(recipientRecord) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("shielded {}: could not record the recipient ({})", operation, safeErrorSummary(e))
+                return@withSharedSubmission notSent(ShieldedTipNotSentReason.GENERIC, "could not record the recipient")
             }
-            try {
+            val outcome = submitRecordedTip(operation, mark, walletId, tipSource, request, contactId)
+            // Provably nothing sent: a record this attempt created names nothing, so it goes
+            // again (one an earlier payment to the same recipient wrote is kept). A failed
+            // delete leaves it: at worst an address shared by two recipients stays unnamed.
+            if (recordCreated && outcome is ShieldedTipSendResult.NotSent) {
+                try {
+                    withContext(Dispatchers.IO) { tipRecipients.forget(recipientRecord) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("shielded {}: could not drop the unused recipient record ({})", operation, safeErrorSummary(e))
+                }
+            }
+            // Sent, or it may have been: only now may a record an earlier payment wrote take this
+            // payment's names. A failed refresh leaves the earlier names, and never changes the
+            // outcome (NonCancellable: a wipe waits for it, it cannot turn Sent into unknown).
+            if (!recordCreated && outcome !is ShieldedTipSendResult.NotSent) {
+                withContext(NonCancellable) {
+                    try {
+                        withContext(Dispatchers.IO) { tipRecipients.refresh(recipientRecord) }
+                    } catch (e: Exception) {
+                        log.warn(
+                            "shielded {}: could not refresh the recipient record ({})",
+                            operation,
+                            safeErrorSummary(e)
+                        )
+                    }
+                }
+            }
+            outcome
+        }
+    }
+
+    /**
+     * The submission half of [sendShieldedTip], inside its wipe-barrier hold and after the
+     * recipient was recorded: the pending reconciliation, then the plan-bound SDK call.
+     */
+    @Suppress("LongParameterList")
+    private suspend fun submitRecordedTip(
+        operation: String,
+        mark: de.schildbach.wallet.payments.SubmissionMark,
+        walletId: ByteArray,
+        tipSource: ShieldedTipSource,
+        request: ShieldedTipSendRequest,
+        contactId: ByteArray?
+    ): ShieldedTipSendResult {
+        val sdkPlan = request.plan.sdkPlan
+        // The pending reconciliation is durable before anything is submitted; any outcome
+        // after that leaves it to settlement (as [runShieldedWrite]).
+        val spendStartedAtMs = clock()
+        if (!beginLocalSpend(spendStartedAtMs)) {
+            log.info("shielded {} not attempted ({})", operation, "could not record the pending spend")
+            return ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+        }
+        return try {
                 mark.submitting()
                 withContext(Dispatchers.IO) {
                     source.sendShieldedTip(
@@ -3202,7 +3314,6 @@ class ShieldedBalanceServiceImpl internal constructor(
             } finally {
                 endLocalSpend(spendStartedAtMs)
             }
-        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -3805,6 +3916,22 @@ class ShieldedBalanceServiceImpl internal constructor(
             withContext(Dispatchers.IO) {
                 source.observeAllNotes(walletId).first()
                     .associate { note -> note.cmx.joinToString("") { "%02x".format(it) } to note.position }
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw ShieldedStoreReadException(t)
+        }
+    }
+
+    override suspend fun lastScannedNotePosition(walletIdHex: String): Long? {
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        return try {
+            withContext(Dispatchers.IO) {
+                // The next index to scan, so the last one scanned is one below. 0 counts only
+                // when a completed scan found the tree empty: a rescan rewinds to 0 too.
+                source.lastSyncedNoteIndex(walletId, DEFAULT_SHIELDED_ACCOUNT)
+                    ?.takeIf { it > 0 || source.completedEmptyScan(walletId, DEFAULT_SHIELDED_ACCOUNT) }
+                    ?.minus(1)
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t

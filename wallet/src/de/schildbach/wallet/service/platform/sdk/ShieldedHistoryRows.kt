@@ -18,6 +18,7 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import androidx.annotation.StringRes
+import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.transactions.TxInfoConverter
 import de.schildbach.wallet_test.R
@@ -483,7 +484,8 @@ private enum class DestinationRole {
  * @param signless a move between the wallet's own balances: the amount renders without
  *   a sign ([TxDisplayCacheEntry.signless]; the stored value keeps its sign).
  * @param routeRes the route pill ("Platform → Shielded", …); null = the shortened
- *   destination address, else "Shielded". A memo always wins over it.
+ *   destination address, else "Shielded". On a row a memo wins over it, except on an
+ *   Identity Shielded receipt ([routeLabelOf]).
  * @param awaitsCorePayout an own withdrawal still in Platform's queue: "Pending" until
  *   its Core payout lands (unless the entry failed or is unknown).
  * @param showsIdentityId the detail names the funded identity (an identity registration).
@@ -540,6 +542,31 @@ private val SENT_TO_IDENTITY = SENT_TO_OTHER.copy(destination = DestinationRole.
  * ([isOwnShieldedAddressSpend]).
  */
 private fun kindSpec(
+    entry: ShieldedActivityEntry,
+    ownership: CounterpartyOwnership,
+    ownShieldedAddress: ByteArray?
+): ShieldedKindSpec? = baseKindSpec(entry, ownership, ownShieldedAddress)?.let { spec ->
+    if (isIdentityShieldedReceipt(entry)) IDENTITY_SHIELDED_RECEIVED_OVERRIDE(spec) else spec
+}
+
+/**
+ * A Received (2) into an account other than the default Shielded one (account
+ * [ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT]): the wallet's other shielded account is its identity's
+ * (Identity Shielded), so the receipt says where it landed and is never mistaken for one into
+ * the Shielded balance. It names no payer: a shielded receipt carries none.
+ */
+internal fun isIdentityShieldedReceipt(entry: ShieldedActivityEntry): Boolean =
+    entry.kindTag == ShieldedActivityKindTag.RECEIVED &&
+        entry.accountIndex != ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT
+
+private val IDENTITY_SHIELDED_RECEIVED_OVERRIDE: (ShieldedKindSpec) -> ShieldedKindSpec = { spec ->
+    spec.copy(
+        routeRes = R.string.username_pay_source_identity_shielded,
+        toBalanceRes = R.string.username_pay_source_identity_shielded
+    )
+}
+
+private fun baseKindSpec(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     ownShieldedAddress: ByteArray?
@@ -790,7 +817,9 @@ private fun shortenMiddle(value: String, keep: Int): String =
 /**
  * The route pill of a row of [spec] (dashwallet-ios `detailsText`): the memo when
  * there is one, else the kind's route, else the shortened [destinationAddress],
- * else "Shielded".
+ * else "Shielded". An Identity Shielded receipt ([isIdentityShieldedReceipt]) always shows
+ * its route: the payer writes the memo, and it must not hide which balance the funds
+ * landed in. Its sheet shows the memo ([platformActivityTypeText]).
  */
 private fun routeLabelOf(
     spec: ShieldedKindSpec,
@@ -798,7 +827,7 @@ private fun routeLabelOf(
     destinationAddress: String?,
     resolveString: (Int) -> String
 ): String =
-    entry.memo?.takeIf { it.isNotBlank() }
+    entry.memo?.takeIf { it.isNotBlank() && !isIdentityShieldedReceipt(entry) }
         ?: spec.routeRes?.let(resolveString)
         ?: destinationAddress?.let(::shortenForRow)
         ?: resolveString(R.string.transaction_route_shielded)
@@ -864,7 +893,9 @@ internal fun planShieldedHistoryRowOrSkip(
     minNotePosition: Long? = null,
     destinationAddress: String? = null,
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
-    ownShieldedAddress: ByteArray? = null
+    ownShieldedAddress: ByteArray? = null,
+    firstSeenMs: Long? = null,
+    tipRecipient: ShieldedTipRecipient? = null
 ): ShieldedRowPlan {
     val spec = kindSpec(entry, ownership, ownShieldedAddress)
         ?: return ShieldedRowPlan.Skipped(
@@ -877,17 +908,24 @@ internal fun planShieldedHistoryRowOrSkip(
     val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues)
         ?: return ShieldedRowPlan.Skipped(ShieldedRowSkip.AMOUNT_UNKNOWN)
     val shownAddress = shownDestinationOf(spec, entry, destinationAddress)
+    // A private payment to a username: named from the app's own record of whom it paid, by the
+    // address it went to ([tipRecipientFor]); no record, the generic "Sent".
+    val named = tipRecipient?.takeIf { isNameableTipSend(entry) }
     return ShieldedRowPlan.Row(
         TxDisplayCacheEntry(
             rowId = shieldedHistoryRowId(entry.accountIndex, entry.id),
-            title = resolveString(spec.rowTitleRes),
+            title = if (named != null) {
+                String.format(resolveString(R.string.shielded_history_sent_to), named.shownName)
+            } else {
+                resolveString(spec.rowTitleRes)
+            },
             valueSatoshis = if (spec.outgoing) -principal else principal,
             iconType = spec.iconType,
             iconBgType = spec.iconBgType,
             statusText = rowStatusRes(entry, spec)?.let(resolveString) ?: "",
             comment = "",
             transactionAmount = 1,
-            time = historyRowTime(entry, minNotePosition),
+            time = historyRowTime(entry, minNotePosition, firstSeenMs),
             hasErrors = entry.status == ShieldedActivityStatus.FAILED,
             service = null,
             swapStatus = null,
@@ -896,7 +934,10 @@ internal fun planShieldedHistoryRowOrSkip(
             contactUsername = null,
             contactDisplayName = null,
             contactAvatarUrl = null,
-            contactUserId = null,
+            // The recipient's profile lists the payments to them by this id. Never the
+            // username columns: a row with them renders as a Core contact row (the name
+            // alone), not as "Sent to <name>".
+            contactUserId = named?.identityId,
             filterFlags = shieldedRowFilterFlags(entry.direction, spec.outgoing),
             customIconId = null,
             source = TxDisplayCacheEntry.SOURCE_SHIELDED,
@@ -947,7 +988,9 @@ internal fun planShieldedHistoryRows(
     minNotePosition: (ShieldedActivityEntry) -> Long? = { null },
     destinationAddress: (ShieldedActivityEntry) -> String? = { null },
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
-    ownShieldedAddress: ByteArray? = null
+    ownShieldedAddress: ByteArray? = null,
+    firstSeenMs: (ShieldedActivityEntry) -> Long? = { null },
+    tipRecipient: (ShieldedActivityEntry) -> ShieldedTipRecipient? = { null }
 ): ShieldedHistoryPlan {
     val rows = LinkedHashMap<String, TxDisplayCacheEntry>()
     val skipped = HashMap<ShieldedRowSkip, Int>()
@@ -963,7 +1006,9 @@ internal fun planShieldedHistoryRows(
             minNotePosition(entry),
             destinationAddress(entry),
             noteValues,
-            ownShieldedAddress
+            ownShieldedAddress,
+            firstSeenMs(entry),
+            tipRecipient(entry)
         )
         when (plan) {
             is ShieldedRowPlan.Row -> rows.putIfAbsent(plan.entry.rowId, plan.entry)
@@ -1001,6 +1046,13 @@ internal fun planShieldedHistoryRows(
  * @param blockHeight the Platform block height, or null when unknown.
  * @param identityId the registered identity (Base58) — a copyable "Identity ID" row.
  * @param restoredSpend a ShieldedSpend (7): the sheet adds the restore note.
+ * @param toRecipient whom a private payment to a username paid, from the app's own record
+ *   ([tipRecipientFor], the record History names the row "Sent to <name>" by); null for every
+ *   other entry, and when the record could not be read. The sheet's To row then names the
+ *   recipient and [toAddress] moves to its own copyable "Address" row.
+ * @param shieldedTransfer a payment within the pool ([isShieldedTransfer]): a Received (2), a
+ *   Sent (3) or a ShieldedSpend (7) to an Orchard address. The sheet's top icon is then the
+ *   shield, not the direction arrow (the History row keeps [iconType]).
  */
 data class PlatformActivityDetail(
     @StringRes val titleRes: Int,
@@ -1019,15 +1071,26 @@ data class PlatformActivityDetail(
     val ownAddress: String? = null,
     val blockHeight: Long? = null,
     val identityId: String? = null,
-    val restoredSpend: Boolean = false
+    val restoredSpend: Boolean = false,
+    val toRecipient: ShieldedTipRecipient? = null,
+    val shieldedTransfer: Boolean = false
 ) {
     /** Value-free: a detail carries amounts, addresses, ids and a memo, which must never reach a log. */
     override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, statusRes=$statusRes)"
 }
 
 /**
+ * This detail dated by its Home row's [rowTime] when the entry itself is undated: a receipt the
+ * app dated by when it first saw it (MO-1248). A row time that is no date (the unknown-date
+ * sentinel, or none) leaves it undated. Pure.
+ */
+fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
+    if (timestampMs <= 0 && rowTime != null && rowTime > 0) copy(timestampMs = rowTime) else this
+
+/**
  * The sheet's "Type" text: the memo when there is one, else the route, else the
- * shortened destination, else "Shielded" — the Home row's route pill. Pure.
+ * shortened destination, else "Shielded" — the Home row's route pill, except that an
+ * Identity Shielded receipt's memo shows only here (its To row names the balance). Pure.
  */
 fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int) -> String): String =
     detail.memo?.takeIf { it.isNotBlank() }
@@ -1039,14 +1102,16 @@ fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int
  * Map an entry to its detail-sheet model, or null for every entry that has no
  * Home row (the same rules, [ownership], [destinationAddress], [noteValues] and
  * [ownShieldedAddress] as [planShieldedHistoryRowOrSkip]) — a sheet is never built
- * from data the row would not show.
+ * from data the row would not show. [tipRecipient] is the entry's recorded recipient
+ * ([tipRecipientFor]); kept only for a send History names by it ([isNameableTipSend]).
  */
 fun platformActivityDetailOf(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     destinationAddress: String? = null,
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
-    ownShieldedAddress: ByteArray? = null
+    ownShieldedAddress: ByteArray? = null,
+    tipRecipient: ShieldedTipRecipient? = null
 ): PlatformActivityDetail? {
     val spec = kindSpec(entry, ownership, ownShieldedAddress) ?: return null
     val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues) ?: return null
@@ -1068,9 +1133,21 @@ fun platformActivityDetailOf(
         blockHeight = entry.blockHeight,
         identityId = entry.identityId.takeIf { spec.showsIdentityId && it.size == IDENTITY_ID_BYTES }
             ?.let { Base58.encode(it) },
-        restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND
+        restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND,
+        toRecipient = tipRecipient?.takeIf { isNameableTipSend(entry) },
+        shieldedTransfer = isShieldedTransfer(entry)
     )
 }
+
+/**
+ * Whether [entry] is a payment within the shielded pool — Orchard to Orchard: a Received (2)
+ * (into either shielded account), a Sent (3), or a ShieldedSpend (7) to an Orchard address
+ * ([ShieldedSpendTarget.SHIELDED_ADDRESS]). Every other kind leaves or enters the pool from
+ * a transparent balance (shield, unshield, withdrawal, identity funding / registration) or
+ * has an unknown target ([ShieldedSpendTarget.UNRESOLVED]): not a shielded transfer. Pure.
+ */
+internal fun isShieldedTransfer(entry: ShieldedActivityEntry): Boolean =
+    entry.kindTag == ShieldedActivityKindTag.RECEIVED || paysOrchardAddress(entry)
 
 // ── Restored own shields ──────────────────────────────────────────────
 
@@ -1252,9 +1329,15 @@ internal fun unknownDateSortTime(entry: ShieldedActivityEntry, minNotePosition: 
     return UNKNOWN_DATE_TIME_BASE + key + account
 }
 
-/** The row time of [entry]: its record time, or [unknownDateSortTime] when that is unknown. */
-private fun historyRowTime(entry: ShieldedActivityEntry, minNotePosition: Long?): Long =
-    if (entry.timestampMs > 0) entry.timestampMs else unknownDateSortTime(entry, minNotePosition)
+/**
+ * The row time of [entry]: its record time, else when the wallet first saw it ([firstSeenMs],
+ * [planReceiptFirstSeen]), else [unknownDateSortTime].
+ */
+private fun historyRowTime(entry: ShieldedActivityEntry, minNotePosition: Long?, firstSeenMs: Long?): Long = when {
+    entry.timestampMs > 0 -> entry.timestampMs
+    firstSeenMs != null && firstSeenMs > 0 -> firstSeenMs
+    else -> unknownDateSortTime(entry, minNotePosition)
+}
 
 /**
  * Whether a Home history row's date is unknown: a shielded-activity row whose

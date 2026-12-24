@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
+import de.schildbach.wallet.database.entity.ShieldedTipRecipient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -80,6 +81,10 @@ internal const val PLATFORM_ACTIVITY_REFRESH_DEBOUNCE_MS = 2_000L
  * shown state and retries after [readRetryDelayMs]; any other failure ends the
  * feed as unavailable. Never emits a detail built from partial data. Collect it off the
  * main thread (the ownership lookups read the SDK store).
+ *
+ * A private payment to a username is named by the app's record of whom it paid
+ * ([tipRecipients], every record; matched by [tipRecipientFor], as History names its row). That
+ * read fails closed: when it fails the entry is shown unnamed, never with a guessed name.
  */
 @OptIn(kotlinx.coroutines.FlowPreview::class)
 fun platformActivityDetailFeed(
@@ -89,7 +94,8 @@ fun platformActivityDetailFeed(
     readRetryDelayMs: Long = PLATFORM_ACTIVITY_READ_RETRY_MS,
     params: NetworkParameters = de.schildbach.wallet.Constants.NETWORK_PARAMETERS,
     refreshSignals: Flow<Unit> = emptyFlow(),
-    refreshDebounceMs: Long = PLATFORM_ACTIVITY_REFRESH_DEBOUNCE_MS
+    refreshDebounceMs: Long = PLATFORM_ACTIVITY_REFRESH_DEBOUNCE_MS,
+    tipRecipients: suspend () -> List<ShieldedTipRecipient> = { emptyList() }
 ): Flow<PlatformActivityDetailState> = flow {
     val key = parseShieldedHistoryRowId(rowId)
     if (key == null) {
@@ -109,7 +115,7 @@ fun platformActivityDetailFeed(
         combine(service.observeShieldedActivityOrNotReady(), refreshes) { snapshot, _ -> snapshot }
             .conflate()
             .transformWhile { snapshot ->
-                val state = detailStateFor(service, snapshot, walletIdHex, key, params)
+                val state = detailStateFor(service, snapshot, walletIdHex, key, params, tipRecipients)
                 emit(state)
                 state !is PlatformActivityDetailState.Unavailable
             }
@@ -135,7 +141,8 @@ private suspend fun detailStateFor(
     snapshot: ShieldedActivitySnapshot?,
     walletIdHex: String,
     key: ShieldedActivityRowKey,
-    params: NetworkParameters
+    params: NetworkParameters,
+    tipRecipients: suspend () -> List<ShieldedTipRecipient>
 ): PlatformActivityDetailState {
     if (snapshot == null || !snapshot.walletIdHex.equals(walletIdHex, ignoreCase = true)) {
         return PlatformActivityDetailState.Unavailable
@@ -149,7 +156,29 @@ private suspend fun detailStateFor(
         service.counterpartyOwnership(walletIdHex, entry),
         counterpartyDisplayAddress(entry, params),
         noteValues,
-        ownShieldedAddress
+        ownShieldedAddress,
+        recordedTipRecipientOf(entry, tipRecipients)
     ) ?: return PlatformActivityDetailState.Unavailable
     return PlatformActivityDetailState.Shown(detail)
+}
+
+/**
+ * The recorded recipient of [entry] ([tipRecipientFor]), read only for a send History may name;
+ * null when there is none or the read failed (fail closed: the sheet shows the address, as
+ * before, never a wrong name).
+ */
+private suspend fun recordedTipRecipientOf(
+    entry: ShieldedActivityEntry,
+    tipRecipients: suspend () -> List<ShieldedTipRecipient>
+): ShieldedTipRecipient? {
+    if (!isNameableTipSend(entry) || entry.timestampMs <= 0) return null
+    val records = try {
+        tipRecipients()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("shielded activity detail: recipient read failed ({})", e.javaClass.simpleName)
+        return null
+    }
+    return tipRecipientFor(entry, records.groupBy { it.addressHex })
 }

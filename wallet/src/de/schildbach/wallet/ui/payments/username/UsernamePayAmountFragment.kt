@@ -67,6 +67,7 @@ import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.ui.main.MainActivity
+import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet.ui.payments.send.DirectionRow
 import de.schildbach.wallet.ui.payments.send.FromToCardStack
 import de.schildbach.wallet.ui.payments.send.HIDDEN_BALANCE
@@ -90,7 +91,9 @@ import kotlinx.coroutines.launch
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.services.LockScreenBroadcaster
 import org.dash.wallet.common.ui.LockScreenHost
+import org.dash.wallet.common.ui.handleWhenResumed
 import org.dash.wallet.common.ui.components.ActionItem
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
@@ -144,6 +147,9 @@ class UsernamePayAmountFragment : Fragment() {
     @Inject
     lateinit var config: Configuration
 
+    @Inject
+    lateinit var lockScreenBroadcaster: LockScreenBroadcaster
+
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
         ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
@@ -179,6 +185,19 @@ class UsernamePayAmountFragment : Fragment() {
             findNavController().popBackStack()
             return
         }
+        // The SDK's confirmed Sent outcome opens the transaction result screen a Core payment
+        // ends on (MO-1248), once, and only while this screen is resumed and the wallet unlocked.
+        // The executor keeps the outcome until it is acknowledged, so a screen recreated or
+        // returned to meanwhile opens it then. Opening acknowledges it in the same turn.
+        handleWhenResumed(
+            viewModel.openSuccess,
+            lockScreenBroadcaster.unlocked,
+            viewModel::takeSuccess,
+            putBack = {}
+        ) { success ->
+            showSuccess(success)
+            true
+        }
         // This recipient's closed terminal outcome (sent, or may have gone through) ends the flow at Home.
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -189,18 +208,35 @@ class UsernamePayAmountFragment : Fragment() {
 
     /**
      * Back is ignored while the lock screen covers this screen. It closes the source sheet or
-     * the confirm sheet first, closes an outcome as its button does, and otherwise leaves (a
-     * send in flight continues).
+     * the confirm sheet first, closes an outcome as its button does (a confirmed Sent opens the
+     * transaction result screen), and otherwise leaves (a send in flight continues).
      */
     private fun onBack() {
         if ((activity as? LockScreenHost)?.lockScreenDisplayed == true) return
         val state = viewModel.uiState.value
+        val success = state.openSuccess
         when {
+            // A confirmed Sent is shown on the transaction result screen before it is acknowledged.
+            success != null -> if (viewModel.takeSuccess(success)) showSuccess(success)
             state.status is UsernamePayStatus.Done -> viewModel.onResultAcknowledged()
             state.showSourceSheet -> viewModel.onDismissSourceSheet()
             state.confirm != null -> viewModel.onDismissConfirm()
             else -> leave()
         }
+    }
+
+    /**
+     * Opens the transaction result screen for [success] (as a Core payment ends) and acknowledges
+     * the outcome. That ends this flow at Home, unless [success] is another recipient's payment:
+     * the result screen names whom it was to, and closing it comes back to this recipient's
+     * draft. Called on the main thread with [success] the current
+     * [UsernamePayAmountUIState.openSuccess]; acknowledging clears it before the next main-thread
+     * event, so it is opened once.
+     */
+    private fun showSuccess(success: ShieldedPaymentSuccess) {
+        if (!isAdded) return
+        startActivity(TransactionResultActivity.createIntent(requireActivity(), success))
+        viewModel.onResultAcknowledged()
     }
 
     private fun leave() {
@@ -311,10 +347,13 @@ fun UsernamePayAmountScreen(uiState: UsernamePayAmountUIState, actions: Username
             is UsernamePayStatus.Sending ->
                 SendingOverlay(shieldedLeg = true, onLeave = actions.onLeave, recipient = uiState.otherRecipientUsername)
             is UsernamePayStatus.Done ->
-                ResultOverlay(
-                    usernamePayResultContentOf(status.result, status.afterRestart, uiState.otherRecipientUsername),
-                    onClose = actions.onResultClosed
-                )
+                // A confirmed Sent is shown by the transaction result screen ([ShieldedPaymentSuccess]).
+                if (usernamePaySuccessOf(status) == null) {
+                    ResultOverlay(
+                        usernamePayResultContentOf(status.result, status.afterRestart, uiState.otherRecipientUsername),
+                        onClose = actions.onResultClosed
+                    )
+                }
         }
     }
 }

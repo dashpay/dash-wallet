@@ -266,15 +266,33 @@ interface TxDisplayCacheDao {
     }
 
     /**
-     * The wallet wipe: EVERY display row, L1 and shielded, and every group
-     * membership, in ONE transaction. Every other clear is a dashj/L1 one and goes
-     * through [replaceAllWithMemberships], which keeps the shielded rows.
+     * The wallet wipe: EVERY display row, L1 and shielded, every group membership and
+     * the app-side shielded history metadata (whom a private payment paid, when a note
+     * was first seen, where the wallet's first-seen dating began:
+     * [ShieldedHistoryMetaDao]), in ONE transaction. Every other clear is a dashj/L1 one
+     * and goes through [replaceAllWithMemberships], which keeps the shielded rows and
+     * their metadata.
      */
     @Transaction
     suspend fun clearAllWithMemberships() {
         deleteAllGroupEntries()
         deleteAll()
+        deleteAllShieldedTipRecipients()
+        deleteAllShieldedNoteFirstSeen()
+        deleteAllShieldedHistoryBaselines()
     }
+
+    /** Part of [clearAllWithMemberships] only (the wallet wipe). */
+    @Query("DELETE FROM shielded_tip_recipients")
+    suspend fun deleteAllShieldedTipRecipients()
+
+    /** Part of [clearAllWithMemberships] only (the wallet wipe). */
+    @Query("DELETE FROM shielded_note_first_seen")
+    suspend fun deleteAllShieldedNoteFirstSeen()
+
+    /** Part of [clearAllWithMemberships] only (the wallet wipe). */
+    @Query("DELETE FROM shielded_history_baseline")
+    suspend fun deleteAllShieldedHistoryBaselines()
 
     /**
      * Extend mixing groups: the new [memberships], the group [rows] in and the

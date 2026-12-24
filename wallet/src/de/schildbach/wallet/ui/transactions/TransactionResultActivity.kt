@@ -40,6 +40,7 @@ import de.schildbach.wallet.ui.TransactionResultViewModel
 import de.schildbach.wallet.ui.compose_views.ComposeBottomSheet
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
 import de.schildbach.wallet.ui.more.ContactSupportDialogFragment
+import de.schildbach.wallet.ui.payments.username.ShieldedPaymentSuccess
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.util.viewOnBlockExplorer
 import de.schildbach.wallet_test.R
@@ -69,6 +70,7 @@ class TransactionResultActivity : LockScreenActivity() {
         private const val EXTRA_PAYMENT_MEMO = "payee_name"
         private const val EXTRA_PAYEE_VERIFIED_BY = "payee_verified_by"
         private const val EXTRA_USER_DATA = "user_data"
+        private const val EXTRA_SHIELDED_PAYMENT = "shielded_payment"
         private const val STATE_PENDING_FINISH = "pending_finish_on_sheet_dismiss"
 
         @JvmStatic
@@ -129,6 +131,18 @@ class TransactionResultActivity : LockScreenActivity() {
             }
         }
 
+        /**
+         * For a private payment to a username the SDK confirmed sent (MO-1248): it has no Core
+         * transaction, so the screen shows [success] as the completed operation recorded it.
+         * Close opens the recipient's profile, as after a Core payment to a DashPay user.
+         */
+        fun createIntent(context: Context, success: ShieldedPaymentSuccess): Intent {
+            return Intent(context, TransactionResultActivity::class.java).apply {
+                putExtra(EXTRA_SHIELDED_PAYMENT, success)
+                putExtra(EXTRA_USER_AUTHORIZED, false)
+            }
+        }
+
         @JvmStatic
         fun createIntent(context: Context, action: String?, transaction: Transaction, userAuthorized: Boolean,
                          userData: UsernameSearchResult?): Intent {
@@ -169,6 +183,12 @@ class TransactionResultActivity : LockScreenActivity() {
         // the restored DashPayUserBottomSheet still finishes this host activity.
         if (savedInstanceState?.getBoolean(STATE_PENDING_FINISH) == true) {
             finishWhenUserSheetDismissed()
+        }
+
+        val shieldedPayment = intent.getParcelableExtra<ShieldedPaymentSuccess>(EXTRA_SHIELDED_PAYMENT)
+        if (shieldedPayment != null) {
+            showShieldedPayment(shieldedPayment)
+            return
         }
 
         val txId = intent.getSerializableExtra(EXTRA_TX_ID) as? Sha256Hash
@@ -272,6 +292,41 @@ class TransactionResultActivity : LockScreenActivity() {
                     viewModel.topUpComplete
                 )
             }
+        }
+    }
+
+    /**
+     * A private payment to a username (MO-1248): the same success screen as a Core payment, bound
+     * from [success] alone (no Core transaction, so nothing txid-keyed is offered). Close opens
+     * the recipient's profile, where the payment is listed, and leaves when it is dismissed.
+     */
+    private fun showShieldedPayment(success: ShieldedPaymentSuccess) {
+        val wallet = walletData.wallet
+        if (wallet == null) {
+            log.warn("no wallet loaded for the payment result, closing")
+            finish()
+            return
+        }
+        binding = ActivitySuccessfulTransactionBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        contentBinding = TransactionResultContentBinding.bind(binding.container)
+        transactionResultViewBinder = TransactionResultViewBinder(
+            wallet,
+            configuration.format.noCode(),
+            contentBinding
+        ) { }
+        // The shield, not a Core send's check mark: the binder picks it for a shielded payment.
+        transactionResultViewBinder.bindShieldedPaymentSuccess(success)
+        binding.transactionCloseBtn.setOnClickListener {
+            if (isFinishing || isDestroyed) return@setOnClickListener
+            finishWhenUserSheetDismissed()
+            DashPayUserBottomSheet.newInstance(
+                DashPayProfile(
+                    userId = success.recipientIdentityId,
+                    username = success.username,
+                    displayName = success.displayName.orEmpty()
+                )
+            ).show(this)
         }
     }
 
@@ -392,8 +447,9 @@ class TransactionResultActivity : LockScreenActivity() {
         super.onDestroy()
         if (skippedWalletSetup) return // never created the view model or the binder
 
-        // onCreateWithWallet() also returns before creating the binder when the intent has no tx id
-        if (::transactionResultViewBinder.isInitialized) {
+        // onCreateWithWallet() also returns before creating the binder when the intent has no tx
+        // id; a private payment's result has no transaction (and no view model) to detach.
+        if (::transactionResultViewBinder.isInitialized && !intent.hasExtra(EXTRA_SHIELDED_PAYMENT)) {
             viewModel.transaction.value?.confidence?.removeEventListener(transactionResultViewBinder)
         }
     }

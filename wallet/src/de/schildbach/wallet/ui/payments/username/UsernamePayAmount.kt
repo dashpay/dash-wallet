@@ -376,7 +376,15 @@ data class UsernamePayConfirm(
     /** The request Confirm sends; null while the recipient is not reviewed payable. */
     fun requestOrNull(): ShieldedTipSendRequest? {
         val ready = review as? UsernamePayReview.Ready ?: return null
-        return ShieldedTipSendRequest(source, recipient.username, recipient.contactId, ready.review, plan)
+        return ShieldedTipSendRequest(
+            source,
+            recipient.username,
+            recipient.contactId,
+            ready.review,
+            plan,
+            displayName = recipientLabel.displayName,
+            rate = rate
+        )
     }
 
     override fun toString(): String = "UsernamePayConfirm($generation, $source, review=$review, authorizing=$authorizing)"

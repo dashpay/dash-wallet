@@ -21,6 +21,7 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.service.platform.sdk.safeErrorSummary
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.PlatformRepo.Companion.TIMESPAN
 import de.schildbach.wallet.ui.dashpay.PlatformRepo.Companion.TOP_CONTACT_COUNT
@@ -927,7 +928,8 @@ class IdentityRepositoryImpl @Inject constructor(
         return try {
             searchUsernames(username, true)
         } catch (e: Exception) {
-            platformRepo.formatExceptionMessage("get single user failure", e)
+            // Class names only: a message may carry the username searched for.
+            log.error("get single user failure ({})", safeErrorSummary(e))
             throw e
         }
     }

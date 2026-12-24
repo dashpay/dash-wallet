@@ -23,6 +23,7 @@ import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -685,6 +686,259 @@ class ShieldedHistoryRowSyncTest {
         }
         assertEquals(4, dao.getAll().size)
     }
+
+    // ── Names and first-seen dates (MO-1248) ─────────────────────────────
+
+    @Volatile
+    private var nowMs = 1_000L
+
+    /** The last scanned tree position ([ShieldedBalanceService.lastScannedNotePosition]); may throw. */
+    @Volatile
+    private var scannedPosition: () -> Long? = { 5L }
+
+    private fun namedSync(): ShieldedHistoryRowSync {
+        val service = mockk<ShieldedBalanceService>()
+        service.delegateOwnershipsPerEntry()
+        every { service.observeShieldedActivityOrNotReady() } returns activity
+        coEvery { service.counterpartyOwnership(any(), any()) } answers { CounterpartyOwnership.UNKNOWN }
+        coEvery { service.ownShieldLockNoteCredits(any()) } answers { lockCredits() }
+        coEvery { service.notePositionsByCmx(any()) } answers { positions() }
+        coEvery { service.lastScannedNotePosition(any()) } answers { scannedPosition() }
+        coEvery { service.noteValuesByCmx(any()) } answers { noteValues() }
+        coEvery { service.ownShieldedDefaultAddress(any()) } answers { ownAddress() }
+        return ShieldedHistoryRowSync(
+            service, dao, bus, { res ->
+                if (res == de.schildbach.wallet_test.R.string.shielded_history_sent_to) "Sent to %1\$s" else "res:$res"
+            },
+            scope, Dispatchers.IO, retryDelayMs = 10L, replanDebounceMs = 10L,
+            historyMeta = db.shieldedHistoryMetaDao(),
+            clock = { nowMs }
+        )
+    }
+
+    private fun receipt(id: String, noteByte: Int) = ShieldedActivityEntry(
+        id = id,
+        direction = ShieldedActivityDirection.IN,
+        timestampMs = 0L,
+        memo = null,
+        kindTag = ShieldedActivityKindTag.RECEIVED,
+        accountIndex = 0,
+        amountCredits = 1_000_000_000L,
+        feeCredits = null,
+        status = ShieldedActivityStatus.CONFIRMED,
+        noteCmxs = ByteArray(32) { noteByte.toByte() }
+    )
+
+    private fun tip(id: String, address: ByteArray) = ShieldedActivityEntry(
+        id = id,
+        direction = ShieldedActivityDirection.OUT,
+        timestampMs = 2_000L,
+        memo = null,
+        kindTag = ShieldedActivityKindTag.SENT,
+        accountIndex = 0,
+        amountCredits = 1_000_000_000L,
+        feeCredits = 1_000L,
+        status = ShieldedActivityStatus.PENDING,
+        counterparty = address
+    )
+
+    private suspend fun shieldedRow(id: String) = dao.getEntriesByIds(listOf("shielded:0:$id")).singleOrNull()
+
+    @Test
+    fun aSentRowToARecordedAddress_isNamed_andListedForTheRecipient_anUnknownOneIsNot() = runBlocking {
+        val sync = namedSync()
+        val aliceAddress = ByteArray(43) { 7 }
+        db.shieldedHistoryMetaDao().upsertTipRecipient(
+            de.schildbach.wallet.database.entity.ShieldedTipRecipient("07".repeat(43), "AliceId", "alice", "Alice", 1L)
+        )
+        val a = "0a".repeat(32)
+        val b = "0b".repeat(32)
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(tip(a, aliceAddress), tip(b, ByteArray(43) { 8 }))))
+
+        assertEquals("Sent to Alice", shieldedRow(a)?.title)
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_pending}", shieldedRow(a)?.statusText)
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_sent}", shieldedRow(b)?.title)
+        // The recipient's profile lists exactly the payments to them, with History's amount and state.
+        val forAlice = dao.getByContactUserId("AliceId")
+        assertEquals(listOf("shielded:0:$a"), forAlice.map { it.rowId })
+        assertEquals(-1_000_000L, forAlice.single().valueSatoshis)
+
+        // A payment to another identity publishing the same address: the rows of that address
+        // can no longer be told apart, so none is named or listed on a profile (fail closed).
+        db.shieldedHistoryMetaDao().upsertTipRecipient(
+            de.schildbach.wallet.database.entity.ShieldedTipRecipient("07".repeat(43), "BobId", "bob", null, 2L)
+        )
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(tip(a, aliceAddress), tip(b, ByteArray(43) { 8 }))))
+        assertEquals("res:${de.schildbach.wallet_test.R.string.transaction_row_status_sent}", shieldedRow(a)?.title)
+        assertTrue(dao.getByContactUserId("AliceId").isEmpty())
+        assertTrue(dao.getByContactUserId("BobId").isEmpty())
+        db.shieldedHistoryMetaDao().deleteTipRecipient("07".repeat(43), "BobId")
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(tip(a, aliceAddress), tip(b, ByteArray(43) { 8 }))))
+        assertEquals("Sent to Alice", shieldedRow(a)?.title)
+
+        // The SDK retires the row (platform#6886) and writes a corrected one under another id:
+        // the old row goes, the new one is named by the same address.
+        val c = "0c".repeat(32)
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(tip(c, aliceAddress))))
+        assertEquals(null, shieldedRow(a))
+        assertEquals("Sent to Alice", shieldedRow(c)?.title)
+        assertEquals(listOf("shielded:0:$c"), dao.getByContactUserId("AliceId").map { it.rowId })
+    }
+
+    @Test
+    fun receipts_areDatedByFirstSight_onlyAfterTheFirstSync_andKeepThatDate() = runBlocking {
+        val sync = namedSync()
+        val historic = "01".repeat(32)
+        positions = { mapOf("01".repeat(32) to 5L) }
+
+        // During the first sync (a restore): undated, and no baseline yet.
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receipt(historic, 1))), syncReady = false)
+        assertTrue(isUnknownDateHistoryRow("shielded:0:$historic", checkNotNull(shieldedRow(historic)).time))
+        assertEquals(null, db.shieldedHistoryMetaDao().getBaseline(walletA))
+
+        // The first sync finished: what it found stays "Date unknown".
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receipt(historic, 1))), syncReady = true)
+        assertEquals(5L, db.shieldedHistoryMetaDao().getBaseline(walletA)?.maxNotePosition)
+        assertTrue(isUnknownDateHistoryRow("shielded:0:$historic", checkNotNull(shieldedRow(historic)).time))
+
+        // A payment arrives: dated when first seen, at the top of History.
+        val fresh = "02".repeat(32)
+        positions = { mapOf("01".repeat(32) to 5L, "02".repeat(32) to 9L) }
+        nowMs = 50_000L
+        sync.applySnapshot(
+            ShieldedActivitySnapshot(walletA, listOf(receipt(historic, 1), receipt(fresh, 2))),
+            syncReady = true
+        )
+        assertEquals(50_000L, shieldedRow(fresh)?.time)
+        assertEquals(fresh.let { "shielded:0:$it" }, dao.getAll().maxByOrNull { it.time }?.rowId)
+
+        // Later passes, and a replacement of its row, keep the first sight.
+        nowMs = 90_000L
+        val replaced = "03".repeat(32)
+        sync.applySnapshot(
+            ShieldedActivitySnapshot(walletA, listOf(receipt(historic, 1), receipt(replaced, 2))),
+            syncReady = true
+        )
+        assertEquals(null, shieldedRow(fresh))
+        assertEquals(50_000L, shieldedRow(replaced)?.time)
+    }
+
+    /** The first identity's shielded account (Orchard account `0x40000000 + identity index`). */
+    private val identityAccount = 0x40000000
+
+    private suspend fun identityRowTime(id: String): Long =
+        dao.getEntriesByIds(listOf("shielded:$identityAccount:$id")).single().time
+
+    @Test
+    fun anIdentityAccountsOldReceipts_foundAfterTheFirstSync_stayUndated_newOnesAreDated() = runBlocking {
+        val sync = namedSync()
+        // A restore: the wallet's own account finished first, with no note of its own, having
+        // scanned the tree up to position 100. The identity's account is not scanned yet.
+        scannedPosition = { 100L }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, emptyList()), syncReady = true)
+        assertEquals(100L, db.shieldedHistoryMetaDao().getBaseline(walletA)?.maxNotePosition)
+
+        // The identity's account catches up: its old receipts (up to the very last scanned
+        // position) are history, and one that arrived meanwhile is dated when first seen.
+        val old = receipt("01".repeat(32), 1).copy(accountIndex = identityAccount)
+        val last = receipt("02".repeat(32), 2).copy(accountIndex = identityAccount)
+        val arrived = receipt("03".repeat(32), 3).copy(accountIndex = identityAccount)
+        positions = { mapOf("01".repeat(32) to 40L, "02".repeat(32) to 100L, "03".repeat(32) to 101L) }
+        scannedPosition = { 101L }
+        nowMs = 50_000L
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(old, last, arrived)), syncReady = true)
+
+        for (id in listOf(old.id, last.id)) {
+            assertTrue(isUnknownDateHistoryRow("shielded:$identityAccount:$id", identityRowTime(id)))
+        }
+        assertEquals(50_000L, identityRowTime(arrived.id))
+        assertEquals(100L, db.shieldedHistoryMetaDao().getBaseline(walletA)?.maxNotePosition)
+    }
+
+    /** The real service's answer for a stored index of 0, which [completedEmpty] tells apart. */
+    private fun scannedPositionAtIndexZero(completedEmpty: Boolean): Long? = runBlocking {
+        val source = mockk<ShieldedSource>()
+        coEvery { source.lastSyncedNoteIndex(any(), 0) } returns 0L
+        coEvery { source.completedEmptyScan(any(), 0) } returns completedEmpty
+        ShieldedBalanceServiceImpl(
+            source = source,
+            dashPayConfig = mockk<DashPayConfig>(relaxed = true),
+            shieldedDbPath = { "db" },
+            displayHrp = { "tdash" },
+            fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        ).lastScannedNotePosition(walletA)
+    }
+
+    @Test
+    fun aFirstSyncOfAnEmptyTree_setsABaseline_soTheVeryFirstReceiptIsDated() = runBlocking {
+        val sync = namedSync()
+        scannedPosition = { scannedPositionAtIndexZero(completedEmpty = true) }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, emptyList()), syncReady = true)
+
+        val first = "01".repeat(32)
+        positions = { mapOf(first to 0L) }
+        scannedPosition = { 0L }
+        nowMs = 50_000L
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receipt(first, 1))), syncReady = true)
+        assertEquals(50_000L, shieldedRow(first)?.time)
+    }
+
+    @Test
+    fun anIndexRewoundByARescan_setsNoBaseline_andDatesNoHistory() = runBlocking {
+        val sync = namedSync()
+        val historic = "01".repeat(32)
+        positions = { mapOf(historic to 5L) }
+        scannedPosition = { scannedPositionAtIndexZero(completedEmpty = false) }
+        sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receipt(historic, 1))), syncReady = true)
+        assertEquals(null, db.shieldedHistoryMetaDao().getBaseline(walletA))
+        val row = checkNotNull(shieldedRow(historic))
+        assertTrue(isUnknownDateHistoryRow(row.rowId, row.time))
+    }
+
+    @Test
+    fun anUnreadableOrUnrecordedScanPosition_postponesTheBaseline() = runBlocking {
+        val sync = namedSync()
+        val snapshot = ShieldedActivitySnapshot(walletA, listOf(receipt("01".repeat(32), 1)))
+        positions = { mapOf("01".repeat(32) to 5L) }
+
+        // Unreadable: the pass fails (and is retried), nothing written.
+        scannedPosition = { throw ShieldedStoreReadException(IllegalStateException("down")) }
+        try {
+            sync.applySnapshot(snapshot, syncReady = true)
+            fail("a failed read must fail the pass")
+        } catch (e: ShieldedStoreReadException) {
+            // expected
+        }
+        assertTrue(dao.getAll().isEmpty())
+        assertEquals(null, db.shieldedHistoryMetaDao().getBaseline(walletA))
+
+        // None recorded: the rows are written, undated, still without a baseline.
+        scannedPosition = { null }
+        sync.applySnapshot(snapshot, syncReady = true)
+        val undated = checkNotNull(shieldedRow("01".repeat(32)))
+        assertTrue(isUnknownDateHistoryRow(undated.rowId, undated.time))
+        assertEquals(null, db.shieldedHistoryMetaDao().getBaseline(walletA))
+
+        // Once it reads, the baseline is set from it.
+        scannedPosition = { 30L }
+        sync.applySnapshot(snapshot, syncReady = true)
+        assertEquals(30L, db.shieldedHistoryMetaDao().getBaseline(walletA)?.maxNotePosition)
+    }
+
+    @Test
+    fun aFailedFirstSeenRead_writesNothing() = runBlocking {
+        val sync = namedSync()
+        positions = { throw ShieldedStoreReadException(IllegalStateException("down")) }
+        try {
+            sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(receipt("01".repeat(32), 1))), syncReady = true)
+            fail("a failed read must fail the pass")
+        } catch (e: ShieldedStoreReadException) {
+            // expected: the pass is retried, nothing written
+        }
+        assertTrue(dao.getAll().isEmpty())
+        assertEquals(null, db.shieldedHistoryMetaDao().getBaseline(walletA))
+    }
+
 }
 
 /**

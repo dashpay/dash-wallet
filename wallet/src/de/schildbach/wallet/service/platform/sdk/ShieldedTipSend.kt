@@ -18,6 +18,7 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.Fiat
 import org.dashfoundation.dashsdk.errors.DashSdkError
 
 /**
@@ -26,6 +27,10 @@ import org.dashfoundation.dashsdk.errors.DashSdkError
  * sheet showed, paid from [source], to the recipient of the fresh [review] the sheet showed, for
  * [username]. [contactIdentityIdBase58] is the contact's identity id when the payment started
  * from a contact (the SDK then refuses a name that moved to another identity), null otherwise.
+ * [displayName] is the recipient's display name the sheet showed (null when none), recorded
+ * with the recipient before the send so History can name the payment (MO-1248), and [rate] the
+ * sheet's fiat rate (the value of 1 DASH; null when it showed no fiat), so the success screen
+ * shows the fiat value the user confirmed.
  *
  * Compared by reference: a request is one confirmation, and a second confirmation of the same
  * figures is a different request. Recipient and amount data: [toString] is redacted.
@@ -35,7 +40,9 @@ class ShieldedTipSendRequest(
     val username: String,
     val contactIdentityIdBase58: String?,
     val review: ContactTipReview,
-    val plan: ShieldedSpendPlan.Planned
+    val plan: ShieldedSpendPlan.Planned,
+    val displayName: String? = null,
+    val rate: Fiat? = null
 ) {
     /** What the recipient receives, as the confirm sheet shows it ([creditsToDash], floored to duffs). */
     val amount: Dash get() = creditsToDash(plan.recipientCredits)
@@ -120,3 +127,35 @@ internal fun shieldedTipSendResultOf(t: Throwable): ShieldedTipSendResult = when
 }
 
 private fun notSent(reason: ShieldedTipNotSentReason) = ShieldedTipSendResult.NotSent(reason)
+
+/**
+ * Where [ShieldedBalanceServiceImpl.sendShieldedTip] records whom a private payment pays
+ * ([shieldedTipRecipientOf]), durably, BEFORE handing it to the SDK (MO-1248): the SDK's Sent
+ * row names only the address, so a crash after the send still leaves the row nameable.
+ */
+interface ShieldedTipRecipientRecorder {
+    /**
+     * Returns once [recipient] is durable: true when this created its (address, identity) record,
+     * false when one existed (left as it was, see [refresh]). Throws otherwise, and the payment
+     * is then not sent.
+     */
+    suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient): Boolean
+
+    /**
+     * Bring an existing (address, identity) record up to [recipient]: the payment was, or may have
+     * been, sent. Never for one that sent nothing: that would rename the earlier payments.
+     */
+    suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient)
+
+    /** Drop the (address, identity) record of [recipient]: the attempt that created it sent nothing. */
+    suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient)
+
+    companion object {
+        /** Records nothing: for constructions that never send a tip (tests). */
+        val NONE = object : ShieldedTipRecipientRecorder {
+            override suspend fun record(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = false
+            override suspend fun refresh(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = Unit
+            override suspend fun forget(recipient: de.schildbach.wallet.database.entity.ShieldedTipRecipient) = Unit
+        }
+    }
+}

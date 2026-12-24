@@ -305,13 +305,13 @@ class TransactionViewHolder(
         if (!value.isZero) {
             if (exchangeRate != null) {
                 val exchangeCurrencyCode = GenericUtils.currencySymbol(exchangeRate.fiat.currencyCode)
-                binding.fiatView.setFiatAmount(
+                // False when the value overflows a Long of fiat units: no fiat line, never a crash.
+                binding.fiatView.isVisible = binding.fiatView.setFiatAmount(
                     value,
                     exchangeRate,
                     Constants.LOCAL_FORMAT,
                     exchangeCurrencyCode
                 )
-                binding.fiatView.isVisible = true
                 binding.rateNotAvailable.isVisible = false
             } else {
                 binding.fiatView.isVisible = false
