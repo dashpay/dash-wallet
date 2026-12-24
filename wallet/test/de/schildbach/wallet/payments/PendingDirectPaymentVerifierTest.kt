@@ -26,7 +26,6 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -97,6 +96,9 @@ class PendingDirectPaymentVerifierTest {
     /** What WalletApplication.finalizeWipe() invokes; captured so tests can run a wipe. */
     private lateinit var onWalletWiped: suspend () -> Unit
 
+    /** The wipe listener of every verifier a test creates, in order, so tearDown can stop them all. */
+    private val wipeListeners = mutableListOf<suspend () -> Unit>()
+
     @Before
     fun setUp() {
         Context.propagate(Context(params))
@@ -130,8 +132,7 @@ class PendingDirectPaymentVerifierTest {
         }
         coEvery { config.getAllOrThrow() } answers { stored.toList() }
 
-        val wipeListener = slot<suspend () -> Unit>()
-        every { walletData.attachOnWalletWipedListener(capture(wipeListener)) } answers { }
+        every { walletData.attachOnWalletWipedListener(any()) } answers { wipeListeners.add(firstArg()) }
 
         // The dashj regime by default: the SDK neither owns L1 nor has seen anything, and its
         // bridge declines, so commits take the plain maybeCommitTx path.
@@ -150,17 +151,23 @@ class PendingDirectPaymentVerifierTest {
         ).apply {
             pollIntervalMs = 20L
         }
-        onWalletWiped = if (wipeListener.isCaptured) wipeListener.captured else ({ })
+        onWalletWiped = wipeListeners.last()
     }
 
     /**
      * Stops every watch this test started. The verifier's scope outlives the test, and a watch
      * that never resolves keeps polling mocks that record each call, which grows without bound
-     * across the suite and starves the tests that share the fork.
+     * across the suite and starves the tests that share the fork. That goes for every verifier the
+     * test created, not only [verifier]. Bounded, so that a hold a failed test left behind cannot
+     * hang the teardown and hide the failure.
      */
     @After
     fun tearDown() = runBlocking {
-        onWalletWiped()
+        val failures = wipeListeners.mapNotNull { stop ->
+            runCatching { withTimeout(10_000) { stop() } }.exceptionOrNull()
+        }
+        failures.firstOrNull()?.let { throw it }
+        Unit
     }
 
     /**
@@ -1425,15 +1432,14 @@ class PendingDirectPaymentVerifierTest {
         every { sdkService.databaseOrNull() } returns db
         val realEngine = SdkPendingPaymentEngine(sdkL1, sdkService, shadow, mockk(relaxed = true), mockk(relaxed = true))
 
-        val wipe = slot<suspend () -> Unit>()
         val ownWalletData = mockk<WalletData>(relaxed = true)
         every { ownWalletData.wallet } returns wallet
-        every { ownWalletData.attachOnWalletWipedListener(capture(wipe)) } answers { }
+        every { ownWalletData.attachOnWalletWipedListener(any()) } answers { wipeListeners.add(firstArg()) }
         val v = PendingDirectPaymentVerifier(
             ownWalletData, walletApplication, blockchainStateProvider, metadataProvider, config, realEngine,
             fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
         ).apply { pollIntervalMs = 20L }
-        return v to (if (wipe.isCaptured) wipe.captured else ({ }))
+        return v to wipeListeners.last()
     }
 
     private fun releaseIsWithheldAt(walletSyncedHeight: Long) = runBlocking {
@@ -1914,10 +1920,9 @@ class PendingDirectPaymentVerifierTest {
         val tx = createTransaction()
         stored.add(PendingDirectPayment(tx.txId, tx.bitcoinSerialize(), paymentUrl, "CTXSpend", 0L, abandoned = true, walletId = ownerId))
         val lock = FundingSelectionLock()
-        val wipe = slot<suspend () -> Unit>()
         val ownWalletData = mockk<WalletData>(relaxed = true)
         every { ownWalletData.wallet } returns wallet
-        every { ownWalletData.attachOnWalletWipedListener(capture(wipe)) } answers { }
+        every { ownWalletData.attachOnWalletWipedListener(any()) } answers { wipeListeners.add(firstArg()) }
         val shared = PendingDirectPaymentVerifier(
             ownWalletData, walletApplication, blockchainStateProvider, metadataProvider, config, engine, lock
         ).apply { pollIntervalMs = 20L }
@@ -1942,7 +1947,6 @@ class PendingDirectPaymentVerifierTest {
         registration.await()
         assertEquals(PendingDirectPaymentVerifier.Reactivation.REACTIVATED, shared.reactivateForResubmission(tx, wallet))
         assertFalse(stored.single().abandoned)
-        if (wipe.isCaptured) wipe.captured()
     }
 
     @Test
@@ -2516,10 +2520,9 @@ class PendingDirectPaymentVerifierTest {
     @Test
     fun `a wipe cancels an in-flight funding, waits for it to release, and refuses one asked for meanwhile`() = runBlocking {
         val lock = FundingSelectionLock()
-        val wipe = slot<suspend () -> Unit>()
         val ownWalletData = mockk<WalletData>(relaxed = true)
         every { ownWalletData.wallet } returns wallet
-        every { ownWalletData.attachOnWalletWipedListener(capture(wipe)) } answers { }
+        every { ownWalletData.attachOnWalletWipedListener(any()) } answers { wipeListeners.add(firstArg()) }
         PendingDirectPaymentVerifier(
             ownWalletData, walletApplication, blockchainStateProvider, metadataProvider, config, engine, lock
         ).apply { pollIntervalMs = 20L }
@@ -2539,7 +2542,7 @@ class PendingDirectPaymentVerifierTest {
         }
         withTimeout(2_000) { selecting.await() }
 
-        val wiping = async(Dispatchers.Default) { wipe.captured() }
+        val wiping = async(Dispatchers.Default) { wipeListeners.last()() }
         try {
             delay(200)
             assertFalse("the wipe cleared the payment state under a funding still selecting", wiping.isCompleted)
@@ -2565,10 +2568,9 @@ class PendingDirectPaymentVerifierTest {
         // the wipe holds the lock exclusively and joins the watches: one waiting for a shared hold
         // must give up when cancelled rather than keep the wipe waiting for ever
         val lock = FundingSelectionLock()
-        val wipe = slot<suspend () -> Unit>()
         val ownWalletData = mockk<WalletData>(relaxed = true)
         every { ownWalletData.wallet } returns wallet
-        every { ownWalletData.attachOnWalletWipedListener(capture(wipe)) } answers { }
+        every { ownWalletData.attachOnWalletWipedListener(any()) } answers { wipeListeners.add(firstArg()) }
         val own = PendingDirectPaymentVerifier(
             ownWalletData, walletApplication, blockchainStateProvider, metadataProvider, config, engine, lock
         ).apply { pollIntervalMs = 20L }
@@ -2580,7 +2582,7 @@ class PendingDirectPaymentVerifierTest {
         val funding = async(Dispatchers.Default) { lock.withShared { holding.complete(Unit); finish.await() } }
         withTimeout(2_000) { holding.await() }
         // the wipe takes the lock and waits for the funding ...
-        val wiping = async(Dispatchers.Default) { wipe.captured() }
+        val wiping = async(Dispatchers.Default) { wipeListeners.last()() }
         delay(100)
         // ... while the watch judges the payment invalidated and waits for a shared hold
         coEvery { engine.inputSpentByFinalConflict(any()) } returns true
@@ -2791,12 +2793,10 @@ class PendingDirectPaymentVerifierTest {
 
     /** A verifier sharing [lock] with the wipe, and the wipe listener it registers. */
     private fun verifierWithBarrier(lock: FundingSelectionLock): Pair<PendingDirectPaymentVerifier, suspend () -> Unit> {
-        val listener = slot<suspend () -> Unit>()
-        every { walletData.attachOnWalletWipedListener(capture(listener)) } answers { }
         val fenced = PendingDirectPaymentVerifier(
             walletData, walletApplication, blockchainStateProvider, metadataProvider, config, engine, lock
         ).apply { pollIntervalMs = 20L }
-        return fenced to listener.captured
+        return fenced to wipeListeners.last()
     }
 
     /** Reset Wallet's order: the barrier is already up; drain, run the listener, lower it. */

@@ -241,6 +241,13 @@ class SendCoinsViewModelStaleDryRunTest {
         }
     }
 
+    /**
+     * The dry run posts dryRunSuccessful only after its outcome is readable, so a test that has
+     * just seen the outcome must still wait for the flag.
+     */
+    private fun awaitDryRunSuccessful(viewModel: SendCoinsViewModel, expected: Boolean) =
+        awaitCondition("dryRunSuccessful to be $expected") { viewModel.dryRunSuccessful.value == expected }
+
     private fun send(viewModel: SendCoinsViewModel, amount: Coin) =
         runBlocking { viewModel.signAndSendPayment(amount, null) }
 
@@ -480,7 +487,7 @@ class SendCoinsViewModelStaleDryRunTest {
         chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
 
         awaitCondition("refused once the Max is known") { viewModel.isInsufficientFunds }
-        assertEquals(false, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, false)
     }
 
     @Test
@@ -499,7 +506,7 @@ class SendCoinsViewModelStaleDryRunTest {
         chain.value = org.dash.wallet.common.data.entity.BlockchainState(false).apply { percentageSync = 100 }
 
         awaitCondition("refused once the scan is at the tip") { viewModel.isInsufficientFunds }
-        assertEquals(false, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, false)
     }
 
     @Test
@@ -520,7 +527,7 @@ class SendCoinsViewModelStaleDryRunTest {
         readable.value = true
 
         awaitCondition("refused once the engine's Max is readable") { viewModel.isInsufficientFunds }
-        assertEquals(false, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, false)
     }
 
     @Test
@@ -682,7 +689,7 @@ class SendCoinsViewModelStaleDryRunTest {
         viewModel.resetState()
         awaitCondition("the 1 DASH dry run") { viewModel.currentDryRun()?.amount == Coin.COIN }
         assertFalse(viewModel.currentDryRun()?.emptyWallet ?: true)
-        assertEquals(true, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, true)
 
         send(viewModel, Coin.COIN)
 
@@ -781,7 +788,7 @@ class SendCoinsViewModelStaleDryRunTest {
         // Its send-all of 5 is stale; a replacement checks 5 of 6 DASH.
         awaitCondition("the replacement dry run") { viewModel.currentDryRun() != null }
         assertFalse("5 of 6 DASH is not a send-all", viewModel.currentDryRun()?.emptyWallet ?: true)
-        assertEquals(true, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, true)
 
         send(viewModel, balance)
 
@@ -812,7 +819,7 @@ class SendCoinsViewModelStaleDryRunTest {
         awaitCondition("the replacement dry run") { viewModel.currentDryRun() != null }
         assertTrue("6 of 6 DASH is a send-all", viewModel.currentDryRun()?.emptyWallet == true)
         assertFalse(viewModel.isInsufficientFunds)
-        assertEquals(true, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, true)
 
         send(viewModel, newBalance)
 
@@ -886,7 +893,7 @@ class SendCoinsViewModelStaleDryRunTest {
         gate.open.countDown()
         awaitCondition("the post-cutover dry run") { viewModel.currentDryRun() != null }
         assertTrue("a post-cutover dry run", viewModel.currentDryRun()?.feeEstimate != null)
-        assertEquals(true, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, true)
 
         send(viewModel, Coin.COIN)
         assertEquals(listOf<Address?>(payee1), sends.recipients)
@@ -912,7 +919,7 @@ class SendCoinsViewModelStaleDryRunTest {
 
         awaitCondition("the post-cutover replacement") { viewModel.currentDryRun() != null }
         assertTrue(viewModel.currentDryRun()?.feeEstimate != null)
-        assertEquals(true, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, true)
         send(viewModel, Coin.COIN)
         assertEquals(listOf<Address?>(payee1), sends.recipients)
     }
@@ -968,7 +975,7 @@ class SendCoinsViewModelStaleDryRunTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
         awaitCondition("the committed dry run vouched for again") { viewModel.currentDryRun() != null }
         assertTrue("a post-cutover dry run", viewModel.currentDryRun()?.feeEstimate != null)
-        assertEquals(true, viewModel.dryRunSuccessful.value)
+        awaitDryRunSuccessful(viewModel, true)
 
         send(viewModel, Coin.COIN)
         assertEquals(listOf<Address?>(payee1), sends.recipients)
