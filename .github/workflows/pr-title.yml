@@ -1,0 +1,120 @@
+name: PR title
+
+# Checks that PR titles follow Conventional Commits. The rules are described in
+# .github/CONTRIBUTING.md. Any scope is accepted; the scope table there is a guide.
+# Adapted from dashpay/platform's .github/workflows/pr.yml.
+#
+# pull_request_target is safe here: this job never checks out or runs PR code,
+# it only reads the PR title and commit messages through the API.
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+      # Check a draft again when it is marked ready for review.
+      - ready_for_review
+      # The `bot` label skips the title check, so re-run when labels change.
+      - labeled
+      - unlabeled
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-title:
+    name: PR title
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate conventional PR title
+        # Pinned to a commit: this runs under pull_request_target with the
+        # repository token. Update the SHA deliberately.
+        uses: amannn/action-semantic-pull-request@0723387faaf9b38adef4775cd42cfd5155ed6017 # v5.5.3
+        with:
+          types: |
+            feat
+            fix
+            docs
+            style
+            refactor
+            perf
+            test
+            build
+            ci
+            chore
+            revert
+          requireScope: false
+          # No uppercase first letter, no trailing period, and no Jira key
+          # (MO-1111, NMA-..., DMD-..., DW-...). Keep the key list in sync with
+          # JIRA_KEY in the commit-subjects job.
+          subjectPattern: ^(?![A-Z])(?!.*\b(?:MO|NMA|DMD|DW)-[0-9]+\b).*[^.]$
+          subjectPatternError: |
+            The subject "{subject}" in the pull request title "{title}"
+            must not start with an uppercase letter, must not end with a
+            period, and must not contain a Jira key such as MO-1111. Put the
+            Jira key in the PR description.
+          ignoreLabels: |
+            bot
+          # A one-commit PR may be squash-merged with that commit's message
+          # rather than the PR title, so check that commit too.
+          validateSingleCommit: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  commit-subjects:
+    name: Jira keys
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Reject Jira keys in the PR title and commit subject lines
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          # Keep in sync with subjectPattern in the pr-title job.
+          JIRA_KEY: '\b(MO|NMA|DMD|DW)-[0-9]+\b'
+        run: |
+          set -euo pipefail
+          # Read the title and commit count from the API, not the event
+          # payload, so a re-run checks the pull request as it is now.
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          # jq -e fails the step if either field is missing.
+          TITLE=$(jq -er '.title | strings' <<<"$pr")
+          EXPECTED=$(jq -er '.commits | numbers' <<<"$pr")
+          # The pr-title job checks only the description, so a key in the
+          # scope, as in feat(MO-1111): ..., is caught here.
+          if grep -qE "$JIRA_KEY" <<<"$TITLE"; then
+            echo "::error::The pull request title must not contain a Jira key such as MO-1111, in the scope or anywhere else. Put the key in the PR description."
+            exit 1
+          fi
+          # Fetch first, so an API failure fails the job instead of looking
+          # like "no matches". Each line starts with the short SHA, so a
+          # subject can never be read as a workflow command (::...).
+          subjects=$(gh api --paginate "repos/$REPO/pulls/$PR/commits" \
+            --jq '.[] | "\(.sha[0:9]) \(.commit.message | split("\n")[0])"')
+          if [ -z "$subjects" ]; then
+            echo "::error::Could not read the commits of this pull request."
+            exit 1
+          fi
+          # The API lists at most 250 commits per pull request. Fail rather
+          # than pass with some commits unchecked.
+          count=$(printf '%s\n' "$subjects" | wc -l | tr -d ' ')
+          if [ "$count" -ne "$EXPECTED" ]; then
+            echo "::error::Read $count of the $EXPECTED commits in this pull request (the API lists at most 250), so not every commit could be checked. Squash or split the pull request, or re-run this check if commits were pushed while it ran."
+            exit 1
+          fi
+          # grep exits 1 when nothing matches, which is the passing case;
+          # any other non-zero status is a real error.
+          status=0
+          bad=$(printf '%s\n' "$subjects" | grep -E "$JIRA_KEY") || status=$?
+          if [ "$status" -gt 1 ]; then
+            echo "::error::grep failed with status $status."
+            exit 1
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::Commit subject lines must not contain a Jira key such as MO-1111. Move the key to the commit body (for example 'Jira: MO-1111') and reword these commits:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
