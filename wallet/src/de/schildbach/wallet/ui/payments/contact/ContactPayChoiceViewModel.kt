@@ -22,12 +22,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecutor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -59,19 +63,25 @@ data class ContactPayChoiceUIState(
  *   then the SDK's tip review decides — with the contact id for a contact, none for anyone else,
  *   whose review must name the identity the username resolved to. Within [READ_DEADLINE_MS].
  *   A failed or late read is "could not be checked", never "has not published".
+ *   While the app is sending a private payment to this same recipient ([UsernamePayExecutor]),
+ *   an earlier payment is pending whatever the review says; it is read again once that ends.
  *
  * Each read (Core and Shielded apart) carries a generation: a read replaced by a newer one
  * publishes nothing.
  */
 @HiltViewModel
 class ContactPayChoiceViewModel @Inject constructor(
-    private val repository: ContactPayChoiceRepository
+    private val repository: ContactPayChoiceRepository,
+    private val usernamePayExecutor: UsernamePayExecutor
 ) : ViewModel() {
 
     companion object {
         /** As iOS's `ContactRecipientReader.deadline`: the read answers within 30 s, or could not be checked. */
         @VisibleForTesting
         internal const val READ_DEADLINE_MS = 30_000L
+
+        private val PAYMENT_PENDING =
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING)
 
         private val log = LoggerFactory.getLogger(ContactPayChoiceViewModel::class.java)
     }
@@ -94,8 +104,22 @@ class ContactPayChoiceViewModel @Inject constructor(
             username = profile.username
         )
         readCore()
+        val sending = isPayingRecipient()
         readShielded()
+        // A payment to this recipient that starts or ends while the choice is open replaces the
+        // answer: one read before (or during) the payment says nothing about it.
+        viewModelScope.launch {
+            usernamePayExecutor.state
+                .map { isSendingTo(profile.userId, it) }
+                .distinctUntilChanged()
+                .dropWhile { it == sending }
+                .collect { readShielded() }
+        }
     }
+
+    /** Whether the app is sending a private payment to this recipient now. */
+    private fun isPayingRecipient(): Boolean =
+        isSendingTo(_uiState.value.contactUserId, usernamePayExecutor.state.value)
 
     /**
      * Check again: re-reads only the part(s) that could not be checked (Core, Shielded or both);
@@ -134,6 +158,10 @@ class ContactPayChoiceViewModel @Inject constructor(
         val state = _uiState.value
         val readGeneration = ++generation
         shieldedJob?.cancel()
+        if (isPayingRecipient()) {
+            _uiState.update { it.copy(shielded = PAYMENT_PENDING) }
+            return
+        }
         _uiState.update { it.copy(shielded = ShieldedAvailability.Checking) }
         shieldedJob = viewModelScope.launch {
             val shielded = try {
@@ -145,7 +173,8 @@ class ContactPayChoiceViewModel @Inject constructor(
                 ShieldedAvailability.CouldNotCheck
             }
             if (readGeneration == generation) {
-                _uiState.update { it.copy(shielded = shielded) }
+                // A payment that just started is not collected yet: never published over.
+                _uiState.update { it.copy(shielded = if (isPayingRecipient()) PAYMENT_PENDING else shielded) }
             }
         }
     }

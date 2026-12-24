@@ -32,6 +32,7 @@ import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.payments.send.localContactOf
 import de.schildbach.wallet.ui.payments.username.DEFAULT_USERNAME_PAY_SOURCE
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecution
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -129,7 +130,9 @@ internal fun shieldedPrecheck(profile: OwnProfileRead?): ShieldedAvailability? {
 
 /**
  * The tip review's answer: payable unless an earlier payment is unresolved. A null review (the
- * shielded runtime is not ready) is unknown.
+ * shielded runtime is not ready) is unknown. `unresolved` reports only a payment the SDK has
+ * already saved, right before it dispatches it (after the ~30 s proof): one still being prepared
+ * is known from the app's own execution ([isSendingTo]).
  */
 internal fun shieldedAvailabilityOf(
     review: ContactTipReview?,
@@ -202,6 +205,14 @@ internal fun reviewMatchesRecipient(review: ContactTipReview, resolvedIdentityId
     val resolved = decodeIdentityId(resolvedIdentityId) ?: return false
     return review.review.recipient.identityId.contentEquals(resolved)
 }
+
+/**
+ * Whether [execution] is the app's own private payment to the identity [userId], being sent now.
+ * One a previous process left ([UsernamePayExecution.InterruptedByRestart]) names nobody, and a
+ * finished one is no longer sent: there the SDK's record decides ([shieldedAvailabilityOf]).
+ */
+internal fun isSendingTo(userId: String, execution: UsernamePayExecution): Boolean =
+    execution is UsernamePayExecution.Sending && reviewMatchesRecipient(execution.request.review, userId)
 
 /**
  * Whether picking a contact opens the pay choice: only where Platform is supported and the
