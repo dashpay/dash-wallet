@@ -22,6 +22,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.data.BuyAndSellDashServicesModel
 import de.schildbach.wallet.data.ServiceStatus
 import de.schildbach.wallet.data.ServiceType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -52,6 +53,8 @@ import org.dash.wallet.integrations.uphold.api.UpholdClient
 import org.dash.wallet.integrations.uphold.api.getDashBalance
 import org.dash.wallet.integrations.uphold.api.hasValidCredentials
 import org.dash.wallet.integrations.uphold.api.isAuthenticated
+import org.dash.wallet.integrations.uphold.api.loadPrefs
+import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import de.schildbach.wallet.util.toDashjFiat
 
@@ -84,6 +87,7 @@ class BuyAndSellViewModel @Inject constructor(
 
     companion object {
         private const val ZERO_BALANCE = "0.0"
+        private val log = LoggerFactory.getLogger(BuyAndSellViewModel::class.java)
     }
 
     private var currentExchangeRate: org.dash.wallet.common.data.entity.ExchangeRate? = null
@@ -118,6 +122,23 @@ class BuyAndSellViewModel @Inject constructor(
                 updateBalances()
             }
             .launchIn(viewModelScope)
+
+        // The Uphold row starts from a check that only sees a token is stored
+        // (no key derivation on Main). Re-read it once the encrypted prefs are
+        // loaded off Main: a token that cannot be decrypted then no longer
+        // counts, and nothing else would refresh the row before the next resume.
+        // The balance needs no refresh here: updateUpholdBalance loads the prefs
+        // itself before it decides.
+        viewModelScope.launch {
+            try {
+                upholdClient.loadPrefs()
+                updateServicesStatus()
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                log.warn("failed to load the Uphold prefs: {}", ex.javaClass.simpleName)
+            }
+        }
 
         viewModelScope.launch {
             topperClient.refreshSupportedAssets()
@@ -234,12 +255,21 @@ class BuyAndSellViewModel @Inject constructor(
     private fun updateUpholdBalance() {
         viewModelScope.launch {
             try {
+                // The caller's check only sees that a token is stored. A token
+                // that cannot be decrypted must not send a request: its 401
+                // would clear whatever token is stored by then.
+                upholdClient.loadPrefs()
+                if (!upholdClient.isAuthenticated) {
+                    return@launch
+                }
                 val balance = upholdClient.getDashBalance()
                 config.lastUpholdBalance = balance.toString()
                 showRowBalance(
                     ServiceType.UPHOLD,
                     balance.toString()
                 )
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
                 showRowBalance(ServiceType.UPHOLD, (config.lastUpholdBalance ?: "").ifEmpty { "0.0" })
             }
