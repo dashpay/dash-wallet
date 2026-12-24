@@ -132,7 +132,7 @@ internal fun shieldedPrecheck(profile: OwnProfileRead?): ShieldedAvailability? {
  * The tip review's answer: payable unless an earlier payment is unresolved. A null review (the
  * shielded runtime is not ready) is unknown. `unresolved` reports only a payment the SDK has
  * already saved, right before it dispatches it (after the ~30 s proof): one still being prepared
- * is known from the app's own execution ([isSendingTo]).
+ * is known from the app's own execution ([usernamePaymentTo]).
  */
 internal fun shieldedAvailabilityOf(
     review: ContactTipReview?,
@@ -207,12 +207,20 @@ internal fun reviewMatchesRecipient(review: ContactTipReview, resolvedIdentityId
 }
 
 /**
- * Whether [execution] is the app's own private payment to the identity [userId], being sent now.
- * One a previous process left ([UsernamePayExecution.InterruptedByRestart]) names nobody, and a
- * finished one is no longer sent: there the SDK's record decides ([shieldedAvailabilityOf]).
+ * [execution] when it is the app's own private payment to the identity [userId], being sent or
+ * finished and not yet acknowledged: equal only for the same payment (its request is compared by
+ * reference) in the same state. Null for a payment to anyone else, for none, and for one a
+ * previous process left ([UsernamePayExecution.InterruptedByRestart]), which names nobody.
  */
-internal fun isSendingTo(userId: String, execution: UsernamePayExecution): Boolean =
-    execution is UsernamePayExecution.Sending && reviewMatchesRecipient(execution.request.review, userId)
+internal fun usernamePaymentTo(userId: String, execution: UsernamePayExecution): UsernamePayExecution? {
+    val request = when (execution) {
+        is UsernamePayExecution.Sending -> execution.request
+        is UsernamePayExecution.Finished -> execution.request
+        UsernamePayExecution.Restoring, UsernamePayExecution.Idle,
+        UsernamePayExecution.InterruptedByRestart, UsernamePayExecution.Acknowledging -> return null
+    }
+    return execution.takeIf { reviewMatchesRecipient(request.review, userId) }
+}
 
 /**
  * Whether picking a contact opens the pay choice: only where Platform is supported and the

@@ -22,6 +22,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecution
 import de.schildbach.wallet.ui.payments.username.UsernamePayExecutor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -64,7 +65,9 @@ data class ContactPayChoiceUIState(
  *   whose review must name the identity the username resolved to. Within [READ_DEADLINE_MS].
  *   A failed or late read is "could not be checked", never "has not published".
  *   While the app is sending a private payment to this same recipient ([UsernamePayExecutor]),
- *   an earlier payment is pending whatever the review says; it is read again once that ends.
+ *   an earlier payment is pending whatever the review says. A review is shown only if that
+ *   payment has not changed since the review began: otherwise, and when it changes later, the
+ *   review is read again.
  *
  * Each read (Core and Shielded apart) carries a generation: a read replaced by a newer one
  * publishes nothing.
@@ -104,22 +107,23 @@ class ContactPayChoiceViewModel @Inject constructor(
             username = profile.username
         )
         readCore()
-        val sending = isPayingRecipient()
+        val payment = paymentToRecipient()
         readShielded()
         // A payment to this recipient that starts or ends while the choice is open replaces the
-        // answer: one read before (or during) the payment says nothing about it.
+        // answer: one read before (or during) the payment says nothing about it. Compared as the
+        // payment, not as "is one running": one that started and ended unseen still differs.
         viewModelScope.launch {
             usernamePayExecutor.state
-                .map { isSendingTo(profile.userId, it) }
+                .map { usernamePaymentTo(profile.userId, it) }
                 .distinctUntilChanged()
-                .dropWhile { it == sending }
+                .dropWhile { it == payment }
                 .collect { readShielded() }
         }
     }
 
-    /** Whether the app is sending a private payment to this recipient now. */
-    private fun isPayingRecipient(): Boolean =
-        isSendingTo(_uiState.value.contactUserId, usernamePayExecutor.state.value)
+    /** The app's own private payment to this recipient now, if any. */
+    private fun paymentToRecipient(): UsernamePayExecution? =
+        usernamePaymentTo(_uiState.value.contactUserId, usernamePayExecutor.state.value)
 
     /**
      * Check again: re-reads only the part(s) that could not be checked (Core, Shielded or both);
@@ -158,7 +162,8 @@ class ContactPayChoiceViewModel @Inject constructor(
         val state = _uiState.value
         val readGeneration = ++generation
         shieldedJob?.cancel()
-        if (isPayingRecipient()) {
+        val payment = paymentToRecipient()
+        if (payment is UsernamePayExecution.Sending) {
             _uiState.update { it.copy(shielded = PAYMENT_PENDING) }
             return
         }
@@ -173,8 +178,12 @@ class ContactPayChoiceViewModel @Inject constructor(
                 ShieldedAvailability.CouldNotCheck
             }
             if (readGeneration == generation) {
-                // A payment that just started is not collected yet: never published over.
-                _uiState.update { it.copy(shielded = if (isPayingRecipient()) PAYMENT_PENDING else shielded) }
+                if (paymentToRecipient() == payment) {
+                    _uiState.update { it.copy(shielded = shielded) }
+                } else {
+                    // A payment started or ended since the read began, and is not collected yet.
+                    readShielded()
+                }
             }
         }
     }
