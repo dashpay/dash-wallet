@@ -338,7 +338,10 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   (`SDK_VERIFY_LINK_READ_TIMEOUT_MS`). On unknown the voting list keeps the link it has stored, the reconciler
   waits, and identity recovery throws (`verificationUrlOrThrow`).
 - **Writes:** `SdkDashPayWrites` (contact requests, profiles) behind `USE_KOTLIN_SDK_DASHPAY_WRITES`, called from
-  `PlatformDocumentBroadcastService` (`service/platform/PlatformBroadcastService.kt:149`, `:297`, `:432`).
+  `PlatformDocumentBroadcastService` (`service/platform/PlatformBroadcastService.kt:161`, `:406`).
+  The verification-link write (`SdkIdentityVerifyWrites`, `:296`) has **no legacy route and no flag**:
+  `broadcastIdentityVerify` returns the SDK's `SdkWriteResult` and never throws it. `NotBroadcast` leaves the
+  obligation pending, and only `Ambiguous` is recorded as uncertain (`BroadcastIdentityVerifyWorker`).
 - **Contacts sync:** `PlatformSynchronizationService` (`service/platform/PlatformSyncService.kt`, 3,204 lines) runs
   a 15 s `TickerFlow` on its own `syncScope = CoroutineScope(Dispatchers.IO + syncJob)` (`:275`, `:488`, `:675`);
   guards concurrent contact passes with an `AtomicBoolean` + owner `Job` CAS and stale take-over (`:410-430`).

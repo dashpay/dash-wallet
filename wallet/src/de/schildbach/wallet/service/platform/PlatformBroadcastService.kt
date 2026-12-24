@@ -22,6 +22,7 @@ import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.DashSystemService
+import de.schildbach.wallet.service.platform.sdk.PublishedVerificationLink
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyWrites
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
@@ -49,7 +50,6 @@ import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.voting.ResourceVoteChoice
 import org.dashj.platform.dpp.voting.Vote
 import org.dashj.platform.sdk.Purpose
-import org.dashj.platform.wallet.IdentityVerifyDocument
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
@@ -70,7 +70,19 @@ interface PlatformBroadcastService {
     ): DashPayProfile
     suspend fun sendContactRequest(toUserId: String): DashPayContactRequest
     suspend fun sendContactRequest(toUserId: String, encryptionKey: KeyParameter): DashPayContactRequest
-    suspend fun broadcastIdentityVerify(username: String, url: String, encryptionKey: KeyParameter?): IdentityVerifyDocument
+
+    /**
+     * Publishes [url] as the verification link of [username], through the Kotlin SDK only. One
+     * attempt, and the outcome is returned and never thrown:
+     * [SdkWriteResult.NotBroadcast] when nothing was submitted (publishing again is safe),
+     * [SdkWriteResult.Broadcast] when the document is on Platform, [SdkWriteResult.Ambiguous]
+     * when it may be. [encryptionKey] only lets the wallet (re)bind to the SDK in the background.
+     */
+    suspend fun broadcastIdentityVerify(
+        username: String,
+        url: String,
+        encryptionKey: KeyParameter?
+    ): SdkWriteResult<PublishedVerificationLink>
     suspend fun broadcastUsernameVotes(
         usernames: List<String>,
         resourceVoteChoices: List<ResourceVoteChoice>,
@@ -281,70 +293,32 @@ class PlatformDocumentBroadcastService @Inject constructor(
         return dashPayContactRequest
     }
 
-    override suspend fun broadcastIdentityVerify(username: String, url: String, encryptionKey: KeyParameter?): IdentityVerifyDocument {
-        val blockchainIdentity = identityRepository.blockchainIdentity
-            ?: throw IllegalStateException("blockchain identity not available; ensure identity is loaded before calling PlatformBroadcastService.broadcastIdentityVerify")
+    override suspend fun broadcastIdentityVerify(
+        username: String,
+        url: String,
+        encryptionKey: KeyParameter?
+    ): SdkWriteResult<PublishedVerificationLink> {
+        // An identity that is not loaded, or is loaded without its id yet, has published nothing.
+        val ownUserId = identityRepository.blockchainIdentity?.uniqueIdStringOrNull()
+            ?: return SdkWriteResult.NotBroadcast("the identity is not loaded")
 
         // Opportunistic background (re)bind, mirroring sendContactRequest:
         // this call site holds the wallet decrypt key, so a bind that failed
         // (or never ran) at platform-sync start is healed here and the NEXT
-        // write can take the SDK path. Fire-and-forget; inert unless a
-        // USE_KOTLIN_SDK_* flag is on.
+        // write can take the SDK path. Fire-and-forget.
         encryptionKey?.let { sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(it)) }
 
-        // dashpay/platform#4088 (light way): the identityVerify document is
-        // routed through the Kotlin SDK's GENERIC document-create API behind
-        // USE_KOTLIN_SDK_DASHPAY_WRITES (default off) — same trust domain as
-        // the other Platform document writes, no dedicated SDK surface. The
-        // result is three-valued to keep the no-double-broadcast invariant:
-        // NotBroadcast → the SDK definitively submitted nothing, run the
-        // dashj path below unchanged; Broadcast → the document is on
-        // Platform, return the rebuilt document (all fields are
-        // client-determined) and do NOT run dashj; Ambiguous → surface the
-        // failure exactly like a dashj broadcast failure — never retry via
-        // dashj in the same call.
-        when (
-            val sdkResult = sdkIdentityVerifyWrites.createForDashDomain(
-                blockchainIdentity.uniqueIdString,
-                username,
-                url
-            )
-        ) {
-            is SdkWriteResult.Broadcast -> {
-                log.info("identity verify document sent via Kotlin SDK")
-                return sdkResult.value
-            }
-            is SdkWriteResult.Ambiguous -> {
-                log.error(
-                    "SDK identity verify outcome ambiguous (may be broadcast); surfacing error " +
-                        "without dashj retry"
-                )
-                throw sdkResult.cause as? Exception ?: RuntimeException(sdkResult.cause)
-            }
-            is SdkWriteResult.NotBroadcast -> {
-                // Fall through to the unchanged dashj path.
-            }
+        // The Kotlin SDK is the only writer. There is no second client to run when it reports
+        // that nothing was sent: the caller gets that outcome and may publish again later.
+        val result = sdkIdentityVerifyWrites.createForDashDomain(ownUserId, username, url)
+        when (result) {
+            is SdkWriteResult.Broadcast -> log.info("identity verify document sent via Kotlin SDK")
+            is SdkWriteResult.Ambiguous ->
+                log.error("identity verify outcome ambiguous: the document may have been broadcast")
+            is SdkWriteResult.NotBroadcast ->
+                log.warn("identity verify document not published: {}", result.reason)
         }
-
-        // Same WalletSignerCallback → findKeyFromPubKey resolution as the contact request
-        // path: backfill identity chain keys that were never issued (SDK-created identities
-        // restored into dashj); no-op otherwise.
-        platformRepo.ensureIdentityChainKeys(blockchainIdentity.identity, encryptionKey)
-
-        // Create Identity Verify
-        val timer = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_CONTACT_REQUEST_SEND)
-        val identityVerifyDocument = platform.identityVerify.createForDashDomain(
-            username,
-            url,
-            blockchainIdentity.identity!!,
-            WalletSignerCallback(walletDataProvider.wallet!!, encryptionKey)
-        )
-        timer.logTiming()
-        log.info("identity verify sent")
-
-        log.info("contact request: $identityVerifyDocument")
-
-        return identityVerifyDocument
+        return result
     }
 
     override suspend fun broadcastUsernameVotes(
