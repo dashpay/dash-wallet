@@ -370,16 +370,16 @@ class PlatformUsernameReconcileTest {
     }
 
     @Test
-    fun aPollThatEndedWithoutAWinner_writesNoResult() {
+    fun aPollThatEndedWithoutAWinner_isALostVote_notStillVoting() {
         val store = Store(votingFor("alice"))
-        val before = store.record.usernameRequested
 
-        // The check has finished when this returns.
         staleVoteLookup(VoteOutcome.NoWinner) { }
+        store.awaitWriteAttempt()
 
-        // Nobody got the name and it can be requested again: neither lost, locked nor approved.
-        assertEquals(before, store.record.usernameRequested)
-        assertEquals(0, store.writes.get())
+        // The poll is over and this request did not get the name. Left as VOTING, the request
+        // would wait on a finished poll for good; restore records the same outcome as lost.
+        assertEquals(UsernameRequestStatus.LOST_VOTE, store.record.usernameRequested)
+        assertEquals(1, store.writes.get())
     }
 
     @Test

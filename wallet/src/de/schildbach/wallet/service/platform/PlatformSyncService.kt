@@ -3191,7 +3191,6 @@ class PlatformSynchronizationService @Inject constructor(
             val voteResults = platformRepo.getVoteContenders(identityData.username!!)
             val outcome = voteResults.outcome
             if (outcome != null) {
-                var changed = true
                 var won = false
                 when {
                     outcome == VoteOutcome.Locked -> identityData.usernameRequested = UsernameRequestStatus.LOCKED
@@ -3201,8 +3200,10 @@ class PlatformSynchronizationService @Inject constructor(
                         won = true
                     }
 
-                    outcome == VoteOutcome.NoWinner -> changed = false
-
+                    // Won by another identity, or ended with no winner: either way the poll is
+                    // over and this request did not get the name. Restore and creation's
+                    // recovery record the same; left as VOTING, the request would wait on a
+                    // finished poll for good.
                     else -> identityData.usernameRequested = UsernameRequestStatus.LOST_VOTE
                 }
                 val registeredName = resource.data
@@ -3212,13 +3213,12 @@ class PlatformSynchronizationService @Inject constructor(
                         // checkUsernameVotingStatus. This branch is likewise reachable
                         // only from VOTING (guarded at the top of checkVotingStatus).
                         identityData.creationState = IdentityCreationState.DONE
-                        changed = true
                     }
                 }
                 // The result and the completion in ONE conditional write: as two writes against
                 // the same loaded key, the second was always refused (with the profile update
                 // that followed it).
-                if (!changed || !updateIfUnchanged(loaded, identityData)) return
+                if (!updateIfUnchanged(loaded, identityData)) return
                 if (won) {
                     identityRepository.getLocalUserProfile()?.let {
                         dashPayProfileDao.insert(it.copy(username = identityData.username!!))
