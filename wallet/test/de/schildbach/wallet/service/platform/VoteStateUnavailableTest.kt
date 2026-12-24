@@ -44,7 +44,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.util.Optional
 
 /**
  * A contested name's vote state has no legacy route, so a read the Kotlin SDK could not answer has
@@ -73,7 +72,7 @@ class VoteStateUnavailableTest {
     @Test
     fun `a recovery read is the complete read, and never the one that may hold a partial page`() = runBlocking {
         val contested = VoteContenders(
-            Optional.empty(),
+            outcome = null,
             mapOf(ownId to VoteContender(ownId, votes = 1, label = "alice", createdAt = 1_000L)),
             0,
             0
@@ -88,13 +87,13 @@ class VoteStateUnavailableTest {
     @Test
     fun `the check before a registration reads the complete vote state and fails closed`() {
         val usernames = mockk<SdkUsernameQueries> {
-            coEvery { getDomainDocumentsByOwnerOrNull(ownId.toString()) } returns emptyList()
+            coEvery { namesOfIdentityOrNull(ownId.toString()) } returns emptyList()
         }
         val repo = testPlatformRepo(sdkUsernameQueries = usernames, sdkVotingQueries = queries)
 
         // A contestable label the identity already contends for.
         coEvery { queries.recoveryContenders("alice", ownId) } returns VoteContenders(
-            Optional.empty(),
+            outcome = null,
             mapOf(ownId to VoteContender(ownId, votes = 0, label = "alice", createdAt = 1_000L)),
             0,
             0
@@ -151,7 +150,7 @@ class VoteStateUnavailableTest {
     fun `recording a registered request decides membership on the complete read only`() = runBlocking {
         val own = VoteContender(ownId, votes = 2, label = "alice", createdAt = 1_000L)
         coEvery { queries.recoveryContenders("alice", ownId) } returns
-            VoteContenders(Optional.empty(), mapOf(ownId to own), 0, 3)
+            VoteContenders(null, mapOf(ownId to own), 0, 3)
         val repo = testPlatformRepo(sdkVotingQueries = queries)
 
         repo.ownContestedRequestOrThrow("alice", ownId)
@@ -164,14 +163,14 @@ class VoteStateUnavailableTest {
         val otherId = Identifier.from(ByteArray(32) { 9 })
         val repo = testPlatformRepo(sdkVotingQueries = queries)
 
-        coEvery { queries.recoveryContenders("alice", ownId) } returns VoteContenders(Optional.empty(), mapOf(), 0, 0)
+        coEvery { queries.recoveryContenders("alice", ownId) } returns VoteContenders(null, mapOf(), 0, 0)
         val empty = assertThrows(IllegalStateException::class.java) {
             runBlocking { repo.ownContestedRequestOrThrow("alice", ownId) }
         }
         assertTrue(empty.message.orEmpty().contains("no contenders"))
 
         coEvery { queries.recoveryContenders("alice", ownId) } returns VoteContenders(
-            Optional.empty(),
+            outcome = null,
             mapOf(otherId to VoteContender(otherId, votes = 0, label = "alice", createdAt = 1_000L)),
             0,
             0
@@ -186,7 +185,7 @@ class VoteStateUnavailableTest {
     @Test
     fun `recording a registered request returns the identity's own request and its vote state`() = runBlocking {
         val own = VoteContender(ownId, votes = 2, label = "alice", createdAt = 1_000L)
-        val contested = VoteContenders(Optional.empty(), mapOf(ownId to own), 0, 3)
+        val contested = VoteContenders(null, mapOf(ownId to own), 0, 3)
         coEvery { queries.recoveryContenders("alice", ownId) } returns contested
         val repo = testPlatformRepo(sdkVotingQueries = queries)
 

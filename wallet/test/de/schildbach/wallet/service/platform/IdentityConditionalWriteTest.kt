@@ -24,6 +24,7 @@ import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.IdentityRecordKey
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.service.platform.sdk.VoteContenders
+import de.schildbach.wallet.service.platform.sdk.VoteOutcome
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import io.mockk.coEvery
 import io.mockk.every
@@ -33,15 +34,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.util.Optional
 
 /**
  * A vote lookup for the old name writes its result back while a name-only retry replaces the
@@ -83,14 +81,9 @@ class IdentityConditionalWriteTest {
             resume.await()
             config.insertIfUnchanged(firstArg(), secondArg<IdentityRecordKey>()).also { written.complete(Unit) }
         }
-        val locked = mockk<ContestedDocumentVotePollWinnerInfo> {
-            every { isLocked } returns true
-            every { noWinner } returns false
-            every { isWinner(any()) } returns false
-        }
         every { platformRepo.getUsername(any()) } returns Resource.success(null)
         every { platformRepo.getVoteContenders("alice") } returns
-            VoteContenders(Optional.of(Pair(locked, mockk<BlockInfo>())), mapOf(), 0, 0)
+            VoteContenders(VoteOutcome.Locked, mapOf(), 0, 0)
 
         // the check waits at its write (it writes in line, as one conditional write)
         val check = launch(Dispatchers.IO) { service(config).checkUsernameVotingStatus() }

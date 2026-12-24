@@ -19,7 +19,6 @@ package de.schildbach.wallet.service.platform
 
 import de.schildbach.wallet.service.platform.sdk.SdkDpnsMapping
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -30,26 +29,22 @@ import org.junit.Test
  * identity whenever the two differ, and leaves the contact it belongs to without one.
  */
 class ContactNameByIdentityTest {
-    private val contract = SdkDpnsMapping.minimalDpnsContract(Identifier.from(ByteArray(32) { 1 }))
     private val contact = Identifier.from(ByteArray(32) { 7 })
     private val otherOwner = Identifier.from(ByteArray(32) { 9 })
 
     private fun name(label: String, recordsIdentity: Identifier, owner: Identifier = recordsIdentity) =
-        DomainDocument(
-            checkNotNull(
-                SdkDpnsMapping.documentsFromSearchJson(
-                    """[{"label":"$label","normalizedLabel":"${DpnsNames.normalizeLabel(label)}",""" +
-                        """"ownerId":"$owner","recordsIdentityId":"$recordsIdentity"}]""",
-                    contract
-                )
-            ).single()
-        )
+        checkNotNull(
+            SdkDpnsMapping.namesFromSearchJson(
+                """[{"label":"$label","normalizedLabel":"${DpnsNames.normalizeLabel(label)}",""" +
+                    """"ownerId":"$owner","recordsIdentityId":"$recordsIdentity"}]"""
+            )
+        ).single()
 
     @Test
     fun `a name is attributed to the identity it records, not to the document's owner`() {
         val transferred = name("alice", recordsIdentity = contact, owner = otherOwner)
 
-        assertEquals(contact, transferred.namedIdentityId())
+        assertEquals(contact, transferred.identityId)
 
         val byIdentity = contactNameByIdentity(listOf(transferred))
         assertEquals(setOf(contact), byIdentity.keys)

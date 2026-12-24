@@ -22,14 +22,10 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.service.platform.DpnsNames
-import de.schildbach.wallet.service.platform.SystemContractIds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
-import org.dashj.platform.dpp.contract.DataContract
-import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -82,21 +78,30 @@ internal class DashSdkDpnsSource(private val service: DashSdkService) : SdkDpnsS
 }
 
 /**
- * Pure JSON → dashj-model mapping for the Kotlin SDK's DPNS query results —
- * the Phase 3c translation layer (`docs/kotlin-sdk-migration-plan.md`).
+ * A registered DPNS name, as the wallet reads it through the Kotlin SDK.
  *
- * The SDK returns *projections* of the DPNS domain document (identity id for
- * resolve; label/owner tuples for search), not full documents. This mapper
- * synthesizes minimal [Document]s carrying exactly the fields the wallet's
- * DPNS read path consumes ([org.dashj.platform.sdk.platform.DomainDocument]:
- * `label`, `normalizedLabel`, `records.identity` → `dashUniqueIdentityId`,
- * parent domain). Fields the SDK does not provide (`$createdAt`, alias
- * records, preorder salt) are left absent — no current caller on the routed
- * paths reads them (verified: `PlatformSyncService`, `RequestUserNameViewModel`,
- * `IdentityRepository.searchUsernames` pipeline).
+ * [label] is the name as its holder typed it and [normalizedLabel] the form Platform compares
+ * names by. [identityId] is the identity the name stands for: the one its document records
+ * (`records.identity`), or the document's owner when it records none.
  *
- * Everything here is pure JVM (dashj-platform model classes + Gson): no
- * native calls, no Android, so it is covered by host unit tests.
+ * This is all the SDK's DPNS queries report and all the wallet reads. It is not a Platform
+ * document: there is no document id, revision, creation time or data contract here, and none is
+ * made up.
+ */
+data class DpnsName(
+    val label: String,
+    val normalizedLabel: String,
+    val identityId: Identifier
+)
+
+/**
+ * Pure JSON → [DpnsName] mapping for the Kotlin SDK's DPNS query results.
+ *
+ * The SDK returns projections of the DPNS domain document: the identity id for a resolve, and
+ * label and owner tuples for a search or an identity's names.
+ *
+ * Everything here is pure JVM (Gson and the identifier type): no native calls, no Android, so it
+ * is covered by host unit tests.
  */
 object SdkDpnsMapping {
 
@@ -116,111 +121,53 @@ object SdkDpnsMapping {
         t is DashSdkError.InternalError && t.message == "Name '$queriedName' not found"
 
     /**
-     * A minimal, locally-built DPNS [DataContract] — just enough for the
-     * non-null `Document.dataContract` field. Never sent anywhere and never
-     * read by the routed callers; avoids a dashj network fetch of the real
-     * contract on the SDK path.
-     */
-    fun minimalDpnsContract(contractId: Identifier): DataContract = DataContract(
-        hashMapOf<String, Any?>(
-            "\$id" to contractId.toString(),
-            "ownerId" to ByteArray(32),
-            "protocolVersion" to 1,
-            "version" to 1,
-            "documents" to hashMapOf<String, Any?>(DOCUMENT_TYPE to hashMapOf<String, Any?>())
-        )
-    )
-
-    /**
-     * Map a `dpns.resolve` payload (`{"identityId": "<base58>"}`) to a
-     * synthetic domain [Document], or null if the JSON is malformed.
+     * Map a `dpns.resolve` payload (`{"identityId": "<base58>"}`) to a [DpnsName], or null if
+     * the JSON is malformed.
      *
-     * The SDK does not return the document's label, so [label] /
-     * [normalizedLabel] are the caller's query values — matching what every
-     * routed consumer compares against.
+     * The SDK does not return the name's label, so [label] and [normalizedLabel] are the
+     * caller's query values, which is what every caller compares against.
      */
-    fun documentFromResolveJson(
-        json: String,
-        label: String,
-        normalizedLabel: String,
-        contract: DataContract
-    ): Document? {
+    fun nameFromResolveJson(json: String, label: String, normalizedLabel: String): DpnsName? {
         val obj = parseOrNull(json)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
-        val identityId = obj.stringOrNull("identityId")?.takeIf { isIdentifier(it) } ?: return null
-        return domainDocument(
-            label = label,
-            normalizedLabel = normalizedLabel,
-            parentDomain = DpnsNames.DEFAULT_PARENT_DOMAIN,
-            ownerId = identityId,
-            identityId = identityId,
-            contract = contract
-        )
+        val identityId = obj.stringOrNull("identityId")?.let { identifierOrNull(it) } ?: return null
+        return DpnsName(label, normalizedLabel, identityId)
     }
 
     /**
-     * Map a `dpns.search` payload (JSON array) to synthetic domain
-     * [Document]s, or null when the payload is malformed.
+     * Map a `dpns.search` or `dpns.usernames` payload (JSON array) to [DpnsName]s, or null when
+     * the payload is malformed.
      *
      * One entry that cannot be read makes the whole payload null: not an object, no `label`, or
      * an `ownerId` or `recordsIdentityId` that is missing or not an identifier. Leaving such an
      * entry out would return a shorter list, and the entry left out may be the very name the
      * caller asked about: a registered name would then read as "no match".
      */
-    fun documentsFromSearchJson(json: String, contract: DataContract): List<Document>? {
+    fun namesFromSearchJson(json: String): List<DpnsName>? {
         val array = parseOrNull(json)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
         return array.map { element ->
             val obj = (element as? JsonObject) ?: return null
             val label = obj.stringOrNull("label")?.takeIf { it.isNotBlank() } ?: return null
-            val ownerId = obj.stringOrNull("ownerId")?.takeIf { isIdentifier(it) } ?: return null
+            val ownerId = obj.stringOrNull("ownerId")?.let { identifierOrNull(it) } ?: return null
             val normalizedLabel = obj.stringOrNull("normalizedLabel")
                 ?: DpnsNames.normalizeLabel(label)
             // The DPNS v1 contract keeps the resolving identity in
             // records.identity; the FFI surfaces it as recordsIdentityId and
             // for standard registrations it equals the owner.
             val identityId = if (obj.has("recordsIdentityId") && !obj.get("recordsIdentityId").isJsonNull) {
-                obj.stringOrNull("recordsIdentityId")?.takeIf { isIdentifier(it) } ?: return null
+                obj.stringOrNull("recordsIdentityId")?.let { identifierOrNull(it) } ?: return null
             } else {
                 ownerId
             }
-            val parentDomain = obj.stringOrNull("fullName")
-                ?.substringAfter('.', missingDelimiterValue = "")
-                ?.takeIf { it.isNotEmpty() }
-                ?: DpnsNames.DEFAULT_PARENT_DOMAIN
-            domainDocument(label, normalizedLabel, parentDomain, ownerId, identityId, contract)
+            DpnsName(label, normalizedLabel, identityId)
         }
     }
 
-    private fun domainDocument(
-        label: String,
-        normalizedLabel: String,
-        parentDomain: String,
-        ownerId: String,
-        identityId: String,
-        contract: DataContract
-    ): Document = Document(
-        hashMapOf<String, Any?>(
-            "\$id" to SYNTHETIC_DOCUMENT_ID,
-            "\$type" to DOCUMENT_TYPE,
-            "\$dataContractId" to contract.id.toString(),
-            "\$ownerId" to ownerId,
-            "\$revision" to 1L,
-            "label" to label,
-            "normalizedLabel" to normalizedLabel,
-            "parentDomainName" to parentDomain,
-            "normalizedParentDomainName" to parentDomain,
-            "records" to hashMapOf<String, Any?>("identity" to identityId),
-            "subdomainRules" to hashMapOf<String, Any?>("allowSubdomains" to false)
-        ),
-        contract
-    )
-
-    /** Whether [text] is an identity id as the SDK writes one (base58, 32 bytes). */
-    private fun isIdentifier(text: String): Boolean =
+    /** [text] as an identity id, or null when it is not one as the SDK writes it (base58, 32 bytes). */
+    private fun identifierOrNull(text: String): Identifier? =
         try {
             Identifier.from(text)
-            true
         } catch (e: Exception) {
-            false
+            null
         }
 
     private fun parseOrNull(json: String): JsonElement? =
@@ -232,15 +179,6 @@ object SdkDpnsMapping {
 
     private fun JsonObject.stringOrNull(key: String): String? =
         get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
-
-    private const val DOCUMENT_TYPE = "domain"
-
-    /**
-     * The SDK's DPNS projections do not include the document id and no
-     * routed caller reads it, so synthetic documents share a fixed 32-byte
-     * placeholder id.
-     */
-    private val SYNTHETIC_DOCUMENT_ID: ByteArray get() = ByteArray(32)
 }
 
 /**
@@ -269,9 +207,9 @@ object SdkDpnsMapping {
  *   exact-match mode via `sdk.dpns.resolve`.
  * - [de.schildbach.wallet.ui.dashpay.PlatformRepo.updateDashPayProfile] and
  *   [de.schildbach.wallet.ui.dashpay.PlatformRepo.getOwnedUsernamesOrThrow]:
- *   an identity's names via `sdk.dpns.usernames` ([getDomainDocumentsByOwnerOrNull]).
+ *   an identity's names via `sdk.dpns.usernames` ([namesOfIdentityOrNull]).
  * - `PlatformSynchronizationService.updateContactProfiles`: the names of a
- *   list of identities ([getDomainDocumentsForIdentitiesOrNull]).
+ *   list of identities ([namesOfIdentitiesOrNull]).
  *
  * An identity's names are the names that record it (`records.identity == id`), as the legacy
  * reads had it. The SDK's usernames query asks Platform the same way (rs-sdk
@@ -286,32 +224,23 @@ object SdkDpnsMapping {
 @Singleton
 class SdkUsernameQueries internal constructor(
     private val source: SdkDpnsSource,
-    private val dpnsContractId: () -> Identifier?,
     private val timeoutMs: Long = SDK_DPNS_READ_TIMEOUT_MS
 ) {
     @Inject
-    constructor(
-        sdkService: DashSdkService,
-        systemContractIds: SystemContractIds
-    ) : this(
-        source = DashSdkDpnsSource(sdkService),
-        // Static wallet-owned registry: no network I/O and no legacy
-        // Platform client construction.
-        dpnsContractId = { systemContractIds.contractId(SystemContractIds.DPNS) }
-    )
+    constructor(sdkService: DashSdkService) : this(source = DashSdkDpnsSource(sdkService))
 
     /**
      * The DPNS record for [username], wrapped in a [Resource]: the return
      * shape of `PlatformRepo.getUsername`.
      *
-     * @return `Resource.success(document)` when the name resolved,
+     * @return `Resource.success(name)` when the name resolved,
      *   `Resource.success(null)` when the SDK definitively reported the name
      *   as unregistered, or **null** when the answer is unknown.
      *
      * Blocking by design: the caller is a non-suspend repository method
      * already invoked on background threads.
      */
-    fun getUsernameOrNull(username: String): Resource<Document>? = try {
+    fun getUsernameOrNull(username: String): Resource<DpnsName>? = try {
         runBlocking { resolveAsResource(username) }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
@@ -320,21 +249,20 @@ class SdkUsernameQueries internal constructor(
     }
 
     /**
-     * The name-document retrieval step of `IdentityRepository.searchUsernames`
+     * The name retrieval step of `IdentityRepository.searchUsernames`
      * (both prefix-search and exact-match modes).
      *
-     * @return the (possibly empty) synthetic domain-document list, or
-     *   **null** when the answer is unknown.
+     * @return the (possibly empty) list of names, or **null** when the answer
+     *   is unknown.
      */
-    suspend fun searchDomainDocumentsOrNull(
+    suspend fun searchNamesOrNull(
         text: String,
         onlyExactUsername: Boolean,
         limit: Int
-    ): List<Document>? {
+    ): List<DpnsName>? {
         return try {
-            val contract = contractOrNull() ?: return null
             if (onlyExactUsername) {
-                exactMatchDocuments(text, contract)
+                exactMatchNames(text)
             } else {
                 // The budget expiring and the SDK returning no payload are both
                 // "unknown" here: a search that matched nothing returns `[]`.
@@ -344,7 +272,7 @@ class SdkUsernameQueries internal constructor(
                         if (limit > 0) limit else 0
                     )
                 }?.orElse(null) ?: return null
-                SdkDpnsMapping.documentsFromSearchJson(json, contract).also {
+                SdkDpnsMapping.namesFromSearchJson(json).also {
                     if (it == null) log.warn("SDK DPNS search returned malformed payload")
                 }
             }
@@ -360,13 +288,12 @@ class SdkUsernameQueries internal constructor(
      * "does this identity already own the name" check before a name is
      * submitted again).
      *
-     * @return the (possibly empty) synthetic domain-document list, or
-     *   **null** when the answer is unknown.
+     * @return the (possibly empty) list of names, or **null** when the answer
+     *   is unknown.
      */
-    suspend fun getDomainDocumentsByOwnerOrNull(userId: String): List<Document>? {
+    suspend fun namesOfIdentityOrNull(userId: String): List<DpnsName>? {
         return try {
-            val contract = contractOrNull() ?: return null
-            usernamesDocuments(userId, contract)
+            usernamesOf(userId)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("SDK DPNS usernames failed; the identity's names are unknown", t)
@@ -380,21 +307,19 @@ class SdkUsernameQueries internal constructor(
      * SDK's usernames query is per identity, so this loops: one native query
      * per id, on a caller that already runs on a background sync loop.
      *
-     * @return the (possibly empty) synthetic domain-document list, or
-     *   **null** when the answer is unknown. Any per-id failure fails the
-     *   whole batch: partial results would look like deleted usernames to the
-     *   caller's reconciliation logic.
+     * @return the (possibly empty) list of names, or **null** when the answer
+     *   is unknown. Any per-id failure fails the whole batch: partial results
+     *   would look like deleted usernames to the caller's reconciliation logic.
      */
-    suspend fun getDomainDocumentsForIdentitiesOrNull(userIds: List<Identifier>): List<Document>? {
+    suspend fun namesOfIdentitiesOrNull(userIds: List<Identifier>): List<DpnsName>? {
         if (userIds.isEmpty()) return emptyList()
         return try {
-            val contract = contractOrNull() ?: return null
-            val documents = ArrayList<Document>()
+            val names = ArrayList<DpnsName>()
             for (id in userIds) {
-                val mapped = usernamesDocuments(id.toString(), contract) ?: return null
-                documents.addAll(mapped)
+                val mapped = usernamesOf(id.toString()) ?: return null
+                names.addAll(mapped)
             }
-            documents
+            names
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("SDK DPNS usernames failed; the names of the batch are unknown", t)
@@ -426,14 +351,13 @@ class SdkUsernameQueries internal constructor(
     }
 
     /**
-     * One `sdk.dpns.usernames` call mapped to synthetic domain documents.
-     * An identity without names comes back as `[]` and no payload as null
-     * (both an empty list); a timeout or a malformed payload is null
-     * (unknown). Every thrown error, including one that says "not found", is
-     * a failure and propagates to the caller's catch: the FFI never reports
-     * "no names" as an error (`usernames.rs`).
+     * One `sdk.dpns.usernames` call mapped to the names that record [identityId]. An identity
+     * without names comes back as `[]`, which is an empty list. No payload, a timeout or a
+     * malformed payload is null (unknown). Every thrown error, including one that says "not
+     * found", is a failure and propagates to the caller's catch: the FFI never reports "no
+     * names" as an error (`usernames.rs`).
      */
-    private suspend fun usernamesDocuments(identityId: String, contract: DataContract): List<Document>? {
+    private suspend fun usernamesOf(identityId: String): List<DpnsName>? {
         // Bounded per round trip (see boundedSdkPlatformQuery): this is also the
         // per-identity call of the batch, so one hung call cannot stall it
         // without limit.
@@ -442,8 +366,8 @@ class SdkUsernameQueries internal constructor(
         } ?: return null
         // No payload is unknown, not "no names": see the class comment.
         val json = payload.orElse(null) ?: return null
-        val documents = SdkDpnsMapping.documentsFromSearchJson(json, contract)
-        if (documents == null) {
+        val names = SdkDpnsMapping.namesFromSearchJson(json)
+        if (names == null) {
             log.warn("SDK DPNS usernames returned malformed payload")
             return null
         }
@@ -451,11 +375,10 @@ class SdkUsernameQueries internal constructor(
         // recorded identity, so nothing else is expected; a name that records another identity
         // would otherwise be handed out as this one's.
         val requested = Identifier.from(identityId)
-        return documents.filter { DomainDocument(it).dashUniqueIdentityId == requested }
+        return names.filter { name -> name.identityId == requested }
     }
 
-    private suspend fun resolveAsResource(username: String): Resource<Document>? {
-        val contract = contractOrNull() ?: return null
+    private suspend fun resolveAsResource(username: String): Resource<DpnsName>? {
         val normalized = DpnsNames.normalizeLabel(username)
         val payload = try {
             boundedSdkPlatformQuery("dpns.resolve", timeoutMs) { source.resolve(normalized) }
@@ -468,16 +391,16 @@ class SdkUsernameQueries internal constructor(
         } ?: return null // timed out: unknown, like any other failure
         // No payload is unknown, not an unregistered name: see the class comment.
         val json = payload.orElse(null) ?: return null
-        val document = SdkDpnsMapping.documentFromResolveJson(json, username, normalized, contract)
-        if (document == null) {
+        val name = SdkDpnsMapping.nameFromResolveJson(json, username, normalized)
+        if (name == null) {
             log.warn("SDK DPNS resolve returned malformed payload")
             return null
         }
-        return Resource.success(document)
+        return Resource.success(name)
     }
 
-    /** The exact-match mode of the search: one document, none, or null when unknown. */
-    private suspend fun exactMatchDocuments(text: String, contract: DataContract): List<Document>? {
+    /** The exact-match mode of the search: one name, none, or null when unknown. */
+    private suspend fun exactMatchNames(text: String): List<DpnsName>? {
         val normalized = DpnsNames.normalizeLabel(text)
         val payload = try {
             boundedSdkPlatformQuery("dpns.resolve", timeoutMs) { source.resolve(normalized) }
@@ -487,18 +410,9 @@ class SdkUsernameQueries internal constructor(
         } ?: return null // timed out: unknown, like a malformed payload
         // No payload is unknown, not an unregistered name: see the class comment.
         val json = payload.orElse(null) ?: return null
-        val document = SdkDpnsMapping.documentFromResolveJson(json, text, normalized, contract)
+        val name = SdkDpnsMapping.nameFromResolveJson(json, text, normalized)
             ?: return null // malformed payload: unknown
-        return listOf(document)
-    }
-
-    private fun contractOrNull(): DataContract? {
-        val id = dpnsContractId()
-        if (id == null) {
-            log.warn("DPNS contract id unavailable")
-            return null
-        }
-        return SdkDpnsMapping.minimalDpnsContract(id)
+        return listOf(name)
     }
 
     companion object {

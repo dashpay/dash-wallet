@@ -29,7 +29,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.util.Optional
 
 /**
  * Host-JVM tests for the vote-state read facade: the SDK-JSON →
@@ -73,7 +72,8 @@ class SdkVotingQueriesTest {
         assertNotNull(contenders)
         assertEquals(3, contenders!!.abstainVoteTally)
         assertEquals(5, contenders.lockVoteTally)
-        assertTrue(contenders.winner.isEmpty)
+        assertNull(contenders.outcome)
+        assertFalse(contenders.isFinished)
         assertEquals(2, contenders.map.size)
 
         val first = contenders.map[Identifier.from(identityId)]!!
@@ -105,15 +105,8 @@ class SdkVotingQueriesTest {
 
         val contenders = SdkVotingMapping.contendersFromVoteStateJson(json)!!
 
-        assertTrue(contenders.winner.isPresent)
-        val (winnerInfo, blockInfo) = contenders.winner.get()
-        assertTrue(winnerInfo.isWinner(Identifier.from(identityId)))
-        assertFalse(winnerInfo.isWinner(Identifier.from(otherIdentityId)))
-        assertFalse(winnerInfo.isLocked)
-        assertFalse(winnerInfo.noWinner)
-        assertEquals(12345, blockInfo.height)
-        assertEquals(678L, blockInfo.coreHeight)
-        assertEquals(1700000000000L, blockInfo.time)
+        assertTrue(contenders.isFinished)
+        assertEquals(VoteOutcome.WonBy(Identifier.from(identityId)), contenders.outcome)
     }
 
     @Test
@@ -132,11 +125,8 @@ class SdkVotingQueriesTest {
 
         val contenders = SdkVotingMapping.contendersFromVoteStateJson(json)!!
 
-        assertTrue(contenders.winner.isPresent)
-        val winnerInfo = contenders.winner.get().first
-        assertTrue(winnerInfo.isLocked)
-        assertFalse(winnerInfo.noWinner)
-        assertFalse(winnerInfo.isWinner(Identifier.from(identityId)))
+        assertTrue(contenders.isFinished)
+        assertEquals(VoteOutcome.Locked, contenders.outcome)
         assertEquals(20, contenders.lockVoteTally)
     }
 
@@ -154,13 +144,54 @@ class SdkVotingQueriesTest {
 
         val contenders = SdkVotingMapping.contendersFromVoteStateJson(json)!!
 
-        assertTrue(contenders.winner.isPresent)
-        val winnerInfo = contenders.winner.get().first
-        assertTrue(winnerInfo.noWinner)
-        assertFalse(winnerInfo.isLocked)
+        assertTrue(contenders.isFinished)
+        assertEquals(VoteOutcome.NoWinner, contenders.outcome)
         // Missing tallies (result type without them) default to 0.
         assertEquals(0, contenders.abstainVoteTally)
         assertEquals(0, contenders.lockVoteTally)
+    }
+
+    @Test
+    fun voteStateJson_everyWinnerInfoShape_mapsToItsOutcome() {
+        val outcomes = mapOf(
+            "\"NoWinner\"" to VoteOutcome.NoWinner,
+            "\"Locked\"" to VoteOutcome.Locked,
+            """{"type":"WonByIdentity","identity_id":"$identityId"}""" to
+                VoteOutcome.WonBy(Identifier.from(identityId))
+        )
+        for ((winnerInfo, outcome) in outcomes) {
+            val contenders = SdkVotingMapping.contendersFromVoteStateJson(voteState(1, winnerInfo))
+            assertNotNull(winnerInfo, contenders)
+            assertEquals(winnerInfo, outcome, contenders?.outcome)
+        }
+
+        // Absent: masternodes are still voting.
+        val open = SdkVotingMapping.contendersFromVoteStateJson(voteState(1))
+        assertNotNull(open)
+        assertNull(open?.outcome)
+
+        // Not recognised: the whole answer is unknown, never a poll that is still open.
+        val unrecognised = listOf(
+            "null",
+            "7",
+            "\"SomethingNew\"",
+            """{"type":"SomethingNew","identity_id":"$identityId"}""",
+            """{"type":"WonByIdentity"}""",
+            """{"type":"WonByIdentity","identity_id":"not-an-identity-id"}"""
+        )
+        for (winnerInfo in unrecognised) {
+            assertNull(winnerInfo, SdkVotingMapping.contendersFromVoteStateJson(voteState(1, winnerInfo)))
+        }
+    }
+
+    @Test
+    fun isWonBy_isTrueOnlyForTheWinningIdentity() {
+        val winner = Identifier.from(identityId)
+
+        assertTrue(VoteOutcome.WonBy(winner).isWonBy(Identifier.from(identityId)))
+        assertFalse(VoteOutcome.WonBy(winner).isWonBy(Identifier.from(otherIdentityId)))
+        assertFalse(VoteOutcome.Locked.isWonBy(winner))
+        assertFalse(VoteOutcome.NoWinner.isWonBy(winner))
     }
 
     @Test
@@ -393,15 +424,15 @@ class SdkVotingQueriesTest {
         assertEquals(100, source.count)
         assertEquals(101, completed.map.size)
         assertTrue(completed.map.containsKey(winner))
-        assertTrue(completed.winner.get().first.isWinner(winner))
+        assertEquals(VoteOutcome.WonBy(winner), completed.outcome)
 
         source.result = { voteState(100, "\"Locked\"") }
         val locked = reads.recoveryContenders("alice", asker)
         assertEquals(100, locked.map.size)
-        assertTrue(locked.winner.get().first.isLocked)
+        assertEquals(VoteOutcome.Locked, locked.outcome)
 
         source.result = { voteState(100, "\"NoWinner\"") }
-        assertTrue(reads.recoveryContenders("alice", asker).winner.get().first.noWinner)
+        assertEquals(VoteOutcome.NoWinner, reads.recoveryContenders("alice", asker).outcome)
     }
 
     @Test
@@ -741,7 +772,7 @@ class SdkVotingQueriesTest {
         assertNotNull(contenders)
         assertTrue(contenders!!.isEmpty())
         assertTrue(contenders.map.isEmpty())
-        assertTrue(contenders.winner.isEmpty)
+        assertNull(contenders.outcome)
         assertEquals(0, contenders.lockVoteTally)
     }
 
@@ -762,7 +793,7 @@ class SdkVotingQueriesTest {
         // The poll started with the first request, whoever made it: a later joiner's own
         // request time is not when voting began.
         val poll = VoteContenders(
-            Optional.empty(),
+            outcome = null,
             mapOf(contender(1, 2_000L), contender(2, 1_000L), contender(3, 3_000L)),
             0,
             0
@@ -771,14 +802,14 @@ class SdkVotingQueriesTest {
 
         // A missing or non-positive time never wins: it would read as the Unix epoch.
         val partlyUnreadable = VoteContenders(
-            Optional.empty(),
+            outcome = null,
             mapOf(contender(1, null), contender(2, 0L), contender(3, 3_000L)),
             0,
             0
         )
         assertEquals(3_000L, partlyUnreadable.earliestRequestTime())
 
-        val noUsableTime = VoteContenders(Optional.empty(), mapOf(contender(1, null), contender(2, 0L)), 0, 0)
+        val noUsableTime = VoteContenders(outcome = null, mapOf(contender(1, null), contender(2, 0L)), 0, 0)
         assertNull(noUsableTime.earliestRequestTime())
         assertNull(SdkVotingMapping.emptyContenders().earliestRequestTime())
     }

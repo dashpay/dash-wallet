@@ -28,10 +28,12 @@ import de.schildbach.wallet.database.entity.UsernameRequestStatus
 import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.database.entity.UsernameVote
 import de.schildbach.wallet.livedata.Resource
+import de.schildbach.wallet.service.platform.sdk.DpnsName
 import de.schildbach.wallet.service.platform.sdk.OpenVotePolls
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.VoteContender
 import de.schildbach.wallet.service.platform.sdk.VoteContenders
+import de.schildbach.wallet.service.platform.sdk.VoteOutcome
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -42,10 +44,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -67,9 +66,8 @@ class PlatformUsernameReconcileTest {
     private val myUserId = "G2HnoKSdqpTzcfd1HcU1RYk3R7Zmrc7yPYExrS3bXiDf"
     private val otherUserId = "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr"
 
-    private fun domainDocumentOwnedBy(ownerId: String): Document = mockk {
-        every { data } returns mapOf("records" to mapOf("identity" to ownerId))
-    }
+    private fun nameOwnedBy(label: String, ownerId: String) =
+        DpnsName(label, DpnsNames.normalizeLabel(label), Identifier.from(ownerId))
 
     private fun identityData(
         creationState: IdentityCreationState = IdentityCreationState.USERNAME_REGISTERING,
@@ -167,7 +165,7 @@ class PlatformUsernameReconcileTest {
         data.usernameStatus = UsernameStatus.NOT_PRESENT
         givenStored(data)
         every { platformRepo.getUsername("test12345") } returns
-            Resource.success(domainDocumentOwnedBy(myUserId))
+            Resource.success(nameOwnedBy("test12345", myUserId))
         coEvery { identityRepository.getLocalUserProfile() } returns
             DashPayProfile(myUserId, "")
 
@@ -191,7 +189,7 @@ class PlatformUsernameReconcileTest {
         data.usernameSecondaryStatus = UsernameStatus.NOT_PRESENT
         givenStored(data)
         every { platformRepo.getUsername("alice2") } returns
-            Resource.success(domainDocumentOwnedBy(myUserId))
+            Resource.success(nameOwnedBy("alice2", myUserId))
 
         service().checkUsernameVotingStatus()
 
@@ -205,7 +203,7 @@ class PlatformUsernameReconcileTest {
         data.usernameStatus = UsernameStatus.NOT_PRESENT
         coEvery { identityConfig.load() } returns data
         every { platformRepo.getUsername("test12345") } returns
-            Resource.success(domainDocumentOwnedBy(otherUserId))
+            Resource.success(nameOwnedBy("test12345", otherUserId))
 
         service().checkUsernameVotingStatus()
 
@@ -237,10 +235,9 @@ class PlatformUsernameReconcileTest {
         data.usernameStatus = UsernameStatus.NOT_PRESENT
         coEvery { identityConfig.load() } returns data
         every { platformRepo.getUsername("test12345") } returns
-            Resource.success(domainDocumentOwnedBy(myUserId))
-        every { platformRepo.getVoteContenders("test12345") } returns mockk {
-            every { winner } returns java.util.Optional.empty()
-        }
+            Resource.success(nameOwnedBy("test12345", myUserId))
+        every { platformRepo.getVoteContenders("test12345") } returns
+            VoteContenders(outcome = null, mapOf(), 0, 0)
 
         service().checkUsernameVotingStatus()
 
@@ -303,14 +300,14 @@ class PlatformUsernameReconcileTest {
     private fun votingFor(name: String) = identityData(creationState = IdentityCreationState.VOTING, username = name)
 
     /** Runs [checkUsernameVotingStatus] with the vote lookup paused; [whilePaused] runs during it. */
-    private fun staleVoteLookup(outcome: ContestedDocumentVotePollWinnerInfo, whilePaused: () -> Unit) = runBlocking {
+    private fun staleVoteLookup(outcome: VoteOutcome, whilePaused: () -> Unit) = runBlocking {
         val started = CompletableDeferred<Unit>()
         val release = java.util.concurrent.CountDownLatch(1)
         every { platformRepo.getUsername(any()) } returns Resource.success(null)
         every { platformRepo.getVoteContenders("alice") } answers {
             started.complete(Unit)
             release.await()
-            VoteContenders(Optional.of(Pair(outcome, mockk<BlockInfo>())), mapOf(), 0, 0)
+            VoteContenders(outcome, mapOf(), 0, 0)
         }
         val check = launch(Dispatchers.IO) { service().checkUsernameVotingStatus() }
         started.await()
@@ -319,17 +316,14 @@ class PlatformUsernameReconcileTest {
         check.join()
     }
 
-    private fun finishedVote(isLocked: Boolean): ContestedDocumentVotePollWinnerInfo = mockk {
-        every { this@mockk.isLocked } returns isLocked
-        every { noWinner } returns false
-        every { isWinner(any()) } returns false
-    }
+    /** The poll went to another identity: this wallet's request lost the vote. */
+    private val wonByAnother = VoteOutcome.WonBy(Identifier.from(otherUserId))
 
     @Test
     fun aStaleLockedVoteResult_neverPutsTheOldNameBackOverAnAcceptedReplacement() {
         val store = Store(votingFor("alice"))
 
-        staleVoteLookup(finishedVote(isLocked = true)) { store.record = replacementAccepted("alice3") }
+        staleVoteLookup(VoteOutcome.Locked) { store.record = replacementAccepted("alice3") }
         store.awaitWriteAttempt()
 
         assertEquals("alice3", store.record.username)
@@ -343,7 +337,7 @@ class PlatformUsernameReconcileTest {
         val error = "name-only retry: DuplicateUniqueIndexError"
         val store = Store(votingFor("alice"))
 
-        staleVoteLookup(finishedVote(isLocked = false)) { store.record = replacementAccepted("alice3", error) }
+        staleVoteLookup(wonByAnother) { store.record = replacementAccepted("alice3", error) }
         store.awaitWriteAttempt()
 
         assertEquals("alice3", store.record.username)
@@ -356,10 +350,35 @@ class PlatformUsernameReconcileTest {
     fun aVoteResultForTheUnchangedRecord_isStillWritten() {
         val store = Store(votingFor("alice"))
 
-        staleVoteLookup(finishedVote(isLocked = true)) { }
+        staleVoteLookup(VoteOutcome.Locked) { }
         store.awaitWriteAttempt()
 
         assertEquals(UsernameRequestStatus.LOCKED, store.record.usernameRequested)
+        assertEquals(1, store.writes.get())
+    }
+
+    @Test
+    fun aPollWonByAnotherIdentity_isALostVote_notAnApproval() {
+        val store = Store(votingFor("alice"))
+
+        staleVoteLookup(wonByAnother) { }
+        store.awaitWriteAttempt()
+
+        // Only the identity the poll went to has won it.
+        assertEquals(UsernameRequestStatus.LOST_VOTE, store.record.usernameRequested)
+        assertEquals(1, store.writes.get())
+    }
+
+    @Test
+    fun aPollThatEndedWithoutAWinner_isALostVote_notStillVoting() {
+        val store = Store(votingFor("alice"))
+
+        staleVoteLookup(VoteOutcome.NoWinner) { }
+        store.awaitWriteAttempt()
+
+        // The poll is over and this request did not get the name. Left as VOTING, the request
+        // would wait on a finished poll for good; restore records the same outcome as lost.
+        assertEquals(UsernameRequestStatus.LOST_VOTE, store.record.usernameRequested)
         assertEquals(1, store.writes.get())
     }
 
@@ -390,14 +409,9 @@ class PlatformUsernameReconcileTest {
                 true
             }
         }
-        every { platformRepo.getUsername("alice") } returns Resource.success(domainDocumentOwnedBy(myUserId))
-        val won: ContestedDocumentVotePollWinnerInfo = mockk {
-            every { isLocked } returns false
-            every { noWinner } returns false
-            every { isWinner(any()) } returns true
-        }
+        every { platformRepo.getUsername("alice") } returns Resource.success(nameOwnedBy("alice", myUserId))
         every { platformRepo.getVoteContenders("alice") } returns
-            VoteContenders(Optional.of(Pair(won, mockk<BlockInfo>())), mapOf(), 0, 0)
+            VoteContenders(VoteOutcome.WonBy(Identifier.from(myUserId)), mapOf(), 0, 0)
         coEvery { identityRepository.getLocalUserProfile() } returns DashPayProfile(myUserId, "alice2instant")
 
         service().checkUsernameVotingStatus()
@@ -419,7 +433,7 @@ class PlatformUsernameReconcileTest {
         every { platformRepo.getUsername("alice") } answers {
             started.complete(Unit)
             release.await()
-            Resource.success(domainDocumentOwnedBy(myUserId))
+            Resource.success(nameOwnedBy("alice", myUserId))
         }
         val check = launch(Dispatchers.IO) { service().checkUsernameVotingStatus() }
         started.await()
@@ -479,7 +493,7 @@ class PlatformUsernameReconcileTest {
         }
         every { platformRepo.getVoteContendersOrNull("alice") } returns null
         every { platformRepo.getVoteContenders("carol") } returns
-            VoteContenders(Optional.of(finishedVote(isLocked = false) to mockk<BlockInfo>()), emptyMap(), 0, 0)
+            VoteContenders(wonByAnother, emptyMap(), 0, 0)
 
         service(usernameRequestDao = requests).updateUsernameRequestsWithVotes()
 
@@ -509,7 +523,7 @@ class PlatformUsernameReconcileTest {
     fun aVerificationLinkThatCannotBeRead_doesNotPruneTheVotesRecordedForThatPoll() = runBlocking {
         val votes = openPollForAlice()
         every { platformRepo.getVoteContendersOrNull("alice") } returns
-            VoteContenders(Optional.empty(), contenderFor("alice"), 0, 0)
+            VoteContenders(outcome = null, contenderFor("alice"), 0, 0)
         val verifyQueries = mockk<SdkIdentityVerifyQueries> {
             coEvery { getVerificationUrl(any(), any()) } throws IllegalStateException("link lookup failed")
         }
@@ -526,7 +540,7 @@ class PlatformUsernameReconcileTest {
         val requests = mockk<UsernameRequestDao>(relaxed = true)
         // No winner, and a contender without a request document: not a finished poll.
         every { platformRepo.getVoteContendersOrNull("alice") } returns
-            VoteContenders(Optional.empty(), contenderFor(null), 0, 0)
+            VoteContenders(outcome = null, contenderFor(null), 0, 0)
 
         service(votes, requests).updateUsernameRequestsWithVotes()
 
@@ -553,7 +567,7 @@ class PlatformUsernameReconcileTest {
         // which does not make his poll over.
         coEvery { platformRepo.openVotePollsOrThrow() } returns OpenVotePolls(listOf("alice"), complete = false)
         every { platformRepo.getVoteContendersOrNull("alice") } returns
-            VoteContenders(Optional.empty(), contenderFor("alice"), 0, 0)
+            VoteContenders(outcome = null, contenderFor("alice"), 0, 0)
         val votes = recordedVotes("alice", "bob")
         val requests = mockk<UsernameRequestDao>(relaxed = true)
         val verifyQueries = mockk<SdkIdentityVerifyQueries> {
@@ -574,9 +588,9 @@ class PlatformUsernameReconcileTest {
     private fun aliceWithAnUnreadableLink(): Pair<String, SdkIdentityVerifyQueries> {
         val contenders = contenderFor("alice")
         every { platformRepo.getVoteContendersOrNull("alice") } returns
-            VoteContenders(Optional.empty(), contenders, 0, 0)
+            VoteContenders(outcome = null, contenders, 0, 0)
         every { platformRepo.getVoteContenders("alice") } returns
-            VoteContenders(Optional.empty(), contenders, 0, 0)
+            VoteContenders(outcome = null, contenders, 0, 0)
         // Unknown: the read could not be answered. It is not "this contender has no link".
         val verifyQueries = mockk<SdkIdentityVerifyQueries> {
             coEvery { getVerificationUrl(any(), any()) } returns null
@@ -652,9 +666,9 @@ class PlatformUsernameReconcileTest {
             second to VoteContender(second, votes = 2, label = "alice", createdAt = 2_000L)
         )
         every { platformRepo.getVoteContendersOrNull("alice") } returns
-            VoteContenders(Optional.empty(), contenders, 0, 0)
+            VoteContenders(outcome = null, contenders, 0, 0)
         every { platformRepo.getVoteContenders("alice") } returns
-            VoteContenders(Optional.empty(), contenders, 0, 0)
+            VoteContenders(outcome = null, contenders, 0, 0)
         val verifyQueries = mockk<SdkIdentityVerifyQueries> {
             coEvery { getVerificationUrl(first, any()) } returns null
             coEvery { getVerificationUrl(second, any()) } returns Optional.empty()
@@ -719,7 +733,7 @@ class PlatformUsernameReconcileTest {
         val contenders = contenderFor("alice")
         val requestId = UsernameRequest.getRequestId(contenders.keys.single().toString(), "alice")
         every { platformRepo.getVoteContendersOrNull("alice") } returns
-            VoteContenders(Optional.empty(), contenders, 0, 0)
+            VoteContenders(outcome = null, contenders, 0, 0)
         val requests = mockk<UsernameRequestDao>(relaxed = true)
         val verifyQueries = mockk<SdkIdentityVerifyQueries> {
             coEvery { getVerificationUrl(any(), any()) } returns Optional.empty()
