@@ -38,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.data.BaseConfig
+import org.dash.wallet.integrations.uphold.api.UpholdClient
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -610,6 +611,48 @@ object WalletApplicationExt {
             }
         }
     }
+
+    /**
+     * Fire-and-forget: builds Uphold's encrypted prefs, whose key is a
+     * 10,000-round PBKDF2 derivation, on a background thread. It used to run
+     * on the MAIN thread in the integrations stage, which can take seconds
+     * on a slow device. The screens' "logged in?" checks never wait for it
+     * (UpholdClient.hasStoredAccessToken reads no encrypted value); a reader
+     * of the token itself waits for it rather than deriving the key again.
+     * Never throws: on failure the first such reader builds the prefs.
+     */
+    fun warmUpUpholdPrefs(upholdClient: UpholdClient) {
+        startupHousekeepingScope.launch {
+            try {
+                upholdClient.warmUpPrefs()
+            } catch (t: Throwable) {
+                rethrowCancellation(t)
+                log.warn("failed to load the Uphold prefs", t)
+            }
+        }
+    }
+
+    /**
+     * Fire-and-forget: deletes the prefs file of the removed Liquid
+     * integration. It held only an encrypted session for a service that no
+     * longer exists. A plain file delete, so no key derivation. Never throws.
+     */
+    fun WalletApplication.deleteLiquidPrefs() {
+        startupHousekeepingScope.launch {
+            try {
+                // The old LiquidClient opened it through SecurePreferences
+                // with this name, so the file is shared_prefs/liquid_prefs.xml.xml.
+                if (!deleteSharedPreferences(LEGACY_LIQUID_PREFS)) {
+                    log.warn("failed to delete the old Liquid prefs file")
+                }
+            } catch (t: Throwable) {
+                rethrowCancellation(t)
+                log.warn("failed to delete the old Liquid prefs file", t)
+            }
+        }
+    }
+
+    private const val LEGACY_LIQUID_PREFS = "liquid_prefs.xml"
 
     /**
      * POST-RECOVERY guard (called from [WalletApplication.restoreWalletFromBackup]

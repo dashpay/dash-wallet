@@ -46,6 +46,8 @@ usage() {
 	      --key-alias ALIAS Key alias (overrides --signing)
 	      --version-code N  Override the version code
                         (default: the one in wallet/build.gradle)
+	      --version-name NAME  Override the version name, e.g. 12.1.1-cardsrelay
+                        (default: the one in wallet/build.gradle)
 	      --clean           Run a clean build
 	      --refresh-explore Re-download explore.db even if cached
 	      --reset-secrets   Forget the keychain-stored signing secrets
@@ -90,6 +92,7 @@ while [ $# -gt 0 ]; do
 		-k|--keystore)     KEYSTORE_OVERRIDE="$2"; shift 2 ;;
 		--key-alias)       KEY_ALIAS_OVERRIDE="$2"; shift 2 ;;
 		--version-code)    EXTRA+=("versioncode:$2"); shift 2 ;;
+		--version-name)    EXTRA+=("versionname:$2"); shift 2 ;;
 		--clean)           EXTRA+=("clean:true"); shift ;;
 		--refresh-explore) EXTRA+=("refresh_explore:true"); shift ;;
 		--reset-secrets)
