@@ -234,7 +234,9 @@ internal fun RiskWarning(risks: List<SignRisk>, involvesMasterKey: Boolean) = Re
             color = colors.textPrimary
         )
     }
-    risks.forEach { Text(stringResource(riskText(it)), style = MyTheme.Typography.BodyMedium, color = colors.textPrimary) }
+    risks.forEach { risk ->
+        Text(stringResource(riskText(risk)), style = MyTheme.Typography.BodyMedium, color = colors.textPrimary)
+    }
     Text(
         stringResource(R.string.dashpay_sign_risk_pin),
         style = MyTheme.Typography.Footnote,
@@ -248,8 +250,8 @@ private fun riskText(risk: SignRisk): Int = when (risk) {
     SignRisk.ADDS_UNLIMITED_KEY -> R.string.dashpay_sign_risk_adds_unlimited
     SignRisk.DISABLES_MASTER_KEY -> R.string.dashpay_sign_risk_disables_master
     SignRisk.SHIELDS_TO_UNKNOWN -> R.string.dashpay_sign_risk_shield
-    SignRisk.GIVES_AWAY_USERNAME -> R.string.dashpay_sign_risk_username
-    SignRisk.GIVES_AWAY_DOCUMENT -> R.string.dashpay_sign_risk_document
+    SignRisk.GIVES_AWAY -> R.string.dashpay_sign_risk_gives_away
+    SignRisk.PUTS_UP_FOR_SALE -> R.string.dashpay_sign_risk_for_sale
     SignRisk.ISSUES_TOKENS -> R.string.dashpay_sign_risk_token
     SignRisk.UPDATES_CONTRACT -> R.string.dashpay_sign_risk_contract
     SignRisk.UNKNOWN_ACTION -> R.string.dashpay_sign_risk_unknown
@@ -275,8 +277,7 @@ internal fun TopUpCard(offer: TopUpOffer, source: SendBalance?, isEnabled: Boole
         CardTitle(
             stringResource(R.string.dashpay_sign_shortfall, dash(offer.shortfall)),
             if (offer.sources.isEmpty()) {
-                stringResource(R.string.dashpay_sign_credits_message) + " " +
-                    stringResource(R.string.dashpay_sign_no_source)
+                stringResource(R.string.dashpay_sign_no_source)
             } else {
                 stringResource(R.string.dashpay_sign_top_up_message, dash(offer.amount))
             }
@@ -289,13 +290,13 @@ internal fun TopUpCard(offer: TopUpOffer, source: SendBalance?, isEnabled: Boole
                 modifier = Modifier.padding(horizontal = 14.dp).padding(top = 10.dp)
             )
             Column(Modifier.selectableGroup()) {
-                offer.sources.forEach { SourceRow(it, it == source, isEnabled) { onSelect(it) } }
+                offer.sources.forEach { SourceRow(it, it.balance == source, isEnabled) { onSelect(it.balance) } }
             }
         }
     }
 
 @Composable
-private fun SourceRow(source: SendBalance, isSelected: Boolean, isEnabled: Boolean, onSelect: () -> Unit) {
+private fun SourceRow(source: TopUpSource, isSelected: Boolean, isEnabled: Boolean, onSelect: () -> Unit) {
     val colors = LocalDashColors.current
     Row(
         Modifier
@@ -308,14 +309,20 @@ private fun SourceRow(source: SendBalance, isSelected: Boolean, isEnabled: Boole
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-            Image(painterResource(iconFor(source)), contentDescription = null, modifier = Modifier.size(26.dp))
+            Image(painterResource(iconFor(source.balance)), contentDescription = null, modifier = Modifier.size(26.dp))
         }
-        Text(
-            stringResource(titleFor(source)),
-            style = MyTheme.Typography.BodyLarge,
-            color = colors.textPrimary,
-            modifier = Modifier.weight(1f)
-        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                stringResource(titleFor(source.balance)),
+                style = MyTheme.Typography.BodyLarge,
+                color = colors.textPrimary
+            )
+            Text(
+                stringResource(R.string.dashpay_sign_available, dash(source.available)),
+                style = MyTheme.Typography.Footnote,
+                color = colors.textSecondary
+            )
+        }
         RadioButton(
             selected = isSelected,
             onClick = null,
@@ -336,16 +343,8 @@ internal fun SenderCard(review: SignReviewState) = ConnectCard(filled = true) {
         stringResource(R.string.dashpay_sign_sender_title),
         stringResource(R.string.dashpay_sign_sender_message)
     )
-    val appLabel = stringResource(R.string.dashpay_sign_claimed_app)
-    if (review.claimedAppId == null) {
-        DetailRow(appLabel, stringResource(R.string.dashpay_sign_no_app))
-    } else {
-        IdRow(appLabel, review.claimedAppId)
-    }
-    DetailRow(
-        stringResource(R.string.dashpay_sign_returns_to),
-        review.claimedHost ?: stringResource(R.string.dashpay_sign_no_host)
-    )
+    review.claimedAppId?.let { IdRow(stringResource(R.string.dashpay_sign_claimed_app), it) }
+    review.claimedHost?.let { DetailRow(stringResource(R.string.dashpay_sign_returns_to), it) }
     DetailRow(
         stringResource(R.string.dashpay_sign_came_as),
         stringResource(
@@ -444,7 +443,8 @@ internal fun EffectCard(effect: SignEffect, people: Map<String, SignPerson>) = C
             effect.credits?.let { AmountRow(stringResource(R.string.dashpay_sign_total_price), it) }
             effect.recipientId?.let {
                 val isPayee = effect.action == "Transfer" || effect.action == "Mint"
-                PersonRow(if (isPayee) R.string.dashpay_sign_to else R.string.dashpay_sign_affected_identity, it, people)
+                val label = if (isPayee) R.string.dashpay_sign_to else R.string.dashpay_sign_affected_identity
+                PersonRow(label, it, people)
             }
             IdRow(stringResource(R.string.dashpay_sign_token), effect.tokenId)
             IdRow(stringResource(R.string.dashpay_sign_contract), effect.contractId)

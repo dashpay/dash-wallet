@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -117,7 +118,7 @@ class ConnectLinkManifestTest {
         assertEquals("dashpay://sign?v=2", link("dashpay://sign?v=2"))
         assertEquals("dash-key:abc", link("dash-key:abc"))
         listOf("dashpay:vote", "DASHPAY:vote?v=3").forEach {
-            assertTrue(it, de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.needsNewerWallet(link(it)!!))
+            assertTrue(it, DashConnectUri.needsNewerWallet(link(it)!!))
         }
         listOf("dashpay://invite?du=a", "DASHPAY://Invite?du=a").forEach {
             assertTrue(it, main.isInviteLink(Uri.parse(it)))

@@ -126,7 +126,9 @@ class SignRequestSheetTest {
         val view = ComposeView(controller.get())
         view.setContent {
             // The box takes the size of the screen, so that the sheet can be smaller.
-            DashWalletTheme { Box { SignRequestSheet(state, actions, Modifier.heightIn(max = SHEET.dp), anotherArrived) } }
+            DashWalletTheme {
+                Box { SignRequestSheet(state, actions, Modifier.heightIn(max = SHEET.dp), anotherArrived) }
+            }
         }
         controller.get().setContentView(view)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
@@ -318,6 +320,7 @@ class SignRequestSheetTest {
         val end = SignEnd.NotEnoughCredits(OFFER, SendBalance.CORE)
         val drawn = draw(SignRequestUIState(end = end), actions)
         assertTrue(drawn.has("Your identity needs 0.49 DASH more"))
+        assertTrue(drawn.has("1.14 DASH available") && drawn.has("0.5 DASH available"))
         assertEquals(listOf(true, false), drawn.choices.map { it.config[SemanticsProperties.Selected] })
         assertTrue(drawn.has(string(R.string.dashpay_sign_top_up_send)))
         drawn.choices.last().config[SemanticsActions.OnClick].action!!()
@@ -330,22 +333,19 @@ class SignRequestSheetTest {
     }
 
     @Test
-    fun `approving says when it also tops up, and waits for the whole request to be read`() {
-        fun approve(review: SignReviewState, label: Int) =
-            SemanticsProperties.Disabled !in
-                draw(SignRequestUIState(review = review)).button(string(label)).config
+    fun `approving waits for the whole request to be read, and for a balance that can pay`() {
+        fun canApprove(review: SignReviewState) = SemanticsProperties.Disabled !in
+            draw(SignRequestUIState(review = review)).button(string(R.string.dash_connect_approve)).config
         val short = review().copy(topUp = OFFER, source = SendBalance.CORE)
-        assertTrue(approve(short, R.string.dashpay_sign_top_up_approve))
-        assertFalse(approve(short.copy(isSeen = false), R.string.dashpay_sign_top_up_approve))
-        assertTrue(approve(review(), R.string.dash_connect_approve))
-        val broke = short.copy(topUp = OFFER.copy(sources = emptyList()), source = null)
-        assertFalse(approve(broke, R.string.dash_connect_approve))
+        assertTrue(canApprove(review()) && canApprove(short))
+        assertFalse(canApprove(short.copy(isSeen = false)))
+        assertFalse(canApprove(short.copy(topUp = OFFER.copy(sources = emptyList()), source = null)))
     }
 
     @Test
     fun `a top-up is said to stay only when the request did not use it`() {
-        val text = string(R.string.dashpay_sign_topped_up, "0.4906")
-        val saysSo = ends.filter { draw(SignRequestUIState(end = it, toppedUp = OFFER.amount)).has(text) }
+        val text = string(R.string.dashpay_sign_topped_up)
+        val saysSo = ends.filter { draw(SignRequestUIState(end = it, isToppedUp = true)).has(text) }
         assertTrue(SignEnd.Stale in saysSo && SignEnd.Expired in saysSo)
         assertFalse(SignEnd.Confirmed in saysSo || SignEnd.AlreadyDone in saysSo || SignEnd.Pending in saysSo)
     }
@@ -404,7 +404,11 @@ class SignRequestSheetTest {
     private companion object {
         /** What the dialog leaves of the 640 dp for the sheet. */
         const val SHEET = 560
-        val OFFER = TopUpOffer(Dash(49_000_000), Dash(49_060_000), listOf(SendBalance.CORE, SendBalance.SHIELDED))
+        val OFFER = TopUpOffer(
+            Dash(49_000_000),
+            Dash(49_060_000),
+            listOf(TopUpSource(SendBalance.CORE, Dash(114_000_000)), TopUpSource(SendBalance.SHIELDED, Dash(50_000_000)))
+        )
         val KEY = KeyDetails(
             9, KeyPurpose.AUTHENTICATION, SecurityLevel.CRITICAL, KeyType.ECDSA_SECP256K1, "02".repeat(33), null,
             budgetCredits = null, expiresAt = null, readOnly = false

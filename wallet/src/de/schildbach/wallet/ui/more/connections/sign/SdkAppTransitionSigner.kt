@@ -151,7 +151,8 @@ class SdkAppTransitionSigner @Inject constructor(
     private suspend fun wallet(): Triple<PlatformWalletManager, Long, String> {
         val manager = service.startedWalletManager()
         // One app wallet; more than one entry is a leftover of a reset wallet.
-        val (walletId, wallet) = checkNotNull(manager.wallets.value.entries.singleOrNull()) { "No single bound SDK wallet" }
+        val (walletId, wallet) =
+            checkNotNull(manager.wallets.value.entries.singleOrNull()) { "No single bound SDK wallet" }
         return Triple(manager, wallet.handle, walletId)
     }
 

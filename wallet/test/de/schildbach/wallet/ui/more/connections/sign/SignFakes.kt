@@ -212,7 +212,7 @@ internal class FakeTopUp(private val wallet: FakeWallet) : SignTopUp {
     val paid = mutableListOf<Pair<SendBalance, Dash>>()
 
     override suspend fun offer(cost: SignCost, balance: BigInteger) =
-        topUpAmounts(cost, balance)?.let { (shortfall, amount) -> TopUpOffer(shortfall, amount, sources) }
+        topUpAmounts(cost, balance)?.let { (shortfall, amount) -> TopUpOffer(shortfall, amount, sources.map { TopUpSource(it, Dash(100_000_000)) }) }
 
     override suspend fun pay(
         walletId: String,

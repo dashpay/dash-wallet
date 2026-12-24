@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
@@ -102,6 +103,7 @@ class SdkDashPayKeyProvisioningTest {
         coEvery { addIdentityKeys(walletIdHex, identityId, any()) } just Runs
         coEvery { boundWalletIdOrNull() } returns walletIdHex
         coEvery { heldIdentityIds(walletIdHex) } returns listOf(identityId)
+        coEvery { makeKeysSignable(walletIdHex, identityId) } just Runs
         coEvery { refreshIdentity(walletIdHex, identityId) } just Runs
         coEvery { balanceCredits(identityId) } returns 1_000_000_000L
     }
@@ -224,7 +226,7 @@ class SdkDashPayKeyProvisioningTest {
         assertEquals(pair, missing(legacyLayout))
         val old = legacyLayout.filter { it.keyId in setOf(0, 2) }
         assertEquals(OwnKeyRole.entries, missing(old))
-        assertEquals("a key of another wallet", listOf(OwnKeyRole.CRITICAL) + pair, missing(legacyLayout, setOf(0, 2, 3)))
+        assertEquals(listOf(OwnKeyRole.CRITICAL) + pair, missing(legacyLayout, own = setOf(0, 2, 3)))
         val limited = legacyLayout.map { if (it.keyId == 1) it.copy(isLimited = true) else it }
         assertEquals("a session key", listOf(OwnKeyRole.CRITICAL) + pair, missing(limited))
         val disabled = legacyLayout.map { if (it.keyId == 3) it.copy(disabled = true) else it }
@@ -251,13 +253,19 @@ class SdkDashPayKeyProvisioningTest {
         assertTrue(signing.all { it.securityLevel == SecurityLevel.CRITICAL && it.contractBounds == null })
         coVerify(exactly = 4) { source.storeIdentityPrivateKey(any(), any(), any()) }
         coVerify(exactly = 1) { source.refreshIdentity(walletIdHex, identityId) }
+        coVerifyOrder {
+            source.makeKeysSignable(walletIdHex, identityId)
+            source.addIdentityKeys(walletIdHex, identityId, any())
+        }
     }
 
     @Test
     fun `nothing is added without enough credits, the MASTER key or a missing key`() = runTest {
         val poor = source(legacyLayout).also { coEvery { it.balanceCredits(identityId) } returns 13_999_999L }
         val unknown = source(legacyLayout).also { coEvery { it.balanceCredits(identityId) } returns null }
-        val foreign = source(legacyLayout.map { if (it.keyId == 0) it.copy(publicKeyData = ByteArray(33) { 0x7F }) else it })
+        val foreign = source(
+            legacyLayout.map { if (it.keyId == 0) it.copy(publicKeyData = ByteArray(33) { 0x7F }) else it }
+        )
         for (source in listOf(poor, unknown, foreign)) {
             assertTrue(provisioning(source).addMissingKeys(identityId) is SdkWriteResult.NotBroadcast)
         }
@@ -311,6 +319,27 @@ class SdkDashPayKeyProvisioningTest {
         other.requestAll()
         runCurrent()
         coVerify(exactly = 2) { source.addIdentityKeys(any(), any(), any()) }
+    }
+
+    @Test
+    fun `giving up on contact requests that sent nothing does not stop the sync from adding keys`() = runTest {
+        val source = source(legacyLayout)
+        val keys = SdkDashPayKeyProvisioning(source, backgroundScope)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        coEvery { source.identityKeySnapshot(identityId) } returns null
+        while (keys.requestProvisioning(walletIdHex, identityId)) runCurrent()
+        coEvery { source.identityKeySnapshot(identityId) } returns snapshot(legacyLayout)
+        keys.requestAll()
+        runCurrent()
+        coVerify(exactly = 1) { source.addIdentityKeys(any(), any(), any()) }
+    }
+
+    @Test
+    fun `an SDK that cannot start does not fail the sync`() = runTest {
+        val source = source(legacyLayout)
+        coEvery { source.boundWalletIdOrNull() } throws IllegalStateException("no manager")
+        SdkDashPayKeyProvisioning(source, backgroundScope).requestAll()
+        coVerify(exactly = 0) { source.refreshIdentity(any(), any()) }
     }
 
     private fun assertPair(rows: List<IdentityPubkey>, firstKeyId: Int) {

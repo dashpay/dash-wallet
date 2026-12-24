@@ -141,6 +141,8 @@ data class SignReviewState(
 /** What the user authenticates for: the amount counts as a payment's does, and a risk always needs the PIN. */
 data class SignApproval(val amount: Dash, val needsPin: Boolean)
 
+private fun TopUpOffer?.offers(source: SendBalance): Boolean = this?.sources.orEmpty().any { it.balance == source }
+
 private fun SignSummary.approval(topUp: TopUpOffer?): SignApproval {
     val toppedUp = topUp?.let { creditsOf(it.amount) } ?: BigInteger.ZERO
     return SignApproval(Dash(ceilToDuffs(cost.spent + toppedUp)), isRisky)
@@ -162,8 +164,8 @@ data class SignRequestUIState(
     /** Set once the request is over or refused. */
     val end: SignEnd? = null,
     val note: SignNote? = null,
-    /** What was paid in for this request; it stays on the identity whatever becomes of the request. */
-    val toppedUp: Dash? = null,
+    /** Credits were paid in for this request; they stay on the identity whatever becomes of the request. */
+    val isToppedUp: Boolean = false,
     /** A stored request is being sent or looked up again. */
     val isResuming: Boolean = false,
     /** Host of the return link; null for a scanned request or one without a link. */
@@ -247,8 +249,20 @@ class SignRequestViewModel @Inject constructor(
         val scope = wallet.scope()
         // A sheet closed meanwhile left it running.
         processor.running(scope, request.transition)?.let { running ->
-            resuming { finish(endFor(running.await())) }
-            return
+            wasApproved = true
+            val outcome = resuming {
+                try {
+                    running.await()
+                } catch (e: TopUpNotSentException) {
+                    null
+                }
+            }
+            if (outcome != null) {
+                finish(endFor(outcome))
+                return
+            }
+            // Nothing was paid or signed, so the request is there to approve again.
+            wasApproved = false
         }
         // Before the expiry, which never blocks bytes that are already signed.
         processor.find(scope, request.transition)?.let { record ->
@@ -289,7 +303,10 @@ class SignRequestViewModel @Inject constructor(
         watchExpiry(request)
     }
 
-    private suspend fun reviewState(request: SignRequest, reviewed: TransitionReview): SignReviewState = coroutineScope {
+    private suspend fun reviewState(
+        request: SignRequest,
+        reviewed: TransitionReview
+    ): SignReviewState = coroutineScope {
         val summary = describe(reviewed.transition, reviewed.namedKeys)
         val username = async { wallet.username(reviewed.identityId) }
         val people = async { wallet.people(summary.recipientIds) }
@@ -307,7 +324,7 @@ class SignRequestViewModel @Inject constructor(
             claimedHost = request.returnLink?.host,
             people = people.await(),
             topUp = topUp.await(),
-            source = topUp.await()?.sources?.firstOrNull()
+            source = topUp.await()?.sources?.firstOrNull()?.balance
         )
     }
 
@@ -333,9 +350,9 @@ class SignRequestViewModel @Inject constructor(
         val end = state.end
         when {
             state.isWorking -> state
-            end is SignEnd.NotEnoughCredits && source in end.topUp?.sources.orEmpty() ->
+            end is SignEnd.NotEnoughCredits && end.topUp.offers(source) ->
                 state.copy(end = end.copy(source = source))
-            source in state.review?.topUp?.sources.orEmpty() ->
+            state.review?.topUp.offers(source) ->
                 state.copy(review = state.review?.copy(source = source))
             else -> state
         }
@@ -392,7 +409,13 @@ class SignRequestViewModel @Inject constructor(
             suspend {
                 requireUnchanged()
                 requireUnlocked()
-                pay(reviewed.walletId, reviewed.identityId, checkNotNull(shown.source), offer.amount, shown.summary.cost.total)
+                pay(
+                    reviewed.walletId,
+                    reviewed.identityId,
+                    checkNotNull(shown.source),
+                    offer.amount,
+                    shown.summary.cost.total
+                )
                 isToppedUp = true
                 _uiState.update { it.copy(step = SignStep.SIGNING) }
             }
@@ -445,9 +468,15 @@ class SignRequestViewModel @Inject constructor(
         check(SignNote.CHANGED)
     }
 
-    private suspend fun pay(walletId: String, identityId: String, source: SendBalance, amount: Dash, needed: BigInteger) {
+    private suspend fun pay(
+        walletId: String,
+        identityId: String,
+        source: SendBalance,
+        amount: Dash,
+        needed: BigInteger
+    ) {
         when (topUps.pay(walletId, identityId, source, amount, needed)) {
-            TopUpResult.ARRIVED -> _uiState.update { it.copy(toppedUp = amount) }
+            TopUpResult.ARRIVED -> _uiState.update { it.copy(isToppedUp = true) }
             TopUpResult.NOT_NEEDED -> Unit
             TopUpResult.NOT_SENT -> throw TopUpNotSentException()
             TopUpResult.UNKNOWN -> throw RefusedException(SignEnd.TopUpUnknown)
@@ -543,9 +572,9 @@ class SignRequestViewModel @Inject constructor(
         }
     }
 
-    private suspend fun resuming(block: suspend () -> Unit) {
+    private suspend fun <T> resuming(block: suspend () -> T): T {
         _uiState.update { it.copy(isResuming = true) }
-        try {
+        return try {
             block()
         } finally {
             _uiState.update { it.copy(isResuming = false) }
@@ -592,7 +621,7 @@ class SignRequestViewModel @Inject constructor(
         val balance = wallet.balance(record.identityId) ?: return end
         val summary = summaryOrNull() ?: return end
         val offer = topUps.offer(summary.cost, balance) ?: return end
-        return SignEnd.NotEnoughCredits(offer, offer.sources.firstOrNull(), summary.approval(offer))
+        return SignEnd.NotEnoughCredits(offer, offer.sources.firstOrNull()?.balance, summary.approval(offer))
     }
 
     private fun requireNetwork(request: SignRequest) {

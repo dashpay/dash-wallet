@@ -230,6 +230,9 @@ internal interface DashPayKeyProvisionSource {
 
     suspend fun heldIdentityIds(walletIdHex: String): List<ByteArray>
 
+    /** Stores the private keys of [identityId] that this wallet derives and the signer does not have yet. */
+    suspend fun makeKeysSignable(walletIdHex: String, identityId: ByteArray)
+
     /** The identity's credits, or null when unknown. */
     suspend fun balanceCredits(identityId: ByteArray): Long?
 }
@@ -317,6 +320,10 @@ internal class DashSdkDashPayKeyProvisionSource(
         manager().identityUpdates.refreshIdentity(wallet(walletIdHex).handle, identityId)
 
     override suspend fun heldIdentityIds(walletIdHex: String): List<ByteArray> = service.heldIdentityIds(walletIdHex)
+
+    override suspend fun makeKeysSignable(walletIdHex: String, identityId: ByteArray) {
+        service.ensureIdentityKeysSignable(walletIdHex, identityId)
+    }
 
     override suspend fun balanceCredits(identityId: ByteArray): Long? =
         fetchIdentityCreditBalance(service, org.bitcoinj.core.Base58.encode(identityId))
@@ -442,8 +449,8 @@ class SdkDashPayKeyProvisioning internal constructor(
         /** [count] retryable failures so far. */
         data class Retryable(val count: Int) : Memo()
 
-        /** Terminal for this process (ambiguous outcome or attempts exhausted). */
-        data class Blocked(val reason: String) : Memo()
+        /** Terminal for this process: attempts exhausted, or an update that [mayHaveLanded]. */
+        data class Blocked(val reason: String, val mayHaveLanded: Boolean = false) : Memo()
     }
 
     private val lock = Mutex()
@@ -496,15 +503,22 @@ class SdkDashPayKeyProvisioning internal constructor(
         request(org.bitcoinj.core.Base58.decode(identityIdBase58))
 
     override suspend fun requestAll() {
-        val walletIdHex = source.boundWalletIdOrNull() ?: return
-        source.heldIdentityIds(walletIdHex).forEach { request(it) }
+        val identities = try {
+            source.boundWalletIdOrNull()?.let { source.heldIdentityIds(it) }.orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("the wallet's identities are not known yet: {}", e.javaClass.simpleName)
+            return
+        }
+        identities.forEach { request(it) }
     }
 
     private suspend fun request(identityId: ByteArray) {
         launchOnce(
             identityId,
             // An update of the other kind that may have landed blocks this one too: both use the next key id.
-            isDone = { it in completeKeys || outcomes[it] is Memo.Blocked },
+            isDone = { it in completeKeys || (outcomes[it] as? Memo.Blocked)?.mayHaveLanded == true },
             run = { addMissingKeys(identityId) },
             record = { key, result ->
                 // A failure that sent nothing is tried again on the next sync.
@@ -543,6 +557,8 @@ class SdkDashPayKeyProvisioning internal constructor(
         if (credits == null || credits < roles.size * ADDED_KEY_COST_CREDITS) {
             return notBroadcast(idHex, "not enough credits for ${roles.size} key(s)", null)
         }
+        // The MASTER key of an identity the app never used is known but not stored for signing.
+        source.makeKeysSignable(walletIdHex, identityId)
         val firstKeyId = snapshot.keys.maxOf { it.keyId } + 1
         val pairs = ArrayList<Pair<ByteArray, ByteArray>>(roles.size)
         try {
@@ -631,7 +647,7 @@ class SdkDashPayKeyProvisioning internal constructor(
             outcomes[key] = when (result) {
                 is SdkWriteResult.Broadcast -> Memo.Satisfied
                 is SdkWriteResult.Ambiguous ->
-                    Memo.Blocked("outcome unconfirmed — never re-submitted this process")
+                    Memo.Blocked("outcome unconfirmed — never re-submitted this process", mayHaveLanded = true)
                 is SdkWriteResult.NotBroadcast -> {
                     val attempts = ((outcomes[key] as? Memo.Retryable)?.count ?: 0) + 1
                     if (attempts >= MAX_ATTEMPTS) {

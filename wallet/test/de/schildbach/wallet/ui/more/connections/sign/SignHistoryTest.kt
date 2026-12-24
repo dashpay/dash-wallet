@@ -32,6 +32,7 @@ import io.mockk.unmockkAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Base58
+import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
@@ -99,7 +100,7 @@ class SignHistoryTest {
         rows = rows,
         refreshBus = mockk(relaxed = true),
         exchangeRates = mockk { coEvery { getExchangeRateForCurrency(any()) } returns null },
-        walletUIConfig = mockk { coEvery { getPreservingErrors(any<androidx.datastore.preferences.core.Preferences.Key<String>>()) } returns "USD" },
+        walletUIConfig = mockk { coEvery { getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY) } returns "USD" },
         ownWithdrawals = withdrawals,
         wallet = wallet,
         profiles = mockk { coEvery { loadByUserId(any()) } returns profile },

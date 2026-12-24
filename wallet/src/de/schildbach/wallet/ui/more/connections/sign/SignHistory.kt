@@ -64,7 +64,10 @@ private const val ROUTE_TOP_UP = "topup"
 private const val ROUTE_CORE = "core"
 private const val ROUTE_OTHER = "other"
 
-/** `signed:<route>:<id>:<index>:<recipient>`: the recipient is part of the id, which keeps the detail sheet complete. */
+/**
+ * `signed:<route>:<id>:<index>:<recipient>`: the recipient is part of the id, which keeps the detail sheet
+ * complete.
+ */
 fun isSignedRowId(rowId: String): Boolean = rowId.startsWith(ROW_PREFIX)
 
 /** Where the credits of one row went. */
@@ -256,7 +259,8 @@ class HomeSignHistory @Inject constructor(
 /** The effects that move credits to someone or somewhere; fees, purchases and votes have no row yet. */
 internal fun moneyEffects(transition: ParsedStateTransition): List<SignEffect> = try {
     describe(transition).effects.filter {
-        it is SignEffect.CreditTransfer || it is SignEffect.ToAddress || it is SignEffect.Withdrawal && it.address != null
+        it is SignEffect.CreditTransfer || it is SignEffect.ToAddress ||
+            it is SignEffect.Withdrawal && it.address != null
     }
 } catch (e: IncompleteDescriptionException) {
     // Only a request that disables keys is described with more than its own bytes.

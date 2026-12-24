@@ -28,8 +28,8 @@ enum class SignRisk(val level: SignRiskLevel) {
     ADDS_UNLIMITED_KEY(SignRiskLevel.CRITICAL),
     DISABLES_MASTER_KEY(SignRiskLevel.HIGH),
     SHIELDS_TO_UNKNOWN(SignRiskLevel.HIGH),
-    GIVES_AWAY_USERNAME(SignRiskLevel.HIGH),
-    GIVES_AWAY_DOCUMENT(SignRiskLevel.HIGH),
+    GIVES_AWAY(SignRiskLevel.HIGH),
+    PUTS_UP_FOR_SALE(SignRiskLevel.HIGH),
     ISSUES_TOKENS(SignRiskLevel.HIGH),
     UPDATES_CONTRACT(SignRiskLevel.HIGH),
 
@@ -118,10 +118,6 @@ private val SignEffect.spentCredits: BigInteger
 
 internal const val DOCUMENT_PURCHASE = "Purchase"
 
-/** Names an owner can give away or put up for sale: usernames are `domain` documents of the DPNS contract. */
-private const val DPNS_CONTRACT = "GWRSAVFMjXx8HpQFaNJMqBV7MBgMK4br5UESsB4S31Ec"
-private const val DPNS_DOMAIN = "domain"
-
 internal fun riskOf(effect: SignEffect): SignRisk? = when (effect) {
     is SignEffect.KeyAdded -> when {
         effect.key.isMaster -> SignRisk.ADDS_MASTER_KEY
@@ -132,12 +128,8 @@ internal fun riskOf(effect: SignEffect): SignRisk? = when (effect) {
     is SignEffect.Shield -> SignRisk.SHIELDS_TO_UNKNOWN
     is SignEffect.Contract -> SignRisk.UPDATES_CONTRACT.takeIf { !effect.isNew }
     is SignEffect.Document -> when (effect.action) {
-        "Transfer", "UpdatePrice" ->
-            if (effect.contractId == DPNS_CONTRACT && effect.documentType == DPNS_DOMAIN) {
-                SignRisk.GIVES_AWAY_USERNAME
-            } else {
-                SignRisk.GIVES_AWAY_DOCUMENT
-            }
+        "Transfer" -> SignRisk.GIVES_AWAY
+        "UpdatePrice" -> SignRisk.PUTS_UP_FOR_SALE
         "Create", "Replace", "Delete", "IndexOnlyDelete", "Erase", DOCUMENT_PURCHASE -> null
         else -> SignRisk.UNKNOWN_ACTION
     }

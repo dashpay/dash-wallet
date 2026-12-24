@@ -194,7 +194,11 @@ class SdkAppTransitionSignerTest {
             coVerify(exactly = 0) { keyChanges.onKeysChanged(any()) }
 
             every { StateTransitionParser.parse(SIGNED_BYTES) } returns
-                ownedBy(owner, "IdentityUpdate", ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0)))
+                ownedBy(
+                    owner,
+                    "IdentityUpdate",
+                    ParsedStateTransitionKind.IdentityUpdate(owner, emptyList(), listOf(0))
+                )
             coEvery { updates.refreshIdentity(handle, owner) } returns Unit andThenThrows
                 IOException() andThenThrows CancellationException()
             repeat(3) { assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false)) }

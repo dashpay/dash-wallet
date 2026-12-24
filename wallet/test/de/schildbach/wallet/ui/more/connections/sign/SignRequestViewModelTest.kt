@@ -85,7 +85,8 @@ class SignRequestViewModelTest {
     }
 
     /** The app's one processor, which outlives every screen. */
-    private val processor = SignRequestProcessor(signer, store, history, analytics.sign, CoroutineScope(dispatcher + SupervisorJob()))
+    private val processor =
+        SignRequestProcessor(signer, store, history, analytics.sign, CoroutineScope(dispatcher + SupervisorJob()))
 
     private fun viewModel(uri: String = link, openedFromUrl: Boolean = true) = SignRequestViewModel(
         SavedStateHandle(
@@ -358,7 +359,7 @@ class SignRequestViewModelTest {
         runCurrent()
         assertEquals(SignEnd.Confirmed, viewModel.state.end)
         assertEquals(listOf(SendBalance.SHIELDED to offer.amount), topUps.paid)
-        assertEquals(offer.amount, viewModel.state.toppedUp)
+        assertTrue(viewModel.state.isToppedUp)
         assertEquals(1, signer.signedWith.size)
     }
 
@@ -402,6 +403,27 @@ class SignRequestViewModelTest {
     }
 
     @Test
+    fun `a sheet reopened during a top-up that is not paid offers the request again`() = test {
+        wallet.balance = lowBalance
+        topUps.result = TopUpResult.NOT_SENT
+        val payment = CompletableDeferred<Unit>()
+        topUps.onPay = { payment.await() }
+        val closed = reviewing()
+        closed.approve { true }
+        runCurrent()
+        closed.dismiss()
+        val reopened = viewModel()
+        assertNull(ended(reopened))
+        assertTrue(reopened.state.isResuming)
+        payment.complete(Unit)
+        runCurrent()
+        assertNotNull(reopened.state.review)
+        assertNull(reopened.state.end)
+        assertFalse(analytics.events.any { it.startsWith("refused") })
+        reopened.dismiss()
+    }
+
+    @Test
     fun `nothing is signed while the credits have not arrived, and trying again does not pay twice`() = test {
         wallet.balance = lowBalance
         topUps.result = TopUpResult.UNKNOWN
@@ -434,7 +456,7 @@ class SignRequestViewModelTest {
         expired.approve { true }
         runCurrent()
         assertEquals(SignEnd.Expired, expired.state.end)
-        assertEquals("the credits stay on the identity", expired.state.review!!.topUp!!.amount, expired.state.toppedUp)
+        assertTrue("the credits stay on the identity", expired.state.isToppedUp)
         assertEquals(1, signer.signedWith.size)
     }
 
@@ -520,7 +542,7 @@ class SignRequestViewModelTest {
         viewModel.approve { true }
         runCurrent()
         assertEquals(SignEnd.Confirmed, viewModel.state.end)
-        assertNull(viewModel.state.toppedUp)
+        assertFalse(viewModel.state.isToppedUp)
     }
 
     @Test

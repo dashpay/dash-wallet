@@ -62,10 +62,10 @@ import androidx.compose.ui.unit.dp
 import de.schildbach.wallet.service.platform.sdk.SendBalance
 import de.schildbach.wallet.ui.compose_views.truncateMiddle
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectNetwork
+import de.schildbach.wallet.ui.more.connections.protocol.SignOrigin
 import de.schildbach.wallet.ui.more.connections.protocol.SignStatus
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.flow.first
-import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
@@ -176,11 +176,9 @@ private fun ColumnScope.ReviewContent(state: SignRequestUIState, review: SignRev
                     color = colors.textPrimary,
                     modifier = Modifier.fillMaxWidth().semantics { heading() }
                 )
-                Text(
-                    stringResource(R.string.dashpay_sign_subtitle),
-                    style = MyTheme.Typography.BodyMedium,
-                    color = colors.textSecondary
-                )
+                for (line in listOf(stringResource(R.string.dashpay_sign_subtitle), originText(review))) {
+                    Text(line, style = MyTheme.Typography.BodyMedium, color = colors.textSecondary)
+                }
             }
         }
         if (summary.isRisky) {
@@ -213,8 +211,7 @@ private fun ColumnScope.ReviewContent(state: SignRequestUIState, review: SignRev
     // One line that is always there, so nothing moves when what it says changes.
     Text(
         when (state.step) {
-            SignStep.TOPPING_UP ->
-                stringResource(R.string.dashpay_sign_topping_up, review.topUp?.let { dash(it.amount) }.orEmpty())
+            SignStep.TOPPING_UP -> stringResource(R.string.dashpay_sign_topping_up)
             SignStep.SIGNING -> stringResource(R.string.dashpay_sign_signing)
             SignStep.SENDING -> stringResource(R.string.dashpay_sign_sending)
             SignStep.REVIEW -> if (review.isSeen) {
@@ -231,13 +228,7 @@ private fun ColumnScope.ReviewContent(state: SignRequestUIState, review: SignRev
     )
     SheetButtonGroup(
         primaryButton = SheetButton(
-            text = stringResource(
-                if (review.topUp?.sources.isNullOrEmpty()) {
-                    R.string.dash_connect_approve
-                } else {
-                    R.string.dashpay_sign_top_up_approve
-                }
-            ),
+            text = stringResource(R.string.dash_connect_approve),
             style = Style.FilledBlue,
             isEnabled = !working && review.canApprove,
             isLoading = working,
@@ -252,6 +243,20 @@ private fun ColumnScope.ReviewContent(state: SignRequestUIState, review: SignRev
         verticalPadding = 12.dp,
         growsWithText = true
     )
+}
+
+/** How the request came and where it leads, before anything else it says. */
+@Composable
+private fun originText(review: SignReviewState): String {
+    val isLink = review.origin == SignOrigin.LINK
+    return if (review.claimedHost == null) {
+        stringResource(if (isLink) R.string.dashpay_sign_origin_link else R.string.dashpay_sign_origin_scan)
+    } else {
+        stringResource(
+            if (isLink) R.string.dashpay_sign_origin_link_host else R.string.dashpay_sign_origin_scan_host,
+            review.claimedHost
+        )
+    }
 }
 
 @Composable
@@ -438,7 +443,7 @@ private fun EndContent(
     val returnHost = state.returnHost.takeIf { end.status != null }
     val lowBalance = end as? SignEnd.NotEnoughCredits
     // A request that went through has used what was paid in for it, and a pending one may have.
-    val unusedTopUp = state.toppedUp.takeIf { end.status != SignStatus.OK && end.status != SignStatus.PENDING }
+    val keepsTopUp = state.isToppedUp && end.status != SignStatus.OK && end.status != SignStatus.PENDING
     // A long website name in large text must not push the buttons off the screen or hide the message.
     val maxButtonsHeight = maxHeight * MAX_BUTTONS_SHARE
     val text = endText(end)
@@ -454,7 +459,7 @@ private fun EndContent(
         ) {
             when {
                 end is SignEnd.WrongIdentity -> WrongIdentityText(end, returnHost)
-                text != null -> CenteredText(text, unusedTopUp, warnsOfReturn = returnHost != null)
+                text != null -> CenteredText(text, keepsTopUp, warnsOfReturn = returnHost != null)
             }
             lowBalance?.topUp?.let { offer ->
                 Box(Modifier.padding(bottom = 12.dp)) {
@@ -513,7 +518,7 @@ private fun EndContent(
 }
 
 @Composable
-private fun CenteredText(text: EndText, toppedUp: Dash?, warnsOfReturn: Boolean) = Column(
+private fun CenteredText(text: EndText, saysToppedUp: Boolean, warnsOfReturn: Boolean) = Column(
     Modifier.fillMaxWidth().padding(top = 40.dp, bottom = 20.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -533,9 +538,9 @@ private fun CenteredText(text: EndText, toppedUp: Dash?, warnsOfReturn: Boolean)
         color = colors.textSecondary,
         textAlign = TextAlign.Center
     )
-    toppedUp?.let {
+    if (saysToppedUp) {
         Text(
-            stringResource(R.string.dashpay_sign_topped_up, dash(it)),
+            stringResource(R.string.dashpay_sign_topped_up),
             style = MyTheme.Typography.BodyMedium,
             color = colors.textSecondary,
             textAlign = TextAlign.Center

@@ -43,8 +43,10 @@ data class TopUpOffer(
     /** What is paid in: the shortfall and a little more, because the fee is an estimate. */
     val amount: Dash,
     /** Only balances that can pay all of [amount] and their own fee, in the order they are offered. */
-    val sources: List<SendBalance>
+    val sources: List<TopUpSource>
 )
+
+class TopUpSource(val balance: SendBalance, val available: Dash)
 
 enum class TopUpResult {
     /** The credits are on the identity. */
@@ -110,24 +112,22 @@ class WalletSignTopUp @Inject constructor(
     override suspend fun offer(cost: SignCost, balance: BigInteger): TopUpOffer? {
         val (shortfall, amount) = topUpAmounts(cost, balance) ?: return null
         val sources = coroutineScope {
-            SOURCES.map { source -> async { source.takeIf { canPay(it, amount) } } }.awaitAll().filterNotNull()
+            SOURCES.map { async { sourceOrNull(it, amount) } }.awaitAll().filterNotNull()
         }
         return TopUpOffer(shortfall, amount, sources)
     }
 
     /** A balance or fee that is not known is not offered: the user could not count on it. */
-    private suspend fun canPay(source: SendBalance, amount: Dash): Boolean {
-        val most = withTimeoutOrNull(BALANCE_TIMEOUT_MS) {
-            if (source == SendBalance.CORE) {
-                val fee = sends.estimateFee(SendBalance.CORE, SendBalance.IDENTITY)?.fee
-                val balance = sends.observeBalance(SendBalance.CORE).first { it != null }
-                if (fee == null || balance == null) null else balance - fee
+    private suspend fun sourceOrNull(source: SendBalance, amount: Dash): TopUpSource? =
+        withTimeoutOrNull(BALANCE_TIMEOUT_MS) {
+            val balance = sends.observeBalance(source).first { it != null } ?: return@withTimeoutOrNull null
+            val most = if (source == SendBalance.CORE) {
+                sends.estimateFee(SendBalance.CORE, SendBalance.IDENTITY)?.let { balance - it.fee }
             } else {
                 sends.maxSendable(source, SendBalance.IDENTITY)
             }
+            TopUpSource(source, balance).takeIf { most != null && !most.isLessThan(amount) }
         }
-        return most != null && !most.isLessThan(amount)
-    }
 
     override suspend fun pay(
         walletId: String,
@@ -142,7 +142,7 @@ class WalletSignTopUp @Inject constructor(
         if (result == ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)) {
             // An earlier top-up was finished instead of this one. Whether it is enough shows only once its
             // credits are there; until then another one could pay twice.
-            val now = (if (before == null) null else awaitBalance(identityId) { it > before }) ?: return TopUpResult.UNKNOWN
+            val now = before?.let { awaitBalance(identityId) { it > before } } ?: return TopUpResult.UNKNOWN
             if (now >= needed) return TopUpResult.NOT_NEEDED
             result = send(walletId, identityId, source, amount)
         }

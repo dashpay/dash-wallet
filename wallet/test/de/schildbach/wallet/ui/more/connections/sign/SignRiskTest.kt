@@ -36,8 +36,7 @@ class SignRiskTest {
         expiresAt: Long? = null
     ) = KeyDetails(5, purpose, level, KeyType.ECDSA_SECP256K1, "", bounds, budget, expiresAt, false)
 
-    private fun document(action: String, contract: String = OTHER_IDENTITY, type: String = "domain") =
-        SignEffect.Document(action, type, "", contract, null, null)
+    private fun document(action: String) = SignEffect.Document(action, "domain", "", "", null, null)
 
     private fun token(action: String) = SignEffect.Token(action, "", "", null, null, null)
 
@@ -67,9 +66,8 @@ class SignRiskTest {
 
     @Test
     fun `giving something away and issuing tokens are high`() {
-        val dpns = "GWRSAVFMjXx8HpQFaNJMqBV7MBgMK4br5UESsB4S31Ec"
-        assertRisk(SignRisk.GIVES_AWAY_USERNAME, document("Transfer", dpns), document("UpdatePrice", dpns))
-        assertRisk(SignRisk.GIVES_AWAY_DOCUMENT, document("Transfer"), document("UpdatePrice", dpns, "preorder"))
+        assertRisk(SignRisk.GIVES_AWAY, document("Transfer"))
+        assertRisk(SignRisk.PUTS_UP_FOR_SALE, document("UpdatePrice"))
         assertRisk(
             SignRisk.ISSUES_TOKENS,
             token("Mint"), token("Burn"), token("Freeze"), token("Unfreeze"), token("DestroyFrozenFunds"),
@@ -102,7 +100,8 @@ class SignRiskTest {
     @Test
     fun `what a request spends is its amounts, not what it asks for or limits`() {
         fun spent(vararg effects: SignEffect) = signCost(effects.toList(), 100, 0).spent.toLong()
-        assertEquals(30L, spent(SignEffect.CreditTransfer(ten, ""), SignEffect.ToAddress(ten, ""), SignEffect.Shield(ten)))
+        val moves = arrayOf(SignEffect.CreditTransfer(ten, ""), SignEffect.ToAddress(ten, ""), SignEffect.Shield(ten))
+        assertEquals(30L, spent(*moves))
         assertEquals(10L, spent(document("Purchase").copy(credits = ten)))
         assertEquals("an asking price", 0L, spent(document("UpdatePrice").copy(credits = ten)))
         assertEquals("a contested name", 10L, spent(document("Create").copy(votingCredits = ten)))

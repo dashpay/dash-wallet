@@ -44,7 +44,8 @@ class SignRequestProcessorTest {
     private val analytics = FakeAnalytics()
 
     /** A new processor over the same store, as after a restart. */
-    private fun TestScope.processor() = SignRequestProcessor(signer, store, history, analytics.sign, backgroundScopeOf(this))
+    private fun TestScope.processor() =
+        SignRequestProcessor(signer, store, history, analytics.sign, backgroundScopeOf(this))
 
     private fun backgroundScopeOf(scope: TestScope) =
         kotlinx.coroutines.CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob())

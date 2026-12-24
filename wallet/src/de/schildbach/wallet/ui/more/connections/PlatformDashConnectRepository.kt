@@ -57,7 +57,9 @@ class PlatformDashConnectRepository internal constructor(
     internal fun observeConnections(now: () -> Long): Flow<List<DAppConnection>> = combine(
         config.observeGrants(), config.observeConnections(), identityRepository.blockchainIdentityFlow,
         config.observeChangedIdentities()
-    ) { records, legacy, _, changed -> Triple(records, legacy, changed) }.transformLatest { (records, legacy, changed) ->
+    ) { records, legacy, _, changed ->
+        Triple(records, legacy, changed)
+    }.transformLatest { (records, legacy, changed) ->
         // A record/identity update cancels the previous expiry schedule.
         while (true) {
             val currentTime = now()
@@ -82,7 +84,8 @@ class PlatformDashConnectRepository internal constructor(
             // judge its keys by Platform time, not the device clock.
             // A signed request can also disable a key or change its limits, which no grant records.
             val keysChanged = identityRepository.blockchainIdentity?.uniqueIdString in changed
-            val candidates = byApp.filterValues { expiredCandidate(it) || (keysChanged && savedExpiries(it).isNotEmpty()) }
+            val candidates =
+                byApp.filterValues { expiredCandidate(it) || (keysChanged && savedExpiries(it).isNotEmpty()) }
                 .mapValues { (_, grants) -> activeRecords(grants) }
             val platform = if (candidates.isNotEmpty()) session.platformAuthorization(scope, candidates) else null
             val verifiedExpiries = candidates.mapValues { (app, _) -> platform?.expiries?.get(app) }

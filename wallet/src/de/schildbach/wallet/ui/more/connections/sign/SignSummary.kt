@@ -167,7 +167,10 @@ class IncompleteDescriptionException : Exception("The decoded transition has fie
 
 internal const val ACTION_DIRECT_PURCHASE = "DirectPurchase"
 
-/** What [transition] does. [namedKeys] are the identity's own keys it disables or changes, which it names only by id. */
+/**
+ * What [transition] does. [namedKeys] are the identity's own keys it disables or changes, which it names
+ * only by id.
+ */
 internal fun describe(
     transition: ParsedStateTransition,
     namedKeys: List<IdentityPubkey> = emptyList(),

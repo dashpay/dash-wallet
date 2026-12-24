@@ -49,7 +49,7 @@ class SignTopUpTest {
     private val core = flowOf<Dash?>(Dash(1_000_000_000))
     private val sends = mockk<ExternalSendService> {
         coEvery { estimateFee(SendBalance.CORE, SendBalance.IDENTITY) } returns FeeEstimate(Dash(300), true)
-        every { observeBalance(SendBalance.CORE) } returns core
+        every { observeBalance(any()) } returns core
     }
     private var platformMax: Dash? = Dash(1_000_000_000)
     private var shieldedMax: suspend () -> Dash? = { Dash(1_000_000_000) }
@@ -70,6 +70,8 @@ class SignTopUpTest {
             left.removeAt(0)
         }
     }
+
+    private suspend fun offered() = topUp.offer(cost, balance)!!.sources.map { it.balance }
 
     private suspend fun pay(source: SendBalance = SendBalance.CORE) =
         topUp.pay(WALLET, OWNER, source, amount, needed)
@@ -99,14 +101,14 @@ class SignTopUpTest {
     fun `only balances that can pay all of it and their fee are offered`() = runTest {
         assertEquals(
             listOf(SendBalance.CORE, SendBalance.PLATFORM, SendBalance.SHIELDED),
-            topUp.offer(cost, balance)!!.sources
+            offered()
         )
         every { sends.observeBalance(SendBalance.CORE) } returns flowOf(null, amount)
         platformMax = Dash(amount.duffs - 1)
         shieldedMax = { amount }
-        assertEquals(listOf(SendBalance.SHIELDED), topUp.offer(cost, balance)!!.sources)
+        assertEquals(listOf(SendBalance.SHIELDED), offered())
         every { sends.observeBalance(SendBalance.CORE) } returns flowOf(Dash(amount.duffs + 300))
-        assertEquals(listOf(SendBalance.CORE, SendBalance.SHIELDED), topUp.offer(cost, balance)!!.sources)
+        assertEquals(listOf(SendBalance.CORE, SendBalance.SHIELDED), offered())
     }
 
     @Test
@@ -114,7 +116,7 @@ class SignTopUpTest {
         coEvery { sends.estimateFee(any(), any()) } returns null
         platformMax = null
         shieldedMax = { awaitCancellation() }
-        assertTrue(topUp.offer(cost, balance)!!.sources.isEmpty())
+        assertTrue(offered().isEmpty())
         assertNull("nothing is missing", topUp.offer(cost, cost.total))
     }
 
@@ -148,7 +150,7 @@ class SignTopUpTest {
     }
 
     @Test
-    fun `an earlier top-up that is finished first counts, and another is paid only once it proved too small`() = runTest {
+    fun `an earlier top-up counts, and another is paid only once that one proved too small`() = runTest {
         val earlier = ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)
         sending(earlier) { wallet.balance = needed }
         assertEquals(TopUpResult.NOT_NEEDED, pay())
