@@ -36,6 +36,33 @@ import javax.inject.Singleton
 // Both SDK voting queries return a single page without a continuation cursor.
 private const val RECOVERY_PAGE_LIMIT = 100
 
+/** The most vote polls one `votePollsByEndDate` request may ask for (the node refuses more). */
+private const val VOTE_POLL_PAGE_LIMIT = 100
+
+/**
+ * How many pages of open vote polls [SdkVotingQueries.openVotePollsOrNull] reads before it stops
+ * and reports the list incomplete. Far above what a voting period holds; it only keeps a node
+ * that never returns an empty page from holding the caller forever.
+ */
+private const val VOTE_POLL_MAX_PAGES = 50
+
+/**
+ * The vote polls that end at one moment: [timestamp] is the end date in milliseconds,
+ * [pollCount] counts every poll ending then, and [dpnsLabels] holds the normalized labels of
+ * those that are DPNS username contests.
+ */
+internal data class VotePollGroup(val timestamp: Long, val pollCount: Int, val dpnsLabels: List<String>)
+
+/**
+ * The DPNS names whose vote poll is open: [names] holds their normalized labels, oldest end date
+ * first.
+ *
+ * [complete] is false when Platform could not be asked for all of them, so some open polls may
+ * be missing from [names]. Every name listed is an open poll either way. A caller may act on the
+ * names it got, but must not conclude that a name which is absent has no open poll.
+ */
+data class OpenVotePolls(val names: List<String>, val complete: Boolean)
+
 /**
  * How every error for a vote state that could not be read begins. The retry screens look for it
  * in the stored error: nothing was learned about the name, so they retry and never ask the user
@@ -92,6 +119,20 @@ interface SdkVotingSource {
     suspend fun contestedNames(contractId: String, count: Int): String?
 
     /**
+     * The vote polls whose end date lies between [startTimeMs] and [endTimeMs], oldest end date
+     * first and at most [limit] of them, as the FFI's JSON array of `{"timestamp", "vote_polls"}`
+     * groups (see [SdkVotingMapping.votePollGroupsFromJson]), or null when no poll ends in that
+     * window. [endTimeMs] is inclusive; [startTimeIncluded] says whether [startTimeMs] is. The
+     * query is proved, so it takes no offset: a caller pages by moving the start forward.
+     */
+    suspend fun votePollsByEndDate(
+        startTimeMs: Long,
+        startTimeIncluded: Boolean,
+        endTimeMs: Long,
+        limit: Int
+    ): String?
+
+    /**
      * Vote state (contenders + tallies + winner) for one contested resource,
      * as the FFI's JSON object (see [SdkVotingMapping.contendersFromVoteStateJson]),
      * or null when the SDK definitively reported no contenders
@@ -119,6 +160,22 @@ internal class DashSdkVotingSource(private val service: DashSdkService) : SdkVot
 
     override suspend fun contestedNames(contractId: String, count: Int): String? =
         sdk().voting.contestedResources(contractId, "domain", "parentNameAndLabel", """["dash"]""", "[]", count, true)
+
+    override suspend fun votePollsByEndDate(
+        startTimeMs: Long,
+        startTimeIncluded: Boolean,
+        endTimeMs: Long,
+        limit: Int
+    ): String? =
+        sdk().voting.votePollsByEndDate(
+            startTimeMs = startTimeMs,
+            startTimeIncluded = startTimeIncluded,
+            endTimeMs = endTimeMs,
+            endTimeIncluded = true,
+            limit = limit,
+            offset = 0,
+            ascending = true
+        )
 
     override suspend fun contestedResourceVoteState(
         contractId: String,
@@ -228,6 +285,59 @@ object SdkVotingMapping {
         )
     }
 
+    /**
+     * Map a `votePollsByEndDate` payload to its groups, or null if the JSON is malformed.
+     *
+     * The FFI (`rs-sdk-ffi/src/voting/queries/vote_polls_by_end_date.rs`) emits
+     * `[{"timestamp": <end date ms>, "vote_polls": [<vote poll>, ...]}, ...]`, each poll as its
+     * canonical JSON tagged with `$type`. A DPNS username contest is
+     * `{"$type":"contestedDocumentResourceVotePoll","contractId":"<DPNS id>",
+     * "documentTypeName":"domain","indexName":"parentNameAndLabel",
+     * "indexValues":["dash","<normalized label>"]}`. Polls of any other kind, contract,
+     * document type, index or parent domain are counted but carry no label.
+     *
+     * The label is the text as stored. This payload is the poll's own serde JSON, which writes a
+     * text value as a plain JSON string. It does not use the `\0x` escape that the
+     * contested-resources answer puts before a text starting with `0x` (see
+     * [SdkVotingQueries.recoveryContestedNames]), so a label such as `0xf0rd` arrives as `0xf0rd`.
+     *
+     * Null for anything that is not that shape, a DPNS contest whose label cannot be read
+     * included: a list with a name silently missing would read as "that poll is over".
+     */
+    internal fun votePollGroupsFromJson(json: String, dpnsContractId: String): List<VotePollGroup>? {
+        val groups = parseOrNull(json)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        return groups.map { element ->
+            val group = (element as? JsonObject) ?: return null
+            val timestamp = group.longOrNull("timestamp") ?: return null
+            val polls = group.get("vote_polls")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+            val labels = ArrayList<String>()
+            for (pollElement in polls) {
+                val poll = (pollElement as? JsonObject) ?: return null
+                if (poll.stringOrNull("\$type") != CONTESTED_POLL_TYPE ||
+                    poll.stringOrNull("contractId") != dpnsContractId ||
+                    poll.stringOrNull("documentTypeName") != DPNS_DOCUMENT_TYPE ||
+                    poll.stringOrNull("indexName") != DPNS_CONTESTED_INDEX
+                ) {
+                    continue
+                }
+                val values = poll.get("indexValues")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+                if (values.size() != 2) return null
+                val parent = values[0].takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+                    ?: return null
+                if (parent != DpnsNames.DEFAULT_PARENT_DOMAIN) continue
+                val label = values[1].takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+                    ?.takeIf { it.isNotBlank() }
+                    ?: return null
+                labels.add(label)
+            }
+            VotePollGroup(timestamp, polls.size(), labels)
+        }
+    }
+
+    private const val CONTESTED_POLL_TYPE = "contestedDocumentResourceVotePoll"
+    private const val DPNS_DOCUMENT_TYPE = "domain"
+    private const val DPNS_CONTESTED_INDEX = "parentNameAndLabel"
+
     /** A name nobody contests: the SDK's answer when Platform has no contenders on record. */
     fun emptyContenders(): VoteContenders = VoteContenders(Optional.empty(), mapOf(), 0, 0)
 
@@ -309,7 +419,8 @@ object SdkVotingMapping {
  *
  * ## Contract (the same as [SdkUsernameQueries])
  *
- * - [getVoteContendersOrNull] returns **null when the answer is unknown**: the
+ * - [getVoteContendersOrNull] and [openVotePollsOrNull] return
+ *   **null when the answer is unknown**: the
  *   SDK failed to start, the native query failed or ran past [timeoutMs], or
  *   the payload was malformed. Null is never "nobody contests this name"; that
  *   is [SdkVotingMapping.emptyContenders].
@@ -358,6 +469,89 @@ class SdkVotingQueries internal constructor(
         if (t is CancellationException) throw t
         log.warn("SDK vote-state query failed; the vote state of the name is unknown", t)
         null
+    }
+
+    /**
+     * The DPNS names whose vote poll is still open at [now]: those ending between [now] and one
+     * voting period ([votingPeriodMs]) later. Replaces the legacy `names.getCurrentVotePolls`.
+     *
+     * @return the polls, or **null** when the answer is unknown: the SDK failed to start, a query
+     *   failed or ran past [timeoutMs], or a payload was malformed. Null is never "no poll is
+     *   open".
+     *
+     * The query is proved and takes no offset, so the pages follow the end dates, the way the
+     * Rust SDK's `get_current_dpns_contests` does:
+     * - Only an empty page ends the list. Platform's limit also counts end dates in range that
+     *   hold no poll, so a page can come back with fewer polls than the limit while more follow.
+     * - The limit may have cut the last end date of a page short, so the next page starts at
+     *   that end date again. A page that started at an end date holds all of it, so the page
+     *   after that starts past it.
+     *
+     * Two limits make the result incomplete ([OpenVotePolls.complete] false) instead of unknown,
+     * because they last as long as the polls do and a retry cannot get past them:
+     * - One end date that alone fills a page. Platform cannot be asked for the rest of it, so
+     *   the polls it returned are kept and the listing goes on past that end date.
+     * - More pages than [VOTE_POLL_MAX_PAGES].
+     */
+    suspend fun openVotePollsOrNull(
+        votingPeriodMs: Long,
+        now: Long = System.currentTimeMillis()
+    ): OpenVotePolls? = try {
+        openVotePolls(now, now + votingPeriodMs)
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("SDK vote-poll query failed; the open vote polls are unknown", t)
+        null
+    }
+
+    private suspend fun openVotePolls(now: Long, end: Long): OpenVotePolls? {
+        val contractId = dpnsContractId()
+        if (contractId == null) {
+            log.warn("DPNS contract id unavailable")
+            return null
+        }
+        val labels = LinkedHashSet<String>()
+        var complete = true
+        var start = now
+        var startIncluded = true
+        repeat(VOTE_POLL_MAX_PAGES) {
+            val payload = boundedSdkPlatformQuery("voting.votePollsByEndDate", timeoutMs) {
+                source.votePollsByEndDate(start, startIncluded, end, VOTE_POLL_PAGE_LIMIT)
+            } ?: return null
+            // No payload: no poll ends in what is left of the window.
+            val json = payload.orElse(null) ?: return OpenVotePolls(labels.toList(), complete)
+            val groups = SdkVotingMapping.votePollGroupsFromJson(json, contractId.toString())
+            if (groups == null) {
+                log.warn("SDK vote-poll response is malformed")
+                return null
+            }
+            if (groups.isEmpty()) return OpenVotePolls(labels.toList(), complete)
+            groups.forEach { labels.addAll(it.dpnsLabels) }
+            val reached = groups.maxOf { it.timestamp }
+            val oneEndDateFilledThePage = groups.size == 1 && groups.single().pollCount >= VOTE_POLL_PAGE_LIMIT
+            when {
+                // The rest of this end date cannot be asked for. Keep what came back and go on
+                // past it; the list is no longer known to be complete.
+                oneEndDateFilledThePage -> {
+                    log.warn("one end date holds a full page of vote polls; the polls past it at {} are not listed", reached)
+                    complete = false
+                    if (reached >= end) return OpenVotePolls(labels.toList(), complete)
+                    start = reached
+                    startIncluded = false
+                }
+                // The limit may have cut this end date short: read it again from its start.
+                !(start == reached && startIncluded) -> {
+                    start = reached
+                    startIncluded = true
+                }
+                // This page started at that end date and so held all of it. It is the end of the
+                // window: nothing can follow.
+                reached >= end -> return OpenVotePolls(labels.toList(), complete)
+                else -> startIncluded = false
+            }
+        }
+        log.warn("open vote polls did not end within {} pages; the list is incomplete", VOTE_POLL_MAX_PAGES)
+        return OpenVotePolls(labels.toList(), complete = false)
     }
 
     /**
