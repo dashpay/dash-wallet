@@ -161,7 +161,7 @@ class BuyCreditsFragment : SendCoinsFragment() {
         dialog.show(requireActivity(), amount) { confirmed ->
             if (confirmed) {
                 lifecycleScope.launch {
-                    if (ensureStillAuthorized()) {
+                    if (ensureStillAuthorized(amount)) {
                         handleSdkTopUp(amount.value, maxSpend)
                         viewModel.resetState()
                     }

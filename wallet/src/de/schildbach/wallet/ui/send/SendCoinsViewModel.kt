@@ -966,9 +966,10 @@ class SendCoinsViewModel @Inject constructor(
     }
 
 
-    fun allowBiometric(): Boolean {
+    /** Whether biometrics may authorize [amount]: by default what the screen shows now. */
+    fun allowBiometric(amount: Coin = currentAmount): Boolean {
         val thresholdAmount = Coin.parseCoin(configuration.biometricLimit.toString())
-        return currentAmount.isLessThan(thresholdAmount)
+        return amount.isLessThan(thresholdAmount)
     }
 
     suspend fun getPendingBalance(): Coin = withContext(Dispatchers.IO) {

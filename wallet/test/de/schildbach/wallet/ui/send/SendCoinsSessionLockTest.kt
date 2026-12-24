@@ -58,6 +58,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.yield
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.InsufficientMoneyException
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.data.SecuritySystemStatus
 import org.dash.wallet.common.data.entity.ExchangeRate
@@ -1572,12 +1573,14 @@ class SendCoinsSessionLockTest {
     )
 
     /** Buy Credits with 0.01 DASH entered as 1.00 in fiat, so each new rate changes the amount. */
-    private fun openBuyCredits(keepUnlocked: Boolean = false) {
+    private fun openBuyCredits(keepUnlocked: Boolean = false) = openInFiat(BuyCreditsFragment(), keepUnlocked)
+
+    private fun openInFiat(fragment: SendCoinsFragment, keepUnlocked: Boolean = false) {
         var current = Coin.ZERO
         every { sendViewModel.setAmount(any()) } answers { current = firstArg() }
         every { sendViewModel.currentAmount } answers { current }
         exchangeRate.value = ExchangeRate("USD", "100")
-        open(quickScan = false, keepUnlocked = keepUnlocked, fragment = BuyCreditsFragment())
+        open(quickScan = false, keepUnlocked = keepUnlocked, fragment = fragment)
         amountView.dashToFiat = false
         idle()
         assertAmountEnteredIs("0.01")
@@ -1727,4 +1730,98 @@ class SendCoinsSessionLockTest {
 
         verify(exactly = 0) { buyCreditsViewModel.startTopUp(any(), any()) }
     }
+
+    /**
+     * Opens [fragment] with a biometric limit of 0.015 DASH and confirms an amount above or below
+     * it ([confirmedAbove]), with the amount entered on side [liveAbove] of the limit when the PIN
+     * is asked for again after Confirm. Returns for both prompts, Send's and that one, whether
+     * only the PIN was accepted.
+     */
+    private fun promptsWithTheLimit(
+        fragment: SendCoinsFragment,
+        confirmedAbove: Boolean,
+        liveAbove: Boolean
+    ): List<Boolean> {
+        val pinOnly = mutableListOf<Boolean>()
+        coEvery { authManager.authenticate(any(), any<Boolean>()) } coAnswers {
+            pinOnly += secondArg<Boolean>()
+            PIN
+        }
+        // The real rule.
+        ReflectionHelpers.setField(
+            SendCoinsViewModel::class.java,
+            sendViewModel,
+            "configuration",
+            mockk<Configuration> { every { biometricLimit } returns 0.015f }
+        )
+        every { sendViewModel.allowBiometric(any()) } answers { callOriginal() }
+        fun enter(above: Boolean) {
+            exchangeRate.value = ExchangeRate("USD", if (above) "50" else "100")
+            idle()
+            assertAmountEnteredIs(if (above) "0.02" else "0.01")
+        }
+        openInFiat(fragment)
+        every { sendViewModel.currentDryRun() } answers {
+            SendCoinsViewModel.DryRunResult(
+                sendViewModel.currentAmount,
+                mockk(relaxed = true),
+                emptyWallet = false,
+                feeEstimate = Coin.valueOf(226),
+                payee = ADDRESS
+            )
+        }
+        enter(confirmedAbove)
+        tapSend()
+        val other = openOtherWindow()
+        timerLocks()
+        unlock(on = other)
+        enter(liveAbove)
+
+        if (fragment is BuyCreditsFragment) tapConfirmTopUp() else tapConfirm()
+        return pinOnly
+    }
+
+    @Test
+    fun buyCredits_asksForThePinOnly_ifTheConfirmedAmountNeedsIt_thoughTheLiveOneDoesNot() {
+        val prompts = promptsWithTheLimit(BuyCreditsFragment(), confirmedAbove = true, liveAbove = false)
+
+        assertEquals(listOf(true, true), prompts)
+        assertBought(Coin.valueOf(2_000_000), isMax = false)
+    }
+
+    @Test
+    fun buyCredits_allowsBiometrics_ifTheConfirmedAmountDoes_thoughTheLiveOneDoesNot() {
+        val prompts = promptsWithTheLimit(BuyCreditsFragment(), confirmedAbove = false, liveAbove = true)
+
+        assertEquals(listOf(false, false), prompts)
+        assertBought(Coin.CENT, isMax = false)
+    }
+
+    @Test
+    fun send_asksForThePinOnly_ifTheConfirmedAmountNeedsIt_thoughTheLiveOneDoesNot() =
+        assertEquals(
+            listOf(true, true),
+            promptsWithTheLimit(SendCoinsFragment(), confirmedAbove = true, liveAbove = false)
+        )
+
+    @Test
+    fun send_allowsBiometrics_ifTheConfirmedAmountDoes_thoughTheLiveOneDoesNot() =
+        assertEquals(
+            listOf(false, false),
+            promptsWithTheLimit(SendCoinsFragment(), confirmedAbove = false, liveAbove = true)
+        )
+
+    @Test
+    fun send_asksForThePinOnly_aboveTheLimit() =
+        assertEquals(
+            listOf(true, true),
+            promptsWithTheLimit(SendCoinsFragment(), confirmedAbove = true, liveAbove = true)
+        )
+
+    @Test
+    fun send_allowsBiometrics_belowTheLimit() =
+        assertEquals(
+            listOf(false, false),
+            promptsWithTheLimit(SendCoinsFragment(), confirmedAbove = false, liveAbove = false)
+        )
 }

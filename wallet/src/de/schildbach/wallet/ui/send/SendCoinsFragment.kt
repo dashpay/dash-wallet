@@ -405,9 +405,10 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
      * Before a confirmed payment is submitted: true if the PIN entered on this screen still counts,
      * or is entered again now. The confirmation dialog stays open while the app is in the
      * background, and the authorization may have been revoked meanwhile ([onSessionLocked]).
+     * [amount] is the confirmed one: the amount entered may be another by now.
      */
-    protected suspend fun ensureStillAuthorized(): Boolean =
-        userAuthorizedDuring || authenticate(pinOnly = !viewModel.allowBiometric())
+    protected suspend fun ensureStillAuthorized(amount: Coin): Boolean =
+        userAuthorizedDuring || authenticate(pinOnly = !viewModel.allowBiometric(amount))
 
     private fun handleGo(autoAcceptContactRequest: Boolean, confirmed: SendCoinsViewModel.DryRunResult) {
         if (viewModel.currentDryRun() == null) {
@@ -525,7 +526,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
             isPendingContactRequest
         )
 
-        if (confirmed == true && ensureStillAuthorized()) {
+        if (confirmed == true && ensureStillAuthorized(dryRun.amount)) {
             handleGo(dialog.autoAcceptContactRequest, dryRun)
         }
     }
