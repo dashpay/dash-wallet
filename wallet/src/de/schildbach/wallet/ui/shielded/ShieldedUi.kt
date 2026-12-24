@@ -212,7 +212,8 @@ internal fun fiatTextToDashOrNull(text: String, fiatCode: String, rate: Fiat?): 
  * Whether fiat [text], shown in [fiatCode], can stand for this exact (Max or pinned) amount at
  * [rate]: false when the amount has no fiat value there, or [rate] is of another currency (the
  * currency just changed). Without a rate [text] is still its rendering at the last one, unless it
- * is zero (nothing could be rendered) or its currency is not read yet (it would show as DASH).
+ * is zero (nothing could be rendered, or the currency changed since) or its currency
+ * is not read yet (it would show as DASH).
  */
 internal fun Dash.isShownAsFiat(text: String, fiatCode: String?, rate: Fiat?): Boolean =
     if (rate != null) {

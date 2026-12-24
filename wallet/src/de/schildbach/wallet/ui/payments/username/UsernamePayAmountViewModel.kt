@@ -59,6 +59,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.WalletUIConfig
+import org.dash.wallet.common.data.entity.usableRateOrNull
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.services.ExchangeRatesProvider

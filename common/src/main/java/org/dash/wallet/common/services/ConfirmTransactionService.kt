@@ -20,6 +20,7 @@ import androidx.fragment.app.FragmentActivity
 import org.dash.wallet.common.money.Coin
 import org.dash.wallet.common.money.ExchangeRate
 import org.dash.wallet.common.data.entity.ExchangeRate as ExchangeRateEntity
+import org.dash.wallet.common.data.entity.usableRateOrNull
 
 interface ConfirmTransactionService {
     suspend fun showTransactionDetailsPreview(
@@ -52,7 +53,7 @@ interface ConfirmTransactionService {
         activity,
         address,
         amount,
-        exchangeRate?.fiat?.takeIf { it.isPositive }?.let { ExchangeRate(Coin.COIN, it) },
+        usableRateOrNull(exchangeRate)?.let { ExchangeRate(Coin.COIN, it) },
         fee,
         total,
         payeeName,

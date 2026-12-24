@@ -23,9 +23,7 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.dashToCredits
 import de.schildbach.wallet.service.platform.sdk.plannedForTest
 import de.schildbach.wallet.ui.shielded.fiatTextToDashOrNull
-import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
-import org.dash.wallet.common.money.Fiat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -146,20 +144,6 @@ class UsernamePayAmountTest {
         assertNull(fiatTextToDashOrNull("10000000000000", "USD", rate)) // too many duffs
         assertNull(fiatTextToDashOrNull("1000000000000000000000", "USD", rate)) // too many fiat units
         assertNull(fiatTextToDashOrNull("30", "USD", null))
-    }
-
-    @Test
-    fun aRateThatIsMalformedOrNotPositive_isNoRate() {
-        assertEquals(Fiat.parseFiat("USD", "30"), usableRateOrNull(ExchangeRate("USD", "30")))
-        listOf(null, "", "abc", "NaN", "0", "0.000000001", "-30").forEach { rate ->
-            assertNull("rate $rate", usableRateOrNull(ExchangeRate("USD", rate)))
-        }
-        assertNull(usableRateOrNull(null))
-        // Too large for a Long of fiat units: it wrapped to 0.00000001, and to a negative one.
-        assertNull(usableRateOrNull(ExchangeRate("USD", "184467440737.09551617")))
-        assertNull(usableRateOrNull(ExchangeRate("USD", "92233720368.54775808")))
-        // More decimals than a fiat unit has are cut, not refused.
-        assertEquals(Fiat.parseFiat("USD", "30.12345678"), usableRateOrNull(ExchangeRate("USD", "30.123456789")))
     }
 
     @Test

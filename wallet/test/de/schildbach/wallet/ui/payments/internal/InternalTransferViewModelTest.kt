@@ -140,6 +140,9 @@ class InternalTransferViewModelTest {
     /** The Settings "Advanced mode" switch; most tests cover Advanced mode. */
     private val advancedMode = MutableStateFlow(true)
 
+    /** The selected currency; [MutableSharedFlow], so the same one can be emitted again. */
+    private val currency = MutableSharedFlow<String>(replay = 1).apply { tryEmit("USD") }
+
     private val mainDispatcher = UnconfinedTestDispatcher()
 
     @Before
@@ -156,7 +159,7 @@ class InternalTransferViewModelTest {
 
     private fun buildViewModel(savedState: SavedStateHandle = SavedStateHandle()): InternalTransferViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
-            every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
+            every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns currency
             every { observeAdvancedMode() } returns advancedMode
         }
         val rates = mockk<ExchangeRatesProvider> {
@@ -1125,6 +1128,70 @@ class InternalTransferViewModelTest {
         assertEquals("184467440737.10", viewModel.state.amountText)
         assertEquals(Dash.ZERO, viewModel.state.amount)
         assertFalse(viewModel.state.canContinue)
+    }
+
+    @Test
+    fun `a currency change hides the pinned or Max amount until a rate in the new currency`() {
+        service.balances.getValue(CORE).value = Dash.COIN * 3L
+        service.max[CORE to SHIELDED] = twoDash
+        fun copyOf(saved: SavedStateHandle) = SavedStateHandle(saved.keys().associateWith { saved.get<Any?>(it) })
+        for (max in listOf(false, true)) {
+            currency.tryEmit("USD")
+            rate.value = ExchangeRate("USD", "100")
+            val saved = SavedStateHandle()
+            val viewModel = buildViewModel(saved)
+            if (max) viewModel.onMaxClick() else viewModel.type("2")
+            viewModel.onCurrencySelected(dashMode = false)
+            // The same currency again, and its rate lost: the number still stands.
+            currency.tryEmit("USD")
+            rate.value = null
+            assertEquals("200.00", viewModel.state.amountText)
+            assertTrue(viewModel.state.canContinue)
+            // As does a restored one: its currency is read for the first time.
+            with(buildViewModel(copyOf(saved)).state) {
+                assertEquals("200.00", amountText)
+                assertTrue(canContinue)
+            }
+
+            // The new currency's flow first emits the old currency's rate, then none.
+            rate.value = ExchangeRate("USD", "100")
+            currency.tryEmit("EUR")
+            val atLateRate = viewModel.state
+            rate.value = null
+            assertFalse(viewModel.state.canContinue)
+            assertEquals("0", viewModel.state.amountText)
+            assertEquals(twoDash, viewModel.state.amount)
+            assertNull(atLateRate.rate)
+            assertEquals("0", atLateRate.amountText)
+            assertFalse(buildViewModel(copyOf(saved)).state.canContinue)
+
+            rate.value = ExchangeRate("EUR", "50")
+            assertEquals("100.00", viewModel.state.amountText)
+            assertEquals(twoDash, viewModel.state.amount)
+            assertEquals(max, viewModel.state.isMax)
+            assertTrue(viewModel.state.canContinue)
+
+            // Back to DASH works without a rate too.
+            currency.tryEmit("GBP")
+            viewModel.onCurrencySelected(dashMode = true)
+            assertEquals("2", viewModel.state.amountText)
+            assertTrue(viewModel.state.canContinue)
+        }
+    }
+
+    @Test
+    fun `a typed fiat amount is no amount until a rate in the new currency`() {
+        rate.value = ExchangeRate("USD", "100")
+        service.balances.getValue(CORE).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.onCurrencySelected(dashMode = false)
+        viewModel.type("50")
+        currency.tryEmit("EUR") // its flow still has the USD rate
+        assertEquals("50", viewModel.state.amountText)
+        assertEquals(Dash.ZERO, viewModel.state.amount)
+        assertFalse(viewModel.state.canContinue)
+        rate.value = ExchangeRate("EUR", "50")
+        assertEquals(oneDash, viewModel.state.amount)
     }
 
     @Test

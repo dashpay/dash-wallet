@@ -318,7 +318,7 @@ class InternalTransferViewModel @Inject constructor(
 
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)
             .filterNotNull()
-            .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
+            .onEach(::onCurrencyChanged)
             .flatMapLatest(exchangeRates::observeExchangeRate)
             .onEach { rate -> onRateChanged(rate?.fiat) }
             .launchIn(viewModelScope)
@@ -459,12 +459,33 @@ class InternalTransferViewModel @Inject constructor(
     }
 
     /**
+     * The fiat currency is [code] now. When it was another one, that one's rate is dropped, and the
+     * text of a Max or pinned amount, which was rendered in it, with it: it shows zero, which cannot
+     * continue, until a rate in the new currency renders it again ([onRateChanged]).
+     */
+    private fun onCurrencyChanged(code: String) {
+        val before = _uiState.value
+        val changed = before.fiatCode != null && before.fiatCode != code
+        val rendered = !before.dashMode && (before.maxAmount != null || before.pinnedAmount != null)
+        _uiState.update {
+            it.copy(
+                fiatCode = code,
+                rate = if (changed) null else it.rate,
+                amountText = if (changed && rendered) "0" else it.amountText
+            )
+        }
+        if (changed && rendered) saveAmount()
+    }
+
+    /**
      * A typed fiat amount stays authoritative (its Dash value follows the rate, as [amount]
      * computes it). A Max or pinned amount is authoritative in Dash: in fiat mode its text is
-     * only a rendering, so it is re-rendered at the new rate.
+     * only a rendering, so it is re-rendered at the new rate. A late rate of the currency
+     * selected before is no rate.
      */
-    private fun onRateChanged(rate: Fiat?) {
+    private fun onRateChanged(newRate: Fiat?) {
         _uiState.update {
+            val rate = newRate?.takeIf { rate -> rate.currencyCode == it.fiatCode }
             val coinAuthoritative = it.maxAmount != null || it.pinnedAmount != null
             if (!it.dashMode && coinAuthoritative && rate != null) {
                 it.copy(rate = rate, amountText = displayTextFor(it.amount, dashMode = false, rate = rate))

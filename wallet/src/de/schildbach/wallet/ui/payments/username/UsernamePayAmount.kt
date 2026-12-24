@@ -27,9 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.ceilCreditsToDuffs
 import de.schildbach.wallet.service.platform.sdk.creditsToDash
 import de.schildbach.wallet.service.platform.sdk.dashToCredits
-import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
-import org.dash.wallet.common.money.Fiat
 import java.util.Locale
 
 // Pure model of the username payment's amount screen (MO-1246). No Android but Bundle, no I/O.
@@ -146,17 +144,6 @@ internal fun maxCreditsOf(shown: Dash): Long = try {
     Math.addExact(dashToCredits(shown), CREDITS_PER_DUFF - 1)
 } catch (e: ArithmeticException) {
     Long.MAX_VALUE
-}
-
-/** [rate] as fiat per DASH; null (no rate) when it is absent, malformed, not positive or too large. */
-internal fun usableRateOrNull(rate: ExchangeRate?): Fiat? {
-    if (rate?.rate == null) return null
-    val fiat = try {
-        rate.fiat
-    } catch (e: NumberFormatException) {
-        return null
-    }
-    return fiat.takeIf { it.isPositive }
 }
 
 /** [credits] as [Dash] for an amount the user sends (floored to the 8 decimals the keypad holds). */

@@ -658,7 +658,7 @@ class ExternalSendViewModel internal constructor(
 
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)
             .filterNotNull()
-            .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
+            .onEach(::onCurrencyChanged)
             .flatMapLatest(exchangeRates::observeExchangeRate)
             .onEach { rate -> _uiState.update { it.atRate(rate?.fiat) } }
             .launchIn(viewModelScope)
@@ -1055,10 +1055,33 @@ class ExternalSendViewModel internal constructor(
     // ── Amount step ──────────────────────────────────────────────────────────
 
     /**
-     * This state at [rate], as the Internal Transfer's `onRateChanged`: a Max or pinned amount's
-     * fiat text is only its rendering, so it is rendered again; a typed fiat amount keeps its text.
+     * The fiat currency is [code] now, as the Internal Transfer's `onCurrencyChanged`: when it was
+     * another one, that one's rate is dropped, and the text of a Max or pinned amount, which was
+     * rendered in it, with it. It shows zero, which cannot continue, until a rate in the new
+     * currency renders it again ([atRate]).
      */
-    private fun ExternalSendUIState.atRate(rate: Fiat?): ExternalSendUIState {
+    private fun onCurrencyChanged(code: String) {
+        val before = _uiState.value
+        val changed = before.fiatCode != null && before.fiatCode != code
+        val rendered = !before.dashMode && (before.maxAmount != null || before.pinnedAmount != null)
+        _uiState.update {
+            it.copy(
+                fiatCode = code,
+                rate = if (changed) null else it.rate,
+                amountText = if (changed && rendered) "0" else it.amountText
+            )
+        }
+        // Only then: an amount still to be restored must not be saved over.
+        if (changed && rendered) saveAmount()
+    }
+
+    /**
+     * This state at [newRate], as the Internal Transfer's `onRateChanged`: a Max or pinned amount's
+     * fiat text is only its rendering, so it is rendered again; a typed fiat amount keeps its text.
+     * A late rate of the currency selected before is no rate.
+     */
+    private fun ExternalSendUIState.atRate(newRate: Fiat?): ExternalSendUIState {
+        val rate = newRate?.takeIf { it.currencyCode == fiatCode }
         val rendered = !dashMode && rate != null && (maxAmount != null || pinnedAmount != null)
         return copy(
             rate = rate,

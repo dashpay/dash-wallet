@@ -137,3 +137,14 @@ open class ExchangeRate : Parcelable {
         }
     }
 }
+
+/** [rate] as fiat per DASH; null (no rate) when it is absent, malformed, not positive or too large. */
+fun usableRateOrNull(rate: ExchangeRate?): Fiat? {
+    if (rate?.rate == null) return null
+    val fiat = try {
+        rate.fiat
+    } catch (e: NumberFormatException) {
+        return null
+    }
+    return fiat.takeIf { it.isPositive }
+}
