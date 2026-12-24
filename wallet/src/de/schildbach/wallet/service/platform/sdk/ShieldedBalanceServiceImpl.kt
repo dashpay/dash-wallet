@@ -76,6 +76,7 @@ import org.dashfoundation.dashsdk.persistence.entities.ShieldedNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.ShieldedOutgoingNoteEntity
 import org.dashfoundation.dashsdk.persistence.entities.TxoEntity
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.nio.ByteBuffer
@@ -1060,6 +1061,15 @@ interface ShieldedSource {
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
 
     /**
+     * The SDK's review of a shielded payment from [walletId] to [username], whose contact is
+     * [contactIdentityId] (`reviewShieldedTip`). Requires a prior bind; uses the running SDK only
+     * and starts nothing (throws when it is not running). Default throws: only the production
+     * source (and fakes that exercise it) need it.
+     */
+    suspend fun reviewShieldedTip(walletId: ByteArray, username: String, contactIdentityId: ByteArray): ShieldedTipReview =
+        throw UnsupportedOperationException("shielded tip reviews not supported by this source")
+
+    /**
      * The shielded balance of the wallet identity [identityId]'s own account, as the SDK
      * vouches for it (`shieldedIdentityBalance`, local state only). Throws
      * `ShieldedBalanceBusy` when the read should be retried later. Default throws: only the
@@ -1305,6 +1315,16 @@ internal class DashSdkShieldedSource(
 
     override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): ByteArray =
         manager().prepareShieldedIdentityAddress(walletId, identityId)
+
+    override suspend fun reviewShieldedTip(
+        walletId: ByteArray,
+        username: String,
+        contactIdentityId: ByteArray
+    ): ShieldedTipReview {
+        // The running manager only, never ensureStarted(): a review is no reason to start the SDK.
+        val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
+        return manager.reviewShieldedTip(walletId, username, contactIdentityId)
+    }
 
     override suspend fun identityShieldedBalance(walletId: ByteArray, identityId: ByteArray): ShieldedIdentityBalance =
         manager().shieldedIdentityBalance(walletId, identityId)
@@ -2881,6 +2901,19 @@ class ShieldedBalanceServiceImpl internal constructor(
         val address = withContext(Dispatchers.IO) { source.prepareIdentityAccount(walletId, identityId) }
         check(address.size == ORCHARD_RAW_ADDRESS_SIZE) { "prepared identity address has ${address.size} bytes" }
         return PreparedIdentityShieldedAddress(walletIdHex, address)
+    }
+
+    override suspend fun reviewShieldedTip(username: String, contactIdentityIdBase58: String): ContactTipReview? {
+        // Never a bring-up: a review the pay choice abandoned at its deadline keeps running, and
+        // must not start (or restart after a stop) the shielded runtime. Only a runtime already
+        // published is used, the same predicate as a forced pass ([forcedShieldedSync]).
+        val walletIdHex = synchronized(readyMonitor) {
+            readyWalletIdHex.value?.takeIf { readyGeneration.get() != NO_GENERATION }
+        } ?: return null
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        val contactId = requireNotNull(decodeIdentityId(contactIdentityIdBase58)) { "malformed contact identity id" }
+        val review = withContext(Dispatchers.IO) { source.reviewShieldedTip(walletId, username, contactId) }
+        return ContactTipReview(walletIdHex, review)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

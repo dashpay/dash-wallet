@@ -1,0 +1,326 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.ui.payments.contact
+
+import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.service.platform.sdk.ContactTipReview
+import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
+import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
+import de.schildbach.wallet.util.viewModels.MainCoroutineRule
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
+import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
+import org.dashj.platform.dpp.identifier.Identifier
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ContactPayChoiceViewModelTest {
+    @get:Rule
+    val mainRule = MainCoroutineRule(StandardTestDispatcher())
+
+    private val contactId = Identifier.from(ByteArray(32) { 2 }).toString()
+    private val contract = SdkProfileMapping.minimalDashPayContract(Identifier.from(ByteArray(32) { 9 }))
+    private val cached = DashPayProfile(contactId, "bob", "Old Bob", "", "https://old/avatar.png")
+
+    private val repository = mockk<ContactPayChoiceRepository>()
+
+    private fun profileRead(
+        address: ByteArray? = ByteArray(43) { 4 },
+        displayName: String? = "Bob"
+    ): OwnProfileRead? {
+        val name = displayName?.let { ""","displayName":"$it"""" } ?: ""
+        val field = address?.let { ""","shieldedAddress":"${java.util.Base64.getEncoder().encodeToString(it)}"""" } ?: ""
+        val json = """[{"${'$'}id":"$contactId","${'$'}ownerId":"$contactId","${'$'}revision":2,
+            "${'$'}createdAt":1700000000000,"${'$'}updatedAt":1700000005000$name$field}]"""
+        return SdkProfileMapping.ownProfileFromJson(json, Identifier.from(contactId), contract)
+    }
+
+    private fun review(unresolved: Boolean = false) = ContactTipReview(
+        "ab".repeat(32),
+        ShieldedTipReview(
+            recipient = ShieldedTipRecipient(ByteArray(32) { 2 }, ByteArray(43) { 4 }),
+            change = ShieldedTipRecipientChange.New,
+            unresolved = unresolved
+        )
+    )
+
+    private fun established() = mockk<UsernameSearchResult> {
+        every { requestReceived } returns true
+    }
+
+    private fun givenReads(
+        contact: UsernameSearchResult? = established(),
+        profile: OwnProfileRead? = profileRead(),
+        tip: ContactTipReview? = review()
+    ) {
+        coEvery { repository.localContact(contactId) } returns contact
+        coEvery { repository.currentProfile(contactId) } returns profile
+        coEvery { repository.reviewShieldedTip("bob", contactId) } returns tip
+    }
+
+    private fun viewModel() = ContactPayChoiceViewModel(repository)
+
+    @Test
+    fun payable_establishedContact_withAPublishedAddress_offersBoth_andKeepsTheReviewWithTheContact() = runTest(mainRule.testDispatcher) {
+        val tip = review()
+        givenReads(tip = tip)
+        val vm = viewModel()
+
+        vm.open(cached)
+        assertEquals(CoreAvailability.Checking, vm.uiState.value.core)
+        assertEquals(ShieldedAvailability.Checking, vm.uiState.value.shielded)
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals(CoreAvailability.Available, state.core)
+        assertEquals(ShieldedAvailability.Available(tip, contactId), state.shielded)
+    }
+
+    @Test
+    fun noProfile_orNoAddress_isNotPublished_andTheReviewIsNotAsked() = runTest(mainRule.testDispatcher) {
+        listOf(null, profileRead(address = null)).forEach { profile ->
+            givenReads(profile = profile)
+            val vm = viewModel()
+            vm.open(cached)
+            advanceUntilIdle()
+            assertEquals(
+                ShieldedAvailability.Unavailable(ShieldedUnavailableReason.NOT_PUBLISHED),
+                vm.uiState.value.shielded
+            )
+        }
+        coVerify(exactly = 0) { repository.reviewShieldedTip(any(), any()) }
+    }
+
+    @Test
+    fun aFailedProfileRead_couldNotBeChecked_neverNotPublished() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        coEvery { repository.currentProfile(contactId) } throws IllegalStateException("profile read timed out")
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+
+        assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+        coVerify(exactly = 0) { repository.reviewShieldedTip(any(), any()) }
+    }
+
+    @Test
+    fun reviewAnswers_mapToTheirReasons() = runTest(mainRule.testDispatcher) {
+        val cases = listOf<Pair<suspend () -> ContactTipReview?, ShieldedAvailability>>(
+            suspend { review(unresolved = true) } to
+                ShieldedAvailability.Unavailable(ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING),
+            suspend { null } to ShieldedAvailability.CouldNotCheck,
+            suspend { throw DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("moved") } to
+                ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_MOVED),
+            suspend { throw DashSdkError.PlatformWallet.WalletOperation("no valid shielded address") } to
+                ShieldedAvailability.CouldNotCheck
+        )
+        cases.forEach { (answer, expected) ->
+            givenReads()
+            coEvery { repository.reviewShieldedTip("bob", contactId) } coAnswers { answer() }
+            val vm = viewModel()
+            vm.open(cached)
+            advanceUntilIdle()
+            assertEquals(expected, vm.uiState.value.shielded)
+        }
+    }
+
+    @Test
+    fun noUsername_isUsernameUnknown_andReadsNothingFromPlatform() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val vm = viewModel()
+
+        vm.open(cached.copy(username = ""))
+        advanceUntilIdle()
+
+        assertEquals(ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_UNKNOWN), vm.uiState.value.shielded)
+        coVerify(exactly = 0) { repository.currentProfile(any()) }
+    }
+
+    @Test
+    fun aReadPastTheDeadline_couldNotBeChecked() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        coEvery { repository.currentProfile(contactId) } coAnswers { awaitCancellation() }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceTimeBy(ContactPayChoiceViewModel.READ_DEADLINE_MS - 1)
+        runCurrent()
+        assertEquals(ShieldedAvailability.Checking, vm.uiState.value.shielded)
+
+        advanceTimeBy(2)
+        runCurrent()
+        assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+    }
+
+    @Test
+    fun aReviewThatNeverAnswers_endsInCouldNotCheck_atTheDeadline_andCanBeCheckedAgain() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        coEvery { repository.reviewShieldedTip("bob", contactId) } coAnswers { awaitCancellation() }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceTimeBy(ContactPayChoiceViewModel.READ_DEADLINE_MS + 1)
+        runCurrent()
+
+        assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+        coEvery { repository.reviewShieldedTip("bob", contactId) } returns review()
+        vm.recheck()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+    }
+
+    @Test
+    fun checkAgain_isOfferedOnlyAfterCouldNotCheck_andReadsAgain() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        var reads = 0
+        coEvery { repository.currentProfile(contactId) } coAnswers {
+            reads++
+            if (reads == 1) throw IllegalStateException("down") else profileRead()
+        }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+        assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+
+        vm.recheck()
+        assertEquals(ShieldedAvailability.Checking, vm.uiState.value.shielded)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+
+        vm.recheck()
+        advanceUntilIdle()
+        assertEquals("no Check again once payable", 2, reads)
+    }
+
+    @Test
+    fun checkAgain_whileAReadIsParked_doesNothing_andTheParkedReadStillAnswers() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val gate = CompletableDeferred<OwnProfileRead?>()
+        coEvery { repository.currentProfile(contactId) } coAnswers { gate.await() }
+        val vm = viewModel()
+
+        vm.open(cached)
+        runCurrent()
+        vm.recheck()
+        gate.complete(profileRead(address = null))
+        advanceUntilIdle()
+
+        assertEquals(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.NOT_PUBLISHED),
+            vm.uiState.value.shielded
+        )
+        coVerify(exactly = 1) { repository.currentProfile(contactId) }
+    }
+
+    @Test
+    fun checkAgain_afterAFailedContactRead_withShieldedAvailable_makesCorePayable() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        var contactReads = 0
+        val contact = established()
+        coEvery { repository.localContact(contactId) } coAnswers {
+            contactReads++
+            if (contactReads == 1) throw IllegalStateException("db") else contact
+        }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+        assertEquals(CoreAvailability.CouldNotCheck, vm.uiState.value.core)
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+
+        vm.recheck()
+        assertEquals(CoreAvailability.Checking, vm.uiState.value.core)
+        advanceUntilIdle()
+
+        assertEquals(CoreAvailability.Available, vm.uiState.value.core)
+        assertTrue("Shielded keeps its answer", vm.uiState.value.shielded is ShieldedAvailability.Available)
+        coVerify(exactly = 1) { repository.currentProfile(contactId) }
+        coVerify(exactly = 1) { repository.reviewShieldedTip(any(), any()) }
+    }
+
+    @Test
+    fun checkAgain_reReadsOnlyThePartThatCouldNotBeChecked() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        var profileReads = 0
+        coEvery { repository.currentProfile(contactId) } coAnswers {
+            profileReads++
+            if (profileReads == 1) throw IllegalStateException("down") else profileRead()
+        }
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+        assertEquals(CoreAvailability.Available, vm.uiState.value.core)
+        assertEquals(ShieldedAvailability.CouldNotCheck, vm.uiState.value.shielded)
+
+        vm.recheck()
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+        coVerify(exactly = 1) { repository.localContact(contactId) }
+        assertEquals(2, profileReads)
+    }
+
+    @Test
+    fun core_notEstablished_orAFailedContactRead_isNotOffered() = runTest(mainRule.testDispatcher) {
+        givenReads(contact = null)
+        val gone = viewModel()
+        gone.open(cached)
+        advanceUntilIdle()
+        assertEquals(CoreAvailability.NotEstablished, gone.uiState.value.core)
+
+        coEvery { repository.localContact(contactId) } throws IllegalStateException("db")
+        val failing = viewModel()
+        failing.open(cached)
+        advanceUntilIdle()
+        assertEquals(CoreAvailability.CouldNotCheck, failing.uiState.value.core)
+    }
+
+    @Test
+    fun aSecondOpen_ofTheSameChoice_readsNothingMore() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+        vm.open(cached)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { repository.currentProfile(contactId) }
+        coVerify(exactly = 1) { repository.localContact(contactId) }
+    }
+}

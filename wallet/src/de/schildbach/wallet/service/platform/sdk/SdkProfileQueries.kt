@@ -491,11 +491,20 @@ class SdkProfileQueries internal constructor(
      * no flag: it returns null only when Platform has no profile, and throws on every failure
      * (SDK down, timeout, malformed payload) — unknown is never "no profile".
      */
-    suspend fun currentOwnProfile(userId: String): OwnProfileRead? {
+    suspend fun currentOwnProfile(userId: String): OwnProfileRead? = currentProfile(userId)
+
+    /**
+     * The profile of any identity [userId] as Platform has it now, read through the SDK alone
+     * (no dashj fallback, no flag), for the contact pay choice (MO-1244): whether it publishes
+     * a shielded address. Null only when Platform has no profile; throws on
+     * every failure (SDK down, timeout, malformed payload), so a failed read is never "no
+     * profile" or "no shielded address".
+     */
+    suspend fun currentProfile(userId: String): OwnProfileRead? {
         val id = checkNotNull(dashPayContractId()) { "DashPay contract id unavailable" }
         val contract = SdkProfileMapping.minimalDashPayContract(id)
         val ownerId = Identifier.from(userId)
-        val payload = boundedSdkPlatformQuery("profiles.currentOwn") {
+        val payload = boundedSdkPlatformQuery("profiles.current") {
             source.searchProfiles(
                 whereJson = SdkProfileMapping.whereOwnerIdEquals(ownerId),
                 orderByJson = null,

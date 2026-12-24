@@ -1,0 +1,137 @@
+/*
+ * Copyright 2026 Dash Core Group.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package de.schildbach.wallet.ui.payments.contact
+
+import de.schildbach.wallet.data.UsernameSearchResult
+import de.schildbach.wallet.database.entity.DashPayContactRequest
+import de.schildbach.wallet.database.entity.DashPayProfile
+import de.schildbach.wallet.service.platform.sdk.ContactTipReview
+import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
+import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
+import io.mockk.mockk
+import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
+import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
+import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
+import org.dashj.platform.dpp.identifier.Identifier
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ContactPayChoiceTest {
+    private val contactId = Identifier.from(ByteArray(32) { 2 }).toString()
+    private val contract = SdkProfileMapping.minimalDashPayContract(Identifier.from(ByteArray(32) { 9 }))
+
+    private fun profile(address: ByteArray?): OwnProfileRead? {
+        val field = address?.let { ""","shieldedAddress":"${java.util.Base64.getEncoder().encodeToString(it)}"""" } ?: ""
+        val json = """[{"${'$'}id":"$contactId","${'$'}ownerId":"$contactId","${'$'}revision":1,"displayName":"Bob"$field}]"""
+        return SdkProfileMapping.ownProfileFromJson(json, Identifier.from(contactId), contract)
+    }
+
+    private fun review(unresolved: Boolean) = ContactTipReview(
+        "ab".repeat(32),
+        ShieldedTipReview(
+            recipient = ShieldedTipRecipient(ByteArray(32) { 2 }, ByteArray(43) { 4 }),
+            change = ShieldedTipRecipientChange.New,
+            unresolved = unresolved
+        )
+    )
+
+    private val notPublished = ShieldedAvailability.Unavailable(ShieldedUnavailableReason.NOT_PUBLISHED)
+
+    @Test
+    fun theChoiceOpens_onlyWithPlatformAndTheShieldedRuntimeOn() {
+        assertTrue(contactPayChoiceEnabled(supportsPlatform = true, shieldedFlag = true))
+        assertFalse(contactPayChoiceEnabled(supportsPlatform = true, shieldedFlag = false))
+        assertFalse("an unreadable flag pays on Core, as before", contactPayChoiceEnabled(true, null))
+        assertFalse(contactPayChoiceEnabled(supportsPlatform = false, shieldedFlag = true))
+    }
+
+    @Test
+    fun precheck_noProfile_noAddress_orAnAddressOfAnotherSize_isNotPublished() {
+        assertEquals(notPublished, shieldedPrecheck(null))
+        assertEquals(notPublished, shieldedPrecheck(profile(null)))
+        assertEquals(notPublished, shieldedPrecheck(profile(ByteArray(42) { 1 })))
+        assertNull("a 43-byte address goes to the review", shieldedPrecheck(profile(ByteArray(43) { 1 })))
+    }
+
+    @Test
+    fun review_payable_pending_orUnknown() {
+        val payable = review(unresolved = false)
+        assertEquals(ShieldedAvailability.Available(payable, contactId), shieldedAvailabilityOf(payable, contactId))
+        assertEquals(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING),
+            shieldedAvailabilityOf(review(unresolved = true), contactId)
+        )
+        assertEquals(
+            "a runtime that is not ready is unknown, never not published",
+            ShieldedAvailability.CouldNotCheck,
+            shieldedAvailabilityOf(null, contactId)
+        )
+    }
+
+    @Test
+    fun refusals_onlyTheNameMove_isTyped_everythingElseCouldNotBeChecked() {
+        assertEquals(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_MOVED),
+            shieldedAvailabilityOf(DashSdkError.PlatformWallet.ShieldedTipRecipientMismatch("moved"))
+        )
+        listOf(
+            DashSdkError.PlatformWallet.WalletOperation("profile publishes no valid shielded address"),
+            DashSdkError.PlatformWallet.ShieldedRecoveryCorrupted("corrupted"),
+            DashSdkError.NetworkError("down"),
+            IllegalStateException("proof")
+        ).forEach { error ->
+            assertEquals(error.javaClass.simpleName, ShieldedAvailability.CouldNotCheck, shieldedAvailabilityOf(error))
+        }
+    }
+
+    @Test
+    fun core_whenTheWalletHoldsTheirRequest_asTheCorePaymentDecides() {
+        val profile = DashPayProfile(contactId, "bob")
+        val theirs = mockk<DashPayContactRequest>(relaxed = true)
+        val ours = mockk<DashPayContactRequest>(relaxed = true)
+        assertEquals(
+            CoreAvailability.Available,
+            coreAvailabilityOf(UsernameSearchResult("bob", profile, ours, theirs))
+        )
+        assertEquals(
+            "an incoming request alone carries their payment keys: Core can pay them",
+            CoreAvailability.Available,
+            coreAvailabilityOf(UsernameSearchResult("bob", profile, null, theirs))
+        )
+        assertEquals(
+            "only our request to them: nothing to pay them at",
+            CoreAvailability.NotEstablished,
+            coreAvailabilityOf(UsernameSearchResult("bob", profile, ours, null))
+        )
+        assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(UsernameSearchResult("bob", profile, null, null)))
+        assertEquals(CoreAvailability.NotEstablished, coreAvailabilityOf(null))
+    }
+
+    @Test
+    fun opening_aSecondTapWhileTheFirstIsDeciding_isRefused_untilReleased() {
+        val opening = ContactPayChoiceOpening()
+        assertTrue(opening.tryClaim())
+        assertFalse("the second tap queues no second sheet", opening.tryClaim())
+        opening.release()
+        assertTrue(opening.tryClaim())
+    }
+}

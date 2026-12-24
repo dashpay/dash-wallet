@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
+import org.dashfoundation.dashsdk.wallet.ShieldedTipReview
 
 /**
  * The Identity Shielded balance (MO-1242): the shielded account of the user's own identity,
@@ -66,4 +67,14 @@ class PreparedIdentityShieldedAddress(val walletIdHex: String, address: ByteArra
     val address: ByteArray get() = bytes.copyOf()
 
     override fun toString(): String = "PreparedIdentityShieldedAddress(<redacted>)"
+}
+
+/**
+ * The SDK's review of a shielded payment to a contact's username
+ * ([ShieldedBalanceService.reviewShieldedTip]), made on the SDK wallet [walletIdHex]: whom the
+ * name pays now and whether an earlier payment to it is unresolved ([review]). Recipient data:
+ * never log it.
+ */
+class ContactTipReview(val walletIdHex: String, val review: ShieldedTipReview) {
+    override fun toString(): String = "ContactTipReview(unresolved=${review.unresolved})"
 }
