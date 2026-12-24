@@ -35,6 +35,8 @@ import de.schildbach.wallet.ui.CheckPinDialog
 import de.schildbach.wallet.ui.CheckPinViewModel
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.dashpay.DashPayViewModel
+import de.schildbach.wallet.ui.more.tools.ConfirmTopUpDialogFragment
+import de.schildbach.wallet.ui.more.tools.ConfirmTopupDialogViewModel
 import de.schildbach.wallet.ui.verify.VerifySeedActivity
 import de.schildbach.wallet_test.R
 import io.mockk.clearMocks
@@ -48,13 +50,19 @@ import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.yield
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.InsufficientMoneyException
 import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.data.SecuritySystemStatus
+import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.services.LockScreenBroadcaster
 import org.dash.wallet.common.ui.PaymentHeaderView
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
@@ -285,12 +293,24 @@ class SendCoinsSessionLockTest {
         every { basePaymentIntent } returns PaymentIntent.fromAddress(ADDRESS, null)
         every { submitPayment(any(), any(), any(), any()) } returns true
     }
+
+    /** None unless a test sets one. */
+    private val exchangeRate = MutableStateFlow<ExchangeRate?>(null)
+    private val exchangeRates = mockk<ExchangeRatesProvider> {
+        every { observeExchangeRate(any()) } returns exchangeRate.filterNotNull()
+    }
+    private val buyCreditsViewModel = mockk<BuyCreditsViewModel>(relaxed = true) {
+        every { topUpWorkStatus() } returns MutableLiveData(emptyList())
+        every { identityBalance } returns MutableStateFlow(null)
+        coEvery { isPaymentStillConfirming() } returns false
+        coEvery { canFundTopUp(any(), any()) } returns true
+    }
     private var amountState = SavedStateHandle()
     private var enterAmountViewModel = enterAmountViewModelOf(amountState)
 
     private fun enterAmountViewModelOf(state: SavedStateHandle) = EnterAmountViewModel(
         state,
-        mockk { every { observeExchangeRate(any()) } returns emptyFlow() },
+        exchangeRates,
         mockk(relaxed = true) {
             every { observe(any<Preferences.Key<String>>()) } returns emptyFlow()
         }
@@ -305,11 +325,16 @@ class SendCoinsSessionLockTest {
      * Without [keepUnlocked], a payment link; [attachLate] as when its request is still parsed
      * while the activity starts.
      */
-    private fun open(quickScan: Boolean, keepUnlocked: Boolean = true, attachLate: Boolean = false) {
+    private fun open(
+        quickScan: Boolean,
+        keepUnlocked: Boolean = true,
+        attachLate: Boolean = false,
+        fragment: SendCoinsFragment = SendCoinsFragment()
+    ) {
         controller = buildHost(keepUnlocked)
         activity = controller.get()
         controller.create()
-        screen = SendCoinsFragment().apply {
+        screen = fragment.apply {
             arguments = SendCoinsFragmentArgs(PaymentIntent.fromAddress(ADDRESS, null), quickScan).toBundle()
         }
         if (attachLate) {
@@ -387,8 +412,13 @@ class SendCoinsSessionLockTest {
                         is SendCoinsFragment -> {
                             f.authManager = authManager
                             f.lockScreenBroadcaster = lockScreenBroadcaster
+                            if (f is BuyCreditsFragment) {
+                                ReflectionHelpers.setField(f, "buyCreditsViewModel\$delegate", lazyOf(buyCreditsViewModel))
+                            }
                         }
                         is EnterAmountFragment -> f.authManager = authManager
+                        is ConfirmTopUpDialogFragment ->
+                            ReflectionHelpers.setField(f, "viewModel\$delegate", lazy { confirmTopUpViewModel() })
                     }
                 }
             },
@@ -1530,5 +1560,171 @@ class SendCoinsSessionLockTest {
         tapSend()
         assertPinPrompts(1)
         assertEquals(insufficientFunds, errorShown)
+    }
+
+    private fun confirmTopUpViewModel() = ConfirmTopupDialogViewModel(
+        mockk(relaxed = true),
+        exchangeRates,
+        // Read from disk in the app: the dialog has its amount before the first rate.
+        mockk(relaxed = true) {
+            every { observe(any<Preferences.Key<String>>()) } returns flowOf("USD").onStart { yield() }
+        }
+    )
+
+    /** Buy Credits with 0.01 DASH entered as 1.00 in fiat, so each new rate changes the amount. */
+    private fun openBuyCredits(keepUnlocked: Boolean = false) {
+        var current = Coin.ZERO
+        every { sendViewModel.setAmount(any()) } answers { current = firstArg() }
+        every { sendViewModel.currentAmount } answers { current }
+        exchangeRate.value = ExchangeRate("USD", "100")
+        open(quickScan = false, keepUnlocked = keepUnlocked, fragment = BuyCreditsFragment())
+        amountView.dashToFiat = false
+        idle()
+        assertAmountEnteredIs("0.01")
+    }
+
+    private val amountView: AmountView
+        get() = enterAmount.requireView().findViewById(CommonR.id.amount_view)
+
+    private fun assertAmountEnteredIs(dash: String) =
+        assertEquals(NeutralCoin.parseCoin(dash), enterAmountViewModel.amount.value)
+
+    /** The rate halves: what was entered in fiat is twice the DASH. */
+    private fun dashGetsCheaper() {
+        exchangeRate.value = ExchangeRate("USD", "50")
+        idle()
+        assertAmountEnteredIs("0.02")
+    }
+
+    private val topUpDialog: ConfirmTopUpDialogFragment
+        get() = activity.supportFragmentManager.fragments.filterIsInstance<ConfirmTopUpDialogFragment>().single()
+
+    private val topUpShown: String
+        get() = topUpDialog.requireView().findViewById<TextView>(R.id.dash_amount_view).text.toString()
+
+    private fun tapConfirmTopUp() = click(topUpDialog.requireView().findViewById(R.id.confirm_btn))
+
+    private fun assertBought(amount: Coin, isMax: Boolean) {
+        coVerify(exactly = 1) { buyCreditsViewModel.canFundTopUp(any(), any()) }
+        coVerify(exactly = 1) { buyCreditsViewModel.canFundTopUp(amount.value, isMax) }
+        verify(exactly = 1) { buyCreditsViewModel.startTopUp(any(), any()) }
+        verify(exactly = 1) { buyCreditsViewModel.startTopUp(amount.value, isMax) }
+    }
+
+    @Test
+    fun buyCredits_buysTheAmountShown() {
+        openBuyCredits()
+        tapSend()
+        assertEquals("0.01", topUpShown)
+
+        tapConfirmTopUp()
+
+        assertPinPrompts(1)
+        assertBought(Coin.CENT, isMax = false)
+    }
+
+    @Test
+    fun buyCredits_buysTheAmountShown_ifTheRateChangesDuringThePinAfterConfirm() {
+        openBuyCredits()
+        tapSend()
+        val other = openOtherWindow()
+        timerLocks()
+        unlock(on = other)
+        pinAnswer = CompletableDeferred()
+        tapConfirmTopUp()
+        assertPinPrompts(2)
+        verify(exactly = 0) { buyCreditsViewModel.startTopUp(any(), any()) }
+
+        dashGetsCheaper()
+        pinAnswer.complete(PIN)
+        idle()
+
+        assertBought(Coin.CENT, isMax = false)
+    }
+
+    @Test
+    fun buyCredits_buysTheAmountShown_ifTheRateChangesWhileTheDialogIsOpen() {
+        openBuyCredits()
+        tapSend()
+
+        dashGetsCheaper()
+        assertEquals("0.01", topUpShown)
+        tapConfirmTopUp()
+
+        assertBought(Coin.CENT, isMax = false)
+    }
+
+    @Test
+    fun buyCredits_buysTheAmountShown_ifTheRateChangesBeforeTheDialogIsUp() {
+        openBuyCredits()
+        // The dialog is created on a later main-thread turn than the tap.
+        enterAmount.requireView().findViewById<View>(CommonR.id.continue_btn).performClick()
+        assertTrue(activity.supportFragmentManager.fragments.none { it is ConfirmTopUpDialogFragment })
+        amountView.exchangeRate = org.dash.wallet.common.money.ExchangeRate(
+            NeutralCoin.COIN,
+            ExchangeRate("USD", "50").fiat
+        )
+        assertAmountEnteredIs("0.02")
+        idle()
+
+        assertEquals("0.01", topUpShown)
+        tapConfirmTopUp()
+
+        assertBought(Coin.CENT, isMax = false)
+    }
+
+    @Test
+    fun buyCredits_buysTheMaxShown_ifALockClearsIt() {
+        // Buy Credits asks for no PIN on Max today; keepUnlocked makes it.
+        openBuyCredits(keepUnlocked = true)
+        tapMax()
+        tapSend()
+        assertEquals("1.00", topUpShown)
+        val other = openOtherWindow()
+        timerLocks()
+        unlock(on = other)
+        assertAmountCleared()
+
+        tapConfirmTopUp()
+
+        assertBought(Coin.COIN, isMax = true)
+    }
+
+    @Test
+    fun buyCredits_staysAFixedAmount_ifTheBalanceFallsToItWhileTheDialogIsOpen() {
+        openBuyCredits()
+        tapSend()
+
+        (sendViewModel.maxOutputAmount as MutableLiveData).value = Coin.CENT
+        idle()
+        tapConfirmTopUp()
+
+        assertBought(Coin.CENT, isMax = false)
+    }
+
+    @Test
+    fun buyCredits_buysNothing_withoutThePinAfterConfirm() {
+        openBuyCredits()
+        tapSend()
+        val other = openOtherWindow()
+        timerLocks()
+        unlock(on = other)
+        pinAnswer = CompletableDeferred(null as String?)
+
+        tapConfirmTopUp()
+
+        assertPinPrompts(2)
+        verify(exactly = 0) { buyCreditsViewModel.startTopUp(any(), any()) }
+    }
+
+    @Test
+    fun buyCredits_buysNothing_fromARestoredDialog() {
+        openBuyCredits()
+        tapSend()
+
+        destroyAndRestore()
+        tapConfirmTopUp()
+
+        verify(exactly = 0) { buyCreditsViewModel.startTopUp(any(), any()) }
     }
 }

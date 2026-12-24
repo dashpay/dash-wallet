@@ -41,11 +41,13 @@ class ConfirmTopUpDialogFragment: OffsetDialogFragment(R.layout.dialog_confirm_t
 
     private val viewModel by viewModels<ConfirmTopupDialogViewModel>()
     private val sendViewModel by activityViewModels<SendCoinsViewModel>()
+    private var amount: Coin? = null
     private var onConfirmAction: ((Boolean) -> Unit)? = null
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        viewModel.amount = sendViewModel.currentAmount
+        // Restored by the system without the amount, it has no action to confirm it with either.
+        viewModel.amount = amount ?: sendViewModel.currentAmount
         binding.confirmBtn.setOnClickListener {
             // requestUserNameViewModel.logEvent(AnalyticsConstants.UsersContacts.TOPUP_CONFIRM)
             lifecycleScope.launch {
@@ -69,7 +71,9 @@ class ConfirmTopUpDialogFragment: OffsetDialogFragment(R.layout.dialog_confirm_t
         }
     }
 
-    fun show(fragmentActivity: FragmentActivity, onConfirmAction: (Boolean) -> Unit) {
+    /** Shows [amount], whatever the amount entered becomes meanwhile: buy that one when confirmed. */
+    fun show(fragmentActivity: FragmentActivity, amount: Coin, onConfirmAction: (Boolean) -> Unit) {
+        this.amount = amount
         this.onConfirmAction = onConfirmAction
         show(fragmentActivity)
     }

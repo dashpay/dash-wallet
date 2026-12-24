@@ -52,7 +52,7 @@ class BuyCreditsFragment : SendCoinsFragment() {
         enterAmountViewModel.setMinAmount(MIN_TOP_UP, isIncludedMin = true)
         binding.paymentHeader.setPreposition("")
         // (The base's `viewModel.isAssetLock = true` dashj tripwire is gone
-        // with the dashj purchase path: handleGo is overridden to the SDK
+        // with the dashj purchase path: a confirmed purchase goes to the SDK
         // worker and can never reach signAndSendPayment.)
 
         // Show what the identity already holds, under the amount field.
@@ -148,17 +148,22 @@ class BuyCreditsFragment : SendCoinsFragment() {
     }
 
     override suspend fun showPaymentConfirmation() {
-        // The dialog reads the amount and rate it displays from the shared
-        // SendCoinsViewModel and its own ViewModel, so nothing is computed or
-        // passed here. (The dashj dry-run figures this method used to derive —
-        // fee, total, send-max amount — were never read by anything, and the
-        // null `tx.fee` post-cutover made deriving them a crash risk.)
+        // One snapshot of the purchase, taken now: the dialog shows this amount and exactly it is
+        // bought. The entered amount can change while the dialog or the PIN after it is open (the
+        // exchange rate, for an amount entered in fiat).
+        val amount = viewModel.currentAmount
+        // MAX follows the shielded Internal Transfer pattern: submit the FULL
+        // balance and let the worker make ONE fee-adjusted retry when the
+        // asset-lock coin selection comes up short pre-broadcast (the exact
+        // L1 fee is unknowable app-side). See PerformTopUpWorker.
+        val maxSpend = enterAmountFragment?.maxSelected == true || isMaxSpend(amount.toNeutralCoin())
         val dialog = ConfirmTopUpDialogFragment()
-        dialog.show(requireActivity()) { confirmed ->
+        dialog.show(requireActivity(), amount) { confirmed ->
             if (confirmed) {
                 lifecycleScope.launch {
                     if (ensureStillAuthorized()) {
-                        handleGo()
+                        handleSdkTopUp(amount.value, maxSpend)
+                        viewModel.resetState()
                     }
                 }
             }
@@ -180,17 +185,6 @@ class BuyCreditsFragment : SendCoinsFragment() {
     private fun isMaxSpend(amount: Coin): Boolean {
         val available = viewModel.maxOutputAmount.value?.toNeutralCoin() ?: return false
         return available.isPositive && amount.isGreaterThanOrEqualTo(available)
-    }
-
-    private suspend fun handleGo() {
-        val editedAmount = enterAmountViewModel.amount.value ?: return
-        // MAX follows the shielded Internal Transfer pattern: submit the FULL
-        // balance and let the worker make ONE fee-adjusted retry when the
-        // asset-lock coin selection comes up short pre-broadcast (the exact
-        // L1 fee is unknowable app-side). See PerformTopUpWorker.
-        val maxSpend = enterAmountFragment?.maxSelected == true || isMaxSpend(editedAmount)
-        handleSdkTopUp(editedAmount.value, maxSpend)
-        viewModel.resetState()
     }
 
     /**
