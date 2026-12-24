@@ -18,6 +18,7 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.flags.FragmentGetContextFix
 import dagger.hilt.internal.GeneratedComponent
 import de.schildbach.wallet.AutoLogout
@@ -29,6 +30,7 @@ import de.schildbach.wallet.ui.CheckPinDialog
 import de.schildbach.wallet.ui.CheckPinViewModel
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.dashpay.DashPayViewModel
+import de.schildbach.wallet.ui.verify.VerifySeedActivity
 import de.schildbach.wallet_test.R
 import io.mockk.clearMocks
 import io.mockk.coEvery
@@ -40,6 +42,7 @@ import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.InsufficientMoneyException
@@ -119,6 +122,7 @@ class SendCoinsSessionLockTest {
     private val lockScreenBroadcaster = LockScreenBroadcaster()
     private val logoutListener = slot<AutoLogout.OnLogoutListener>()
     private var sessionTimedOut = false
+    private var autoLogoutEnabled = true
     private val autoLogout = mockk<AutoLogout>(relaxed = true) {
         every { shouldLogout() } answers { sessionTimedOut }
         every { setOnLogoutListener(capture(logoutListener)) } returns Unit
@@ -239,6 +243,29 @@ class SendCoinsSessionLockTest {
      * while the activity starts.
      */
     private fun open(quickScan: Boolean, keepUnlocked: Boolean = true, attachLate: Boolean = false) {
+        controller = buildHost(keepUnlocked)
+        activity = controller.get()
+        controller.create()
+        screen = SendCoinsFragment().apply {
+            arguments = SendCoinsFragmentArgs(PaymentIntent.fromAddress(ADDRESS, null), quickScan).toBundle()
+        }
+        if (attachLate) {
+            controller.start().resume().visible()
+            idle()
+        }
+        activity.supportFragmentManager.beginTransaction().add(CONTAINER_ID, screen).commitNow()
+        if (!attachLate) {
+            controller.start().resume().visible()
+        }
+        enterAmount.setAmount(NeutralCoin.CENT)
+        idle()
+    }
+
+    /** An activity with the real lock screen, sharing the session (auto-logout) with the others. */
+    private fun buildHost(
+        keepUnlocked: Boolean,
+        remindsOfBackup: Boolean = false
+    ): ActivityController<HostActivity> {
         val context = RuntimeEnvironment.getApplication()
         shadowOf(context.packageManager).addOrUpdateActivity(
             ActivityInfo().apply {
@@ -248,13 +275,13 @@ class SendCoinsSessionLockTest {
                 theme = R.style.My_Theme
             }
         )
-        controller = Robolectric.buildActivity(
+        val controller = Robolectric.buildActivity(
             HostActivity::class.java,
             Intent(context, HostActivity::class.java)
                 .putExtra(LockScreenActivity.INTENT_EXTRA_KEEP_UNLOCKED, keepUnlocked)
                 .putExtra(LockScreenActivity.INTENT_EXTRA_NO_BLOCKCHAIN_SERVICE, true)
         )
-        activity = controller.get()
+        val activity = controller.get()
         markHiltInjected(activity)
         activity.walletApplication = mockk(relaxed = true) {
             every { isWalletLoadDegraded } returns false
@@ -267,8 +294,9 @@ class SendCoinsSessionLockTest {
         activity.walletData = mockk(relaxed = true)
         activity.lockScreenBroadcaster = lockScreenBroadcaster
         activity.configuration = mockk(relaxed = true) {
-            every { autoLogoutEnabled } returns true
-            every { remindBackupSeed } returns false
+            every { autoLogoutEnabled } answers { this@SendCoinsSessionLockTest.autoLogoutEnabled }
+            every { remindBackupSeed } returns remindsOfBackup
+            every { lastBackupSeedReminderMoreThan24hAgo() } returns true
             every { pinLength } returns PIN.length
         }
         activity.restartService = mockk(relaxed = true)
@@ -303,20 +331,7 @@ class SendCoinsSessionLockTest {
             },
             true
         )
-        controller.create()
-        screen = SendCoinsFragment().apply {
-            arguments = SendCoinsFragmentArgs(PaymentIntent.fromAddress(ADDRESS, null), quickScan).toBundle()
-        }
-        if (attachLate) {
-            controller.start().resume().visible()
-            idle()
-        }
-        activity.supportFragmentManager.beginTransaction().add(CONTAINER_ID, screen).commitNow()
-        if (!attachLate) {
-            controller.start().resume().visible()
-        }
-        enterAmount.setAmount(NeutralCoin.CENT)
-        idle()
+        return controller
     }
 
     /** Every generated Hilt base in the hierarchy skips its inject(). */
@@ -366,12 +381,12 @@ class SendCoinsSessionLockTest {
         idle()
     }
 
-    /** The correct PIN on this activity's lock screen. */
-    private fun unlock() {
+    /** The correct PIN on the lock screen of the send activity, or of [on]. */
+    private fun unlock(on: LockScreenActivity = activity) {
         sessionTimedOut = false
         ReflectionHelpers.callInstanceMethod<Unit>(
             LockScreenActivity::class.java,
-            activity,
+            on,
             "onCorrectPin",
             ClassParameter.from(String::class.java, PIN)
         )
@@ -788,5 +803,122 @@ class SendCoinsSessionLockTest {
 
         assertEquals(listOf("send prompt", "cancelled"), biometricEvents)
         assertFalse(balanceRevealed)
+    }
+
+    @Test
+    fun aSecondLock_whileTheWalletAlreadyReadsLocked_endsThePin() {
+        open(quickScan = false)
+        timerLocks()
+        assertTrue(activity.walletLocked.value)
+        enterAmount.didAuthorize = true
+
+        timerLocks()
+
+        assertFalse(enterAmount.didAuthorize)
+    }
+
+    @Test
+    fun aLockThatEndsBeforeItIsCollected_endsThePin() {
+        open(quickScan = false)
+        tapBalanceEye()
+        leave()
+
+        // In one main-thread turn: the wallet reads unlocked before and after it.
+        activity.lifecycleScope.launch {
+            logoutListener.captured.onLogout(true)
+            controller.restart()
+        }
+        controller.resume()
+        idle()
+
+        assertFalse(activity.walletLocked.value)
+        assertFalse(balanceRevealed)
+        tapBalanceEye()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun anUnlockThatLeavesForTheBackupReminder_endsThePin_onASendScreenBelow() {
+        open(quickScan = false)
+        tapBalanceEye()
+        leave()
+        sessionTimedOut = true
+        val other = buildHost(keepUnlocked = false, remindsOfBackup = true)
+        other.create().start().resume()
+        assertTrue(other.get().lockScreenDisplayed)
+
+        unlock(on = other.get())
+        assertTrue(other.get().isFinishing)
+        assertEquals(
+            VerifySeedActivity::class.java.name,
+            shadowOf(other.get()).nextStartedActivity?.component?.className
+        )
+        other.pause().stop().destroy()
+        comeBack()
+
+        assertFalse(balanceRevealed)
+        tapSend()
+        assertPinPrompts(2)
+    }
+
+    /** Destroys the screen's view and creates it again, with [whileGone] in between. */
+    private fun recreateView(whileGone: () -> Unit = {}) {
+        activity.supportFragmentManager.beginTransaction().detach(screen).commitNow()
+        assertNull(screen.view)
+        whileGone()
+        activity.supportFragmentManager.beginTransaction().attach(screen).commitNow()
+        idle()
+    }
+
+    @Test
+    fun anEarlierLock_doesNotEndAPinEnteredAfterIt_whenTheScreenOrItsViewStarts() {
+        open(quickScan = false, attachLate = true)
+        timerLocks()
+        unlock()
+        tapBalanceEye()
+        assertPinPrompts(1)
+
+        leave()
+        comeBack()
+        assertTrue(balanceRevealed)
+        recreateView()
+
+        tapSend()
+        assertPinPrompts(1)
+        assertNotNull(confirmation)
+    }
+
+    @Test
+    fun aLockWhileTheScreenHasNoView_endsThePin() {
+        payingMoreThanTheBalance()
+        open(quickScan = false)
+        tapBalanceEye()
+
+        recreateView {
+            timerLocks()
+            unlock()
+        }
+
+        assertFalse(enterAmount.didAuthorize)
+        assertEquals("", errorShown)
+        tapBalanceEye()
+        assertPinPrompts(2)
+    }
+
+    @Test
+    fun aQuickScanWithAutoLogoutOff_showsTheShortfallAtOnce_andKeepsThePinOnReturn() {
+        autoLogoutEnabled = false
+        payingMoreThanTheBalance()
+        open(quickScan = true)
+        assertEquals(insufficientFunds, errorShown)
+        assertFalse(balanceRevealed)
+        tapBalanceEye()
+
+        leave()
+        comeBack()
+
+        assertTrue(balanceRevealed)
+        assertEquals(insufficientFunds, errorShown)
+        assertPinPrompts(1)
     }
 }

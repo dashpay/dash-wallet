@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.SecureActivity
@@ -157,11 +158,17 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
     private val _walletLocked = MutableStateFlow(true)
     val walletLocked = _walletLocked.asStateFlow()
-    private val lockGeneration = java.util.concurrent.atomic.AtomicLong()
-    val walletLockGeneration: Long get() = lockGeneration.get()
+    private val _walletLockCount = MutableStateFlow(0L)
+
+    /**
+     * Changes each time the lock screen goes up (or is updated while up), also when
+     * [walletLocked] already reads true, or reads false again before a collector ran.
+     */
+    val walletLockCount = _walletLockCount.asStateFlow()
+    val walletLockGeneration: Long get() = _walletLockCount.value
 
     private fun markWalletLocked() {
-        lockGeneration.incrementAndGet()
+        _walletLockCount.update { it + 1 }
         _walletLocked.value = true
     }
 
@@ -661,9 +668,11 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
             binding.rootViewSwitcher.displayedChild = 1
             syncLockScreenBackCallback()
             _walletLocked.value = false
-            // After the content is shown again: a listener may now re-show what the lock dismissed.
-            lockScreenBroadcaster.notifyUnlocked()
         }
+        // After the content is shown again: a listener may now re-show what the lock dismissed. Not
+        // in this activity when it leaves for the backup reminder: its lock screen still shows. The
+        // screens of other activities must know of this lock either way.
+        lockScreenBroadcaster.notifyUnlocked()
     }
 
     private fun setLockState(suggestedState: State) {

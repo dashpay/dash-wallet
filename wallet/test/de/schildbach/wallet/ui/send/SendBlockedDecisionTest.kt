@@ -89,19 +89,30 @@ class SendBlockedDecisionTest {
 
     @Test
     fun aQuickScan_countsAsLocked_evenWhenTheSuspendedTimerReadsUnlocked() {
-        assertTrue(isLockedForShortfall(quickScan = true, walletLockedNow = false))
+        assertTrue(isLockedForShortfall(quickScan = true, autoLogoutEnabled = true, walletLockedNow = false))
         val shown = isShortfallShown(
             balanceBehindPin = true,
-            reachedWhileLocked = isLockedForShortfall(quickScan = true, walletLockedNow = false),
+            reachedWhileLocked = isLockedForShortfall(
+                quickScan = true,
+                autoLogoutEnabled = true,
+                walletLockedNow = false
+            ),
             authorized = false
         )
         assertFalse(shown)
     }
 
     @Test
+    fun aQuickScan_withAutoLogoutOff_followsTheWalletsLockState() {
+        assertFalse(isLockedForShortfall(quickScan = true, autoLogoutEnabled = false, walletLockedNow = false))
+        // e.g. the authentication health: still decides.
+        assertTrue(isLockedForShortfall(quickScan = true, autoLogoutEnabled = false, walletLockedNow = true))
+    }
+
+    @Test
     fun anInAppSend_followsTheSessionLockState() {
-        assertFalse(isLockedForShortfall(quickScan = false, walletLockedNow = false))
-        assertTrue(isLockedForShortfall(quickScan = false, walletLockedNow = true))
+        assertFalse(isLockedForShortfall(quickScan = false, autoLogoutEnabled = true, walletLockedNow = false))
+        assertTrue(isLockedForShortfall(quickScan = false, autoLogoutEnabled = true, walletLockedNow = true))
     }
 
     @Test
@@ -109,7 +120,11 @@ class SendBlockedDecisionTest {
         // Opened unlocked: shown before the PIN.
         assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = false, authorized = false))
         // Back after auto-logout: the screen's lock state turns on, so the message is hidden.
-        val lockedAfterResume = isLockedForShortfall(quickScan = false, walletLockedNow = true)
+        val lockedAfterResume = isLockedForShortfall(
+            quickScan = false,
+            autoLogoutEnabled = true,
+            walletLockedNow = true
+        )
         assertFalse(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = false))
         assertTrue(isShortfallShown(balanceBehindPin = true, reachedWhileLocked = lockedAfterResume, authorized = true))
     }

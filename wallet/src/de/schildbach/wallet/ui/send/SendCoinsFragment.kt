@@ -40,7 +40,6 @@ import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet.util.AnrException
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.SendCoinsFragmentBinding
-import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Coin
@@ -112,46 +111,53 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
 
     private fun readLockedNow(): Boolean = isLockedForShortfall(
         quickScan = args.isQuickScan,
+        autoLogoutEnabled = (activity as? LockScreenActivity)?.configuration?.autoLogoutEnabled ?: true,
         walletLockedNow = (activity as? LockScreenActivity)?.isWalletLockedNow ?: true
     )
 
     /**
      * The session locked, or this screen was started (again) on a locked one: a shortfall waits
-     * for the PIN, and a PIN entered on this screen before that no longer counts.
+     * for the PIN, and a PIN entered on this screen before that (Send, the balance eye or Max:
+     * [userAuthorizedDuring] and [EnterAmountFragment.didAuthorize]) no longer counts.
      */
     private fun onSessionLocked() {
         reachedWhileLocked = true
-        revokeAuthorization()
-        updateView()
+        userAuthorizedDuring = false
+        // Without a view (not created yet, or destroyed) there is nothing revealed to hide.
+        if (view != null) {
+            hideBalance()
+            updateView()
+        }
     }
 
     /**
-     * Calls [onSessionLocked] for each lock of the session while the view exists, stopped or not:
-     * the auto-logout timer also locks this activity in the background, and [LockScreenActivity]
-     * then shows it unlocked again on start if it keeps unlocked. A lock that another activity's
-     * lock screen handled while this one was stopped is seen by the unlock that ended it.
+     * Calls [onSessionLocked] for each lock of the session from now on while the fragment exists,
+     * stopped or not: the auto-logout timer also locks this activity in the background, and
+     * [LockScreenActivity] then shows it unlocked again on start if it keeps unlocked. The locks
+     * are counted, so none is missed because the wallet already read locked or was unlocked at
+     * once. A lock that another activity's lock screen handled while this one was stopped is seen
+     * by the unlock that ended it.
      */
     private fun observeSessionLocks() {
         val lockScreenActivity = requireActivity() as LockScreenActivity
-        viewLifecycleOwner.lifecycleScope.launch {
-            lockScreenActivity.walletLocked
-                // True until the activity first starts: not a lock yet, see onStart.
-                .dropWhile { locked -> locked }
-                .filter { locked -> locked }
+        val locksBefore = lockScreenActivity.walletLockGeneration
+        lifecycleScope.launch {
+            lockScreenActivity.walletLockCount
+                .filter { it != locksBefore }
                 .collect { onSessionLocked() }
         }
-        viewLifecycleOwner.lifecycleScope.launch {
+        lifecycleScope.launch {
             lockScreenBroadcaster.unlocked.collect { onSessionLocked() }
         }
     }
 
-    /**
-     * The PIN entered on this screen (Send, the balance eye or Max: [userAuthorizedDuring] and
-     * [EnterAmountFragment.didAuthorize]) no longer counts, and a balance revealed behind the PIN
-     * is hidden again. The next PIN on this screen allows them again.
-     */
-    private fun revokeAuthorization() {
-        userAuthorizedDuring = false
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        observeSessionLocks()
+    }
+
+    /** Hides a balance revealed behind the PIN; the next PIN on this screen allows it again. */
+    private fun hideBalance() {
         if (requirePinForBalance && binding.paymentHeader.revealBalance) {
             binding.paymentHeader.triggerRevealBalance()
             viewModel.maxOutputAmount.value?.let { balance ->
@@ -165,7 +171,9 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
 
         viewModel.isQuickSend = args.isQuickScan
         // A lock seen before a configuration change stays: never shown again without the PIN.
-        reachedWhileLocked = savedInstanceState?.getBoolean(STATE_REACHED_WHILE_LOCKED) == true
+        // Nor is one seen while there was no view.
+        reachedWhileLocked = reachedWhileLocked ||
+            savedInstanceState?.getBoolean(STATE_REACHED_WHILE_LOCKED) == true
         binding.titleBar.setNavigationOnClickListener {
             requireActivity().finish()
         }
@@ -262,8 +270,6 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         // as its back arrow does; the transaction history shows whether it went out.
         PaymentOutcomeUnknownWarning(this) { activity?.finish() }
             .keepShownWhile(viewModel.paymentOutcomeUnknown, lockScreenBroadcaster.unlocked) { updateView() }
-
-        observeSessionLocks()
     }
 
     protected open fun updateView() {
@@ -740,9 +746,13 @@ internal fun isShortfallShown(
 /**
  * Whether the send screen counts as reached without an unlocked session, for [isShortfallShown].
  * A quick scan ([quickScan]: the lock screen's Scan to Send, the launcher shortcut, the widget)
- * always does: its scanner suspends the auto-logout timer (resetting it), so [walletLockedNow] may
- * read unlocked though no PIN was entered. Otherwise the session's lock state
+ * always does while auto-logout is on ([autoLogoutEnabled]): its scanner suspends the auto-logout
+ * timer (resetting it), so [walletLockedNow] may read unlocked though no PIN was entered. With
+ * auto-logout off there is no session to unlock. Otherwise the session's lock state
  * ([LockScreenActivity.isWalletLockedNow]).
  */
-internal fun isLockedForShortfall(quickScan: Boolean, walletLockedNow: Boolean): Boolean =
-    quickScan || walletLockedNow
+internal fun isLockedForShortfall(
+    quickScan: Boolean,
+    autoLogoutEnabled: Boolean,
+    walletLockedNow: Boolean
+): Boolean = walletLockedNow || (quickScan && autoLogoutEnabled)
