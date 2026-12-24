@@ -291,10 +291,13 @@ class BiometricHelper(context: Context, private val configuration: Configuration
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    if (currentPrompt === prompt) {
+                    // A success held while the activity was stopped (see cancelPending) goes to
+                    // the prompt created last in this activity, which may be a newer one: the
+                    // cipher tells which prompt the finger was for.
+                    if (currentPrompt === prompt && result.cryptoObject?.cipher === cryptoObject.cipher) {
                         callback.onAuthenticationSucceeded(result)
                     } else {
-                        log.info("biometric success ignored: the prompt was cancelled")
+                        log.info("biometric success ignored: the prompt it was for was cancelled")
                         callback.onAuthenticationError(BiometricPrompt.ERROR_CANCELED, "")
                     }
                 }

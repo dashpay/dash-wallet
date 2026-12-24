@@ -62,6 +62,7 @@ class AmountView(context: Context, attrs: AttributeSet) : ConstraintLayout(conte
     private var onCurrencyToggleClicked: (() -> Unit)? = null
     private var onDashToFiatChanged: ((Boolean) -> Unit)? = null
     private var onAmountChanged: ((Coin, Fiat?) -> Unit)? = null
+    private var onAmountPasted: (() -> Unit)? = null
 
     private var currencySymbol = "$"
     private var isCurrencySymbolFirst = true
@@ -180,6 +181,10 @@ class AmountView(context: Context, attrs: AttributeSet) : ConstraintLayout(conte
         onAmountChanged = listener
     }
 
+    fun setOnAmountPasted(listener: () -> Unit) {
+        onAmountPasted = listener
+    }
+
     private fun updateCurrency() {
         exchangeRate?.let { rate ->
             val currencyFormat = (NumberFormat.getCurrencyInstance() as DecimalFormat).apply {
@@ -263,7 +268,10 @@ class AmountView(context: Context, attrs: AttributeSet) : ConstraintLayout(conte
             popupMenu.inflate(R.menu.paste_menu)
             popupMenu.setOnMenuItemClickListener { item ->
                 when (item.itemId) {
-                    R.id.paste_menu_item -> input = clipboardText
+                    R.id.paste_menu_item -> {
+                        input = clipboardText
+                        onAmountPasted?.invoke()
+                    }
                 }
                 true
             }

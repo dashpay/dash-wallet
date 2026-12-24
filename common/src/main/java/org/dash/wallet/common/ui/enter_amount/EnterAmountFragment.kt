@@ -343,6 +343,9 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
             viewModel._amount.value = dash
             fiat?.let { viewModel._fiatAmount.value = it }
         }
+
+        // The user's own amount now, as after a Backspace.
+        binding.amountView.setOnAmountPasted { maxSelected = false }
     }
 
     private suspend fun onMaxAmountButtonClick() {

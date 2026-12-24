@@ -2,6 +2,9 @@ package de.schildbach.wallet.ui.send
 
 import android.app.Activity
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -10,6 +13,7 @@ import android.os.Looper
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.biometric.BiometricPrompt
 import androidx.datastore.preferences.core.Preferences
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.Fragment
@@ -26,6 +30,7 @@ import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.livedata.CheckPinLiveData
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.security.BiometricHelper
+import de.schildbach.wallet.security.FingerprintStorage
 import de.schildbach.wallet.ui.CheckPinDialog
 import de.schildbach.wallet.ui.CheckPinViewModel
 import de.schildbach.wallet.ui.LockScreenActivity
@@ -57,6 +62,7 @@ import org.dash.wallet.common.ui.dialogs.PaymentOutcomeUnknownWarning
 import org.dash.wallet.common.ui.enter_amount.AmountView
 import org.dash.wallet.common.ui.enter_amount.EnterAmountFragment
 import org.dash.wallet.common.ui.enter_amount.EnterAmountViewModel
+import org.dash.wallet.common.ui.enter_amount.NumericKeyboardView
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -71,10 +77,12 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowPopupMenu
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import org.dash.wallet.common.money.Coin as NeutralCoin
 import org.dash.wallet.common.R as CommonR
+import javax.crypto.Cipher
 import kotlin.coroutines.resume
 
 /**
@@ -100,7 +108,9 @@ class SendCoinsSessionLockTest {
         lateinit var viewModels: Map<Class<*>, ViewModel>
         override val defaultViewModelProviderFactory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T = viewModels.getValue(modelClass) as T
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                // androidx's own (BiometricViewModel) is the real one.
+                (viewModels[modelClass] ?: ViewModelProvider.NewInstanceFactory().create(modelClass)) as T
         }
 
         override fun onCreateWithWallet(savedInstanceState: Bundle?) {
@@ -181,11 +191,56 @@ class SendCoinsSessionLockTest {
         }
     }
 
+    /** What the screens use: [biometrics], or the real helper ([useRealBiometrics]). */
+    private var biometricHelper = biometrics
+    private val ciphers = mutableListOf<Cipher>()
+
+    /** The real helper and androidx prompt, without a keystore or a sensor. */
+    private fun useRealBiometrics() {
+        val context = RuntimeEnvironment.getApplication()
+        shadowOf(context.getSystemService(KeyguardManager::class.java)).apply {
+            setIsDeviceSecure(true)
+            setIsKeyguardSecure(true)
+        }
+        biometricHelper = spyk(BiometricHelper(context, mockk(relaxed = true))) {
+            every { isEnabled } returns true
+            every { requiresEnabling } returns false
+        }
+        ReflectionHelpers.setField(
+            BiometricHelper::class.java,
+            biometricHelper,
+            "fingerprintStorage",
+            mockk<FingerprintStorage>(relaxed = true) {
+                every { createCipher(any()) } answers { mockk<Cipher>(relaxed = true).also { ciphers += it } }
+                every { decipherPassword(any()) } returns PIN
+            }
+        )
+        promptWithBiometrics()
+    }
+
+    /** The sensor accepts a finger for the real prompt that was created with [cipher]. */
+    private fun acceptFinger(cipher: Cipher) {
+        @Suppress("UNCHECKED_CAST")
+        val type = Class.forName("androidx.biometric.BiometricViewModel") as Class<ViewModel>
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            type,
+            ViewModelProvider(activity)[type],
+            "setAuthenticationResult",
+            ClassParameter.from(
+                BiometricPrompt.AuthenticationResult::class.java,
+                mockk<BiometricPrompt.AuthenticationResult> {
+                    every { cryptoObject } returns BiometricPrompt.CryptoObject(cipher)
+                }
+            )
+        )
+        idle()
+    }
+
     /** Send's own prompts are biometric from now on. */
     private fun promptWithBiometrics() {
         coEvery { authManager.authenticate(any(), any<Boolean>()) } coAnswers {
             suspendCancellableCoroutine { continuation ->
-                biometrics.getPassword(activity, false) { pin, _ -> continuation.resume(pin) }
+                biometricHelper.getPassword(activity, false) { pin, _ -> continuation.resume(pin) }
             }
         }
     }
@@ -214,7 +269,7 @@ class SendCoinsSessionLockTest {
         every { contactData } returns MutableLiveData()
         every { sendOutcome } returns this@SendCoinsSessionLockTest.sendOutcome
         every { paymentOutcomeUnknown } returns this@SendCoinsSessionLockTest.paymentOutcomeUnknown
-        every { biometricHelper } returns biometrics
+        every { biometricHelper } answers { this@SendCoinsSessionLockTest.biometricHelper }
         every { consumeSendOutcome(any()) } answers { this@SendCoinsSessionLockTest.sendOutcome.value = null; true }
         every { dryRunException } returns null
         every { everythingPlausible() } returns true
@@ -307,7 +362,7 @@ class SendCoinsSessionLockTest {
         // PinRetryController's class initializer reads the application's preferences.
         ReflectionHelpers.setStaticField(WalletApplication::class.java, "instance", activity.walletApplication)
         activity.pinRetryController = mockk(relaxed = true)
-        activity.biometricHelper = biometrics
+        activity.biometricHelper = biometricHelper
         activity.packageInfoProvider = mockk(relaxed = true)
         activity.authenticationManager = authManager
         activity.analyticsService = mockk(relaxed = true)
@@ -1145,5 +1200,122 @@ class SendCoinsSessionLockTest {
 
         assertAmountIs(NeutralCoin.CENT)
         assertFalse(balanceRevealed)
+    }
+
+    /** A finger for Send is accepted while the activity is stopped, and then the session locks. */
+    private fun lockedWithASendFingerHeld() {
+        useRealBiometrics()
+        open(quickScan = false, keepUnlocked = false)
+        tapSend()
+        leave()
+        acceptFinger(ciphers.single())
+        timerLocks()
+
+        comeBack()
+
+        assertTrue("still locked", activity.lockScreenDisplayed)
+        assertNull(confirmation)
+        val keyboard = activity.findViewById<View>(R.id.numeric_keyboard)
+        assertTrue("the PIN can be entered", keyboard.isShown && keyboard.isEnabled)
+    }
+
+    @Test
+    fun aFingerForSend_doesNotUnlockTheWallet_thePinDoes() {
+        lockedWithASendFingerHeld()
+
+        unlock()
+
+        assertFalse(activity.lockScreenDisplayed)
+    }
+
+    @Test
+    fun aFingerForSend_doesNotUnlockTheWallet_aFingerForTheLockScreenDoes() {
+        lockedWithASendFingerHeld()
+
+        acceptFinger(ciphers.last())
+
+        assertFalse(activity.lockScreenDisplayed)
+    }
+
+    @Test
+    fun aFingerForSend_doesNotUnlockTheWallet_theFingerprintButtonStillWorks() {
+        lockedWithASendFingerHeld()
+        val prompts = ciphers.size
+
+        click(activity.findViewById(R.id.action_login_with_fingerprint))
+        assertEquals(prompts + 1, ciphers.size)
+        acceptFinger(ciphers.last())
+
+        assertFalse(activity.lockScreenDisplayed)
+    }
+
+    private fun paste(amount: String) {
+        val clipboard = activity.getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText("", amount))
+        enterAmount.requireView().findViewById<View>(CommonR.id.input_container).performLongClick()
+        idle()
+        val menu = ShadowPopupMenu.getLatestPopupMenu().menu
+        assertTrue(menu.performIdentifierAction(CommonR.id.paste_menu_item, 0))
+        idle()
+    }
+
+    @Test
+    fun anAmountPastedOverMax_staysAfterALock() {
+        open(quickScan = false)
+        tapMax()
+        paste("0.25")
+
+        timerLocks()
+        unlock()
+
+        assertAmountIs(NeutralCoin.parseCoin("0.25"))
+    }
+
+    @Test
+    fun anAmountPastedOverMax_staysInARestoredScreen() {
+        open(quickScan = false)
+        tapMax()
+        paste("0.25")
+
+        destroyAndRestore()
+
+        assertAmountIs(NeutralCoin.parseCoin("0.25"))
+    }
+
+    @Test
+    fun anAmountPastedOverMax_countsAsTyped_alsoIfItIsTheSame() {
+        open(quickScan = false)
+        tapMax()
+        paste("1")
+
+        timerLocks()
+        unlock()
+
+        assertAmountIs(NeutralCoin.COIN)
+    }
+
+    @Test
+    fun anAmountPastedOverMax_canBeEditedWithTheKeyboard() {
+        open(quickScan = false)
+        tapMax()
+        val keyboard = enterAmount.requireView().findViewById<NumericKeyboardView>(CommonR.id.keyboard_view)
+        keyboard.onKeyboardActionListener?.onNumber(5)
+        assertAmountIs(NeutralCoin.COIN)
+
+        paste("0.2")
+        keyboard.onKeyboardActionListener?.onNumber(5)
+
+        assertAmountIs(NeutralCoin.parseCoin("0.25"))
+    }
+
+    @Test
+    fun maxAfterAPaste_isClearedByALock() {
+        open(quickScan = false)
+        paste("0.25")
+        tapMax()
+
+        timerLocks()
+
+        assertAmountCleared()
     }
 }
