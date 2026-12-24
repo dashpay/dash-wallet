@@ -72,6 +72,9 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
         const val REQUEST_KEY = "ContactPayChoiceSheet_result"
         const val KEY_CHOICE = "choice"
         const val KEY_CONTACT_USER_ID = "contact_user_id"
+
+        /** The chosen recipient's username, for External Send to name a contact whose profile is not cached. */
+        const val KEY_CONTACT_USERNAME = "contact_username"
         const val CHOICE_CORE = "core"
         const val CHOICE_SHIELDED = "shielded"
 
@@ -123,16 +126,19 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
                 ContactPayChoiceContent(
                     state = state,
                     onClose = ::dismiss,
-                    onCore = { choose(CHOICE_CORE, state.contactUserId) },
-                    onShielded = { choose(CHOICE_SHIELDED, state.contactUserId) },
+                    onCore = { choose(CHOICE_CORE, state.contactUserId, state.username) },
+                    onShielded = { choose(CHOICE_SHIELDED, state.contactUserId, state.username) },
                     onCheckAgain = viewModel::recheck
                 )
             }
         }
     }
 
-    private fun choose(choice: String, contactUserId: String) {
-        setFragmentResult(REQUEST_KEY, bundleOf(KEY_CHOICE to choice, KEY_CONTACT_USER_ID to contactUserId))
+    private fun choose(choice: String, contactUserId: String, username: String) {
+        setFragmentResult(
+            REQUEST_KEY,
+            bundleOf(KEY_CHOICE to choice, KEY_CONTACT_USER_ID to contactUserId, KEY_CONTACT_USERNAME to username)
+        )
         dismiss()
     }
 }
@@ -149,6 +155,7 @@ private fun shieldedStatus(shielded: ShieldedAvailability): String = stringResou
             ShieldedUnavailableReason.USERNAME_MOVED -> R.string.contact_pay_choice_username_moved
             ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING -> R.string.contact_pay_choice_payment_pending
             ShieldedUnavailableReason.USERNAME_UNKNOWN -> R.string.contact_pay_choice_username_unknown
+            ShieldedUnavailableReason.USERNAME_NOT_FOUND -> R.string.contact_pay_choice_username_not_found
         }
     }
 )
@@ -184,21 +191,24 @@ internal fun ContactPayChoiceContent(
         Menu {
             val coreAvailable = state.core == CoreAvailability.Available
             val coreCouldNotCheck = state.core == CoreAvailability.CouldNotCheck
-            ActionItem(
-                title = stringResource(R.string.contact_pay_choice_core),
-                icon = org.dash.wallet.common.R.drawable.ic_dash_blue_filled,
-                // Could not be checked keeps the row live for its Check again button only.
-                enabled = coreAvailable || coreCouldNotCheck,
-                subtitle = if (coreCouldNotCheck) {
-                    stringResource(R.string.contact_pay_choice_could_not_check)
-                } else {
-                    null
-                },
-                trailingButtonText = if (coreCouldNotCheck) stringResource(R.string.contact_pay_choice_check_again) else null,
-                trailingButtonStyle = Style.TintedBlue,
-                onTrailingButtonClick = if (coreCouldNotCheck) onCheckAgain else null,
-                onClick = if (coreAvailable) onCore else null
-            )
+            // Never offered to a non-contact (MO-1245): the row is not shown at all.
+            if (state.core != CoreAvailability.NotOffered) {
+                ActionItem(
+                    title = stringResource(R.string.contact_pay_choice_core),
+                    icon = org.dash.wallet.common.R.drawable.ic_dash_blue_filled,
+                    // Could not be checked keeps the row live for its Check again button only.
+                    enabled = coreAvailable || coreCouldNotCheck,
+                    subtitle = if (coreCouldNotCheck) {
+                        stringResource(R.string.contact_pay_choice_could_not_check)
+                    } else {
+                        null
+                    },
+                    trailingButtonText = if (coreCouldNotCheck) stringResource(R.string.contact_pay_choice_check_again) else null,
+                    trailingButtonStyle = Style.TintedBlue,
+                    onTrailingButtonClick = if (coreCouldNotCheck) onCheckAgain else null,
+                    onClick = if (coreAvailable) onCore else null
+                )
+            }
             val shielded = state.shielded
             val couldNotCheck = shielded == ShieldedAvailability.CouldNotCheck
             ActionItem(

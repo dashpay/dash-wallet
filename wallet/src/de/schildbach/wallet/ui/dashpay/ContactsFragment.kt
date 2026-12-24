@@ -41,20 +41,14 @@ import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.ui.*
 import de.schildbach.wallet.ui.dashpay.user.DashPayUserBottomSheet
 import de.schildbach.wallet.ui.main.MainViewModel
-import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
-import de.schildbach.wallet.ui.send.SendCoinsActivity
-import de.schildbach.wallet.ui.util.InputParser
+import de.schildbach.wallet.ui.payments.send.ExternalSendFragment
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.FragmentContactsRootBinding
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
-import org.bitcoinj.core.PrefixedChecksummedBytes
-import org.bitcoinj.core.Transaction
-import org.bitcoinj.core.VerificationException
-import org.dash.wallet.common.data.PaymentIntent
 import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
@@ -154,7 +148,9 @@ class ContactsFragment : Fragment(),
         ) { _, bundle ->
             val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
             when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
-                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) payOnCore(contactUserId)
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) {
+                    payOnCore(contactUserId, bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USERNAME))
+                }
                 ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
             }
         }
@@ -536,7 +532,7 @@ class ContactsFragment : Fragment(),
                         if (contactPayChoiceGate.isEnabled()) {
                             ContactPayChoiceSheet.show(childFragmentManager, usernameSearchResult.dashPayProfile)
                         } else {
-                            payOnCore(contactUserId)
+                            payOnCore(contactUserId, usernameSearchResult.dashPayProfile.username)
                         }
                     } finally {
                         payChoiceOpening.release()
@@ -546,9 +542,12 @@ class ContactsFragment : Fragment(),
         }
     }
 
-    /** The contact payment on Core: SendCoins with the contact's identity id, as Send to username always did. */
-    private fun payOnCore(contactUserId: String) {
-        handleString(contactUserId, true, R.string.scan_to_pay_username_dialog_message)
+    /**
+     * The contact payment on Core: External Send with the contact, as the profile sheet and Send
+     * to username pay a contact. Both screens are in `nav_home`, so back returns here.
+     */
+    private fun payOnCore(contactUserId: String, username: String?) {
+        ExternalSendFragment.payContact(findNavController(), contactUserId, username)
     }
 
     override fun onAcceptRequest(usernameSearchResult: UsernameSearchResult, position: Int) {
@@ -569,49 +568,6 @@ class ContactsFragment : Fragment(),
             getString(R.string.accept_contact_request_error_message),
             getString(R.string.button_ok)
         ).show(requireActivity())
-    }
-
-    private fun handleString(input: String, fireAction: Boolean, errorDialogTitleResId: Int) {
-        object : InputParser.StringInputParser(input, true) {
-
-            override fun handlePaymentIntent(paymentIntent: PaymentIntent) {
-                if (fireAction) {
-                    paymentIntent.source = arguments?.getString(ARG_SOURCE) ?: ""
-                    SendCoinsActivity.start(requireContext(), null, paymentIntent, true)
-                } else {
-
-                }
-            }
-
-            override fun error(ex: Exception?, messageResId: Int, vararg messageArgs: Any) {
-                if (fireAction) {
-                    val dialog = AdaptiveDialog.create(
-                        R.drawable.ic_error,
-                        getString(errorDialogTitleResId),
-                        if (messageArgs.isNotEmpty()) {
-                            getString(messageResId, messageArgs)
-                        } else {
-                            getString(messageResId)
-                        },
-                        getString(R.string.button_close),
-                        null
-                    )
-                    dialog.isMessageSelectable = true
-                    dialog.show(requireActivity())
-                } else {
-                    // pass
-                }
-            }
-
-            override fun handlePrivateKey(key: PrefixedChecksummedBytes) {
-                // ignore
-            }
-
-            @Throws(VerificationException::class)
-            override fun handleDirectTransaction(tx: Transaction) {
-                // ignore
-            }
-        }.parse()
     }
 }
 

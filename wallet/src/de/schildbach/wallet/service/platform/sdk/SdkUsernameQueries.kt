@@ -42,8 +42,8 @@ import javax.inject.Singleton
 interface SdkDpnsSource {
     /**
      * Resolve a DPNS name to its record JSON (`{"identityId": "<base58>"}`),
-     * or null if the SDK returned no payload. "Name not found" surfaces as
-     * a thrown [DashSdkError] (see [SdkDpnsMapping.isNotFound]).
+     * or null if the SDK returned no payload. An unregistered name surfaces
+     * as a thrown [DashSdkError] (see [SdkDpnsMapping.isUnregisteredName]).
      */
     suspend fun resolve(name: String): String?
 
@@ -101,16 +101,19 @@ internal class DashSdkDpnsSource(private val service: DashSdkService) : SdkDpnsS
 object SdkDpnsMapping {
 
     /**
-     * True when [t] is the SDK's "name is not registered" outcome, which the
-     * FFI reports as an error rather than a null payload
-     * (`rs-sdk-ffi/src/dpns/queries/resolve.rs` returns
-     * `InternalError("Name '<x>' not found")`; a dedicated NotFound code is
-     * an SDK gap). Matching NotFound too keeps this correct if the FFI is
-     * fixed to use the proper code.
+     * True only when [t] is the SDK's proven "nobody holds [queriedName]"
+     * answer to `dpns.resolve(queriedName)`. The FFI reports it as an error
+     * rather than a null payload: `rs-sdk-ffi/src/dpns/queries/resolve.rs`
+     * returns exactly `InternalError("Name '<queriedName>' not found")` for
+     * `Ok(None)`, and wraps every failure as `"Failed to resolve DPNS name:
+     * …"`. Anything else is a failure, whatever its words: a missing DPNS
+     * contract, an HTTP 404 or a quorum refetch can say "not found", and the
+     * SDK's NotFound code is also assigned by substring and to missing
+     * dependencies. Reading one of those as an absent name would turn a
+     * contact into a stranger and pay a link's address.
      */
-    fun isNotFound(t: Throwable): Boolean =
-        t is DashSdkError.NotFound ||
-            (t is DashSdkError && t.message?.contains("not found", ignoreCase = true) == true)
+    fun isUnregisteredName(t: Throwable, queriedName: String): Boolean =
+        t is DashSdkError.InternalError && t.message == "Name '$queriedName' not found"
 
     /**
      * A minimal, locally-built DPNS [DataContract] — just enough for the
@@ -179,6 +182,31 @@ object SdkDpnsMapping {
                 ?: Names.DEFAULT_PARENT_DOMAIN
             domainDocument(label, normalizedLabel, parentDomain, ownerId, identityId, contract)
         }
+    }
+
+    /**
+     * The names in a `dpns.search` payload (JSON array) as [ResolvedUsername]s, or null when the
+     * payload is malformed: not an array, or ANY entry that is not an object with a `label`, a
+     * `normalizedLabel` and a 32-byte base58 `ownerId` (and, when present, `recordsIdentityId`).
+     * One bad entry fails the whole payload — skipping it could turn a name that exists into
+     * "no results" / "not found". The caller fails closed on null.
+     */
+    fun resolvedUsernamesFromSearchJson(json: String): List<ResolvedUsername>? {
+        val array = parseOrNull(json)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        val names = ArrayList<ResolvedUsername>(array.size())
+        for (element in array) {
+            val obj = (element as? JsonObject) ?: return null
+            val label = obj.stringOrNull("label")?.takeIf { it.isNotEmpty() } ?: return null
+            val normalizedLabel = obj.stringOrNull("normalizedLabel")?.takeIf { it.isNotEmpty() } ?: return null
+            val ownerId = obj.stringOrNull("ownerId")?.takeIf { decodeIdentityId(it) != null } ?: return null
+            val identityId = if (obj.has("recordsIdentityId")) {
+                obj.stringOrNull("recordsIdentityId")?.takeIf { decodeIdentityId(it) != null } ?: return null
+            } else {
+                ownerId
+            }
+            names += ResolvedUsername(label, normalizedLabel, identityId)
+        }
+        return names
     }
 
     private fun domainDocument(
@@ -400,22 +428,19 @@ class SdkUsernameQueries internal constructor(
 
     /**
      * One `sdk.dpns.usernames` call mapped to synthetic domain documents.
-     * NotFound / no payload = identity holds no names (empty list, dashj
-     * parity); malformed payload = null (caller falls back to dashj); other
-     * SDK errors propagate to the caller's catch.
+     * An identity without names comes back as `[]` and no payload as null
+     * (both an empty list, dashj parity); malformed payload = null (caller
+     * falls back to dashj). Every thrown error, including one that says "not
+     * found", is a failure and propagates to the caller's catch: the FFI
+     * never reports "no names" as an error (`usernames.rs`).
      */
     private suspend fun usernamesDocuments(identityId: String, contract: DataContract): List<Document>? {
         // Bounded per round trip (see boundedSdkPlatformQuery): this is also the
         // per-identity call of the getList batch, so a single TLS-broken node
         // costs seconds and drops the whole batch to dashj instead of stalling
         // it for ~1.8 min per contact.
-        val payload = try {
-            boundedSdkPlatformQuery("dpns.usernames") {
-                source.usernames(identityId, USERNAMES_LIMIT)
-            }
-        } catch (e: Exception) {
-            if (SdkDpnsMapping.isNotFound(e)) return emptyList()
-            throw e
+        val payload = boundedSdkPlatformQuery("dpns.usernames") {
+            source.usernames(identityId, USERNAMES_LIMIT)
         } ?: return null
         val json = payload.orElse(null) ?: return emptyList()
         return SdkDpnsMapping.documentsFromSearchJson(json, contract).also {
@@ -432,7 +457,7 @@ class SdkUsernameQueries internal constructor(
         val payload = try {
             boundedSdkPlatformQuery("dpns.resolve") { source.resolve(normalized) }
         } catch (e: Exception) {
-            if (SdkDpnsMapping.isNotFound(e)) {
+            if (SdkDpnsMapping.isUnregisteredName(e, normalized)) {
                 // dashj parity: names.get returns null for unregistered names.
                 return Resource.success(null)
             }
@@ -453,7 +478,7 @@ class SdkUsernameQueries internal constructor(
         val payload = try {
             boundedSdkPlatformQuery("dpns.resolve") { source.resolve(normalized) }
         } catch (e: Exception) {
-            if (SdkDpnsMapping.isNotFound(e)) return emptyList()
+            if (SdkDpnsMapping.isUnregisteredName(e, normalized)) return emptyList()
             throw e
         } ?: return null // timed out → dashj fallback, same as a malformed payload
         val json = payload.orElse(null) ?: return emptyList()
@@ -466,6 +491,34 @@ class SdkUsernameQueries internal constructor(
      * The runtime flag, re-read from DataStore on every lookup so toggling
      * (either direction) is instant. Default and error value: false.
      */
+    /**
+     * DPNS names starting with [prefix] (compared as DPNS compares them, [Names.normalizeString]),
+     * read through the SDK alone, for Send to username (MO-1245). Unlike the reads above it has
+     * no flag and no dashj fallback: it throws on every failure (SDK down, timeout, malformed or
+     * missing payload), so a failed search is never "no results".
+     */
+    suspend fun searchUsernames(prefix: String, limit: Int): List<ResolvedUsername> {
+        val normalized = Names.normalizeString(prefix.trim())
+        if (normalized.isEmpty()) return emptyList()
+        val payload = boundedSdkPlatformQuery("dpns.search") { source.search(normalized, limit) }
+            ?: throw IllegalStateException("username search timed out")
+        val json = payload.orElse(null) ?: throw IllegalStateException("username search returned no payload")
+        return SdkDpnsMapping.resolvedUsernamesFromSearchJson(json)
+            ?: throw IllegalStateException("malformed username search payload")
+    }
+
+    /**
+     * The identity [username] resolves to now, read through the SDK alone (MO-1245): the search
+     * result whose normalized label equals [username]'s. Null when Platform has no such name (the
+     * search answered and holds no exact match); throws on every failure ([searchUsernames]), so
+     * a failed lookup is never "not found". No error message is read to tell them apart.
+     */
+    suspend fun resolveUsername(username: String): ResolvedUsername? {
+        val normalized = Names.normalizeString(username.trim())
+        if (normalized.isEmpty()) return null
+        return searchUsernames(normalized, RESOLVE_SEARCH_LIMIT).firstOrNull { it.normalizedLabel == normalized }
+    }
+
     private suspend fun isEnabled(): Boolean = try {
         dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) == true
     } catch (e: Exception) {
@@ -491,5 +544,18 @@ class SdkUsernameQueries internal constructor(
          * `getListHelper` run with the DAPI document-query cap of 100.
          */
         private const val USERNAMES_LIMIT = 100
+
+        /**
+         * Names the exact-match lookup reads: the search is by prefix and ordered by normalized
+         * label, so the exact name (the shortest) comes first; the margin covers labels that
+         * normalize alike.
+         */
+        private const val RESOLVE_SEARCH_LIMIT = 10
     }
 }
+
+/**
+ * A DPNS name as the SDK's search returns it: its [label], the [normalizedLabel] Platform indexes
+ * it under, and the [identityId] (base58) it resolves to.
+ */
+data class ResolvedUsername(val label: String, val normalizedLabel: String, val identityId: String)

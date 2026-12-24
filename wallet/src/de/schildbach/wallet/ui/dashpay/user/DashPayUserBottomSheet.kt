@@ -86,7 +86,7 @@ import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceOpening
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceSheet
-import de.schildbach.wallet.ui.payments.send.ExternalSendViewModel
+import de.schildbach.wallet.ui.payments.send.ExternalSendFragment
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet.ui.transactions.TransactionDetailsDialogFragment
 import de.schildbach.wallet_test.R
@@ -156,7 +156,9 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
         ) { _, bundle ->
             val contactUserId = bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USER_ID)
             when (bundle.getString(ContactPayChoiceSheet.KEY_CHOICE)) {
-                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) startPayActivity(contactUserId)
+                ContactPayChoiceSheet.CHOICE_CORE -> if (!contactUserId.isNullOrEmpty()) {
+                    startPayActivity(contactUserId, bundle.getString(ContactPayChoiceSheet.KEY_CONTACT_USERNAME))
+                }
                 ContactPayChoiceSheet.CHOICE_SHIELDED -> ContactPayChoiceSheet.showShieldedComingSoon(requireActivity())
             }
         }
@@ -212,7 +214,7 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
             },
             onIgnoreClick = { /* Ignore is disabled until the backend flow exists; see RequestReceivedCard. */ },
             onPayClick = {
-                state.userData?.let { userData -> onPay(userData.dashPayProfile) }
+                state.userData?.let { userData -> onPay(userData) }
             },
             onNotificationClick = { item ->
                 // txId resolves from the dashj tx when present and from the display-cache rowId
@@ -317,15 +319,17 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
      * Pay: with the shielded runtime on, the Core / Shielded choice first (MO-1244); otherwise
      * (or when the flag cannot be read) Core straight away, as before.
      */
-    private fun onPay(profile: DashPayProfile) {
+    private fun onPay(userData: UsernameSearchResult) {
+        val profile = userData.dashPayProfile
         // Claimed before suspending: a second tap while the gate is read does nothing.
         if (!payChoiceOpening.tryClaim()) return
         viewLifecycleOwner.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 if (contactPayChoiceGate.isEnabled()) {
                     ContactPayChoiceSheet.show(childFragmentManager, profile)
-                } else {
-                    startPayActivity(profile.userId)
+                } else if (userData.requestReceived) {
+                    // Core only ever pays someone whose request the wallet holds (MO-1245).
+                    startPayActivity(profile.userId, profile.username)
                 }
             } finally {
                 payChoiceOpening.release()
@@ -337,13 +341,13 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
      * Pay this contact in External Send (from Core, at their contact address), wherever the
      * sheet is shown: MainActivity hosts that screen, and brings it up over its current page.
      */
-    private fun startPayActivity(contactUserId: String) {
+    private fun startPayActivity(contactUserId: String, username: String?) {
         val activity = requireActivity()
         startActivity(
             MainActivity.createIntent(
                 activity,
                 R.id.externalSendFragment,
-                bundleOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to contactUserId)
+                ExternalSendFragment.contactArgs(contactUserId, username)
             )
         )
         dismiss()
@@ -484,7 +488,9 @@ private fun UserInfoCard(
             isNetworkError = state.networkError,
             onSendOrAcceptClick = onSendOrAcceptClick,
             onPayClick = onPayClick,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth(),
+            showShieldedPay = !userData.requestReceived && showsPay(userData, state.shieldedAddressRead),
+            canSendContactRequest = state.hasIdentity
         )
     }
 }

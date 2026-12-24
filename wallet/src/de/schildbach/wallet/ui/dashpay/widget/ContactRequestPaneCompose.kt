@@ -46,52 +46,69 @@ fun ContactRequestPaneCompose(
     isNetworkError: Boolean,
     onSendOrAcceptClick: () -> Unit,
     onPayClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /**
+     * MO-1245: Pay for someone who is not (yet) a contact, whose profile publishes a shielded
+     * address; shown under the contact-request button. Contacts get Pay from their relationship.
+     */
+    showShieldedPay: Boolean = false,
+    /** False for a payer without an identity, who cannot send a contact request. */
+    canSendContactRequest: Boolean = true
 ) {
     val relationship = resolveRelationship(userData.type, sendContactRequestState)
     val username = userData.username
+    val payButton: @Composable () -> Unit = {
+        DashButton(
+            text = stringResource(R.string.send_button_label),
+            leadingIcon = MyImages.DashDWhite,
+            style = Style.FilledBlue,
+            onClick = onPayClick
+        )
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         when (relationship) {
-            ContactRelation.Relationship.NONE ->
-                DashButton(
-                    text = stringResource(R.string.send_contact_request_short),
-                    style = Style.FilledBlue,
-                    isEnabled = !isNetworkError,
-                    onClick = onSendOrAcceptClick
-                )
+            ContactRelation.Relationship.NONE -> {
+                if (canSendContactRequest) {
+                    DashButton(
+                        text = stringResource(R.string.send_contact_request_short),
+                        style = Style.FilledBlue,
+                        isEnabled = !isNetworkError,
+                        onClick = onSendOrAcceptClick
+                    )
+                }
+                if (showShieldedPay) payButton()
+            }
 
-            ContactRelation.Relationship.INVITING ->
+            ContactRelation.Relationship.INVITING -> {
                 DashButton(
                     text = null,
                     style = Style.FilledBlue,
                     isLoading = true,
                     onClick = {}
                 )
+                if (showShieldedPay) payButton()
+            }
 
-            ContactRelation.Relationship.INVITED ->
+            ContactRelation.Relationship.INVITED -> {
                 DashButton(
                     text = stringResource(R.string.contact_request_sent_short),
                     style = Style.FilledBlue,
                     isEnabled = false,
                     onClick = {}
                 )
+                if (showShieldedPay) payButton()
+            }
 
             ContactRelation.Relationship.INVITE_RECEIVED,
             ContactRelation.Relationship.ACCEPTING_INVITE,
-            ContactRelation.Relationship.FRIENDS ->
-                DashButton(
-                    text = stringResource(R.string.send_button_label),
-                    leadingIcon = MyImages.DashDWhite,
-                    style = Style.FilledBlue,
-                    onClick = onPayClick
-                )
+            ContactRelation.Relationship.FRIENDS -> payButton()
         }
 
-        if (relationship.showsPendingDisclaimer()) {
+        if (showsPendingDisclaimer(relationship, canSendContactRequest, showShieldedPay)) {
             DisclaimerText(
                 text = stringResource(R.string.contact_history_disclaimer_pending_plain, username)
             )
@@ -99,7 +116,16 @@ fun ContactRequestPaneCompose(
     }
 }
 
-private fun ContactRelation.Relationship.showsPendingDisclaimer(): Boolean = when (this) {
+/**
+ * "Once <user> accepts your request you can pay directly to the username": only while a contact
+ * request can still be sent or is pending, and not when a shielded Pay is already offered, since
+ * then the user can pay without the request being accepted.
+ */
+internal fun showsPendingDisclaimer(
+    relationship: ContactRelation.Relationship,
+    canSendContactRequest: Boolean,
+    showShieldedPay: Boolean
+): Boolean = canSendContactRequest && !showShieldedPay && when (relationship) {
     ContactRelation.Relationship.NONE,
     ContactRelation.Relationship.INVITING,
     ContactRelation.Relationship.INVITED -> true

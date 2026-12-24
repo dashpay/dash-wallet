@@ -2003,7 +2003,55 @@ class ExternalSendViewModelTest {
 
     private fun contactResolver(byId: suspend (String) -> PayeeLookup) = object : ContactPayeeResolver {
         override suspend fun lookup(username: String): PayeeLookup = PayeeLookup.NotContact(null)
-        override suspend fun lookupUserId(userId: String): PayeeLookup = byId(userId)
+        override suspend fun lookupUserId(userId: String, username: String?): PayeeLookup = byId(userId)
+    }
+
+    @Test
+    fun aChosenContact_withoutACachedProfile_isPaid_andNamedByTheUsernamePassed() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val asked = mutableListOf<Pair<String, String?>>()
+        val resolver = object : ContactPayeeResolver {
+            override suspend fun lookup(username: String): PayeeLookup = PayeeLookup.NotContact(null)
+            override suspend fun lookupUserId(userId: String, username: String?): PayeeLookup {
+                asked += userId to username
+                // The stand-in ContactPayeeLookup builds from the requests held (localContactOf).
+                val standIn = UsernameSearchResult(
+                    username.orEmpty(),
+                    DashPayProfile(userId, username.orEmpty()),
+                    null,
+                    contactUserData.fromContactRequest
+                )
+                return PayeeLookup.Contact(standIn, contactAddress)
+            }
+        }
+        val named = buildViewModel(
+            SavedStateHandle(
+                mapOf(
+                    ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId",
+                    ExternalSendViewModel.ARG_CONTACT_USERNAME to "bob"
+                )
+            ),
+            contactPayees = resolver
+        )
+        assertEquals(listOf("contactId" to "bob"), asked)
+        with(named.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertFalse(payeeBlocks)
+            assertEquals("bob", payeeName)
+            assertEquals("bob", payeeUserData?.dashPayProfile?.username)
+        }
+        // No name given (an older caller): still paid, shown by the address, no profile offered.
+        val nameless = buildViewModel(
+            SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId")),
+            contactPayees = resolver
+        )
+        assertEquals("contactId" to null, asked.last())
+        with(nameless.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertFalse(payeeBlocks)
+            assertNull(payeeName)
+            assertNull(payeeUserData)
+        }
     }
 
     @Test
@@ -2049,6 +2097,82 @@ class ExternalSendViewModelTest {
         assertEquals(PayeeLookup.NotContact(null), viewModel.uiState.value.payee)
         assertEquals(ExternalSendStep.ADDRESS, viewModel.uiState.value.step)
         assertTrue(viewModel.uiState.value.payeeBlocks)
+    }
+
+    @Test
+    fun aRestoredChosenContact_keepsAnExactMax() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val resolver = contactResolver { PayeeLookup.Contact(contactUserData, contactAddress) }
+        val first = buildViewModel(saved, contactPayees = resolver)
+        first.onMaxClick()
+        assertTrue(first.uiState.value.isMax)
+
+        // Process recreation: Max comes back exact, on the same (Core) source.
+        val restored = buildViewModel(saved, contactPayees = resolver)
+        with(restored.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertEquals(SendBalance.CORE, source)
+            assertTrue(isMax)
+            assertEquals(oneDash, amount)
+        }
+    }
+
+    @Test
+    fun aRestoredChosenContact_whoseLookupFailsFirst_keepsAnExactMax_throughTheRetry() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.max[SendBalance.CORE] = oneDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val contact = PayeeLookup.Contact(contactUserData, contactAddress)
+        val first = buildViewModel(saved, contactPayees = contactResolver { contact })
+        first.onMaxClick()
+        assertTrue(first.uiState.value.isMax)
+
+        // Process recreation whose first lookup cannot be read; the user retries.
+        var answer: PayeeLookup = PayeeLookup.Unavailable
+        val restored = buildViewModel(saved, contactPayees = contactResolver { answer })
+        assertEquals(PayeeLookup.Unavailable, restored.uiState.value.payee)
+        answer = contact
+        restored.onRetryPayee()
+        with(restored.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertTrue(isMax)
+            assertEquals(oneDash, amount)
+        }
+    }
+
+    @Test
+    fun aRestoredChosenContact_keepsAnExactAmountShownInFiat_alsoThroughARetry() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        val saved = SavedStateHandle(mapOf(ExternalSendViewModel.ARG_CONTACT_USER_ID to "contactId"))
+        val contact = PayeeLookup.Contact(contactUserData, contactAddress)
+        val exact = Dash(12_345_678)
+        val first = buildViewModel(saved, contactPayees = contactResolver { contact }, rate = usd100)
+        first.type("0.12345678")
+        first.onCurrencySelected(dashMode = false)
+        assertEquals(exact, first.uiState.value.amount)
+
+        // Process recreation: never the amount the rounded fiat text would give.
+        val restored = buildViewModel(saved, contactPayees = contactResolver { contact }, rate = usd100)
+        with(restored.uiState.value) {
+            assertFalse(dashMode)
+            assertEquals("12.35", amountText)
+            assertEquals(exact, amount)
+        }
+
+        // Again, with a first lookup that cannot be read; the user retries.
+        var answer: PayeeLookup = PayeeLookup.Unavailable
+        val retried = buildViewModel(saved, contactPayees = contactResolver { answer }, rate = usd100)
+        assertEquals(PayeeLookup.Unavailable, retried.uiState.value.payee)
+        answer = contact
+        retried.onRetryPayee()
+        with(retried.uiState.value) {
+            assertEquals(ExternalSendStep.AMOUNT, step)
+            assertFalse(dashMode)
+            assertEquals("12.35", amountText)
+            assertEquals(exact, amount)
+        }
     }
 
     @Test
