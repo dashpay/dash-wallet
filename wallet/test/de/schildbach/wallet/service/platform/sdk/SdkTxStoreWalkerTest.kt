@@ -2397,6 +2397,93 @@ class SdkTxStoreWalkerTest {
     }
 
     @Test
+    fun feeOnlySend_isServedAsInternalToEveryReader() = runBlocking {
+        // A DashPay-received coin sent to one of the wallet's own addresses: the
+        // receiving account has no change chain, so the output lands in BIP44
+        // and the SDK stores the tx OUTGOING with a net of exactly −fee. Every
+        // walker read (the history's walk, the detail screen's point lookup)
+        // serves it INTERNAL; the store row itself is left as the SDK wrote it.
+        insertAccount(bip44Account, 0)
+        insertAccount(recvAccount, 12)
+        insertCoreAddress("recv12_st", recvAccount)
+        insertCoreAddress("bip44_st", bip44Account)
+        val funding = seedFundingBelowTheRescan(140, 10_000_000, "recv12_st")
+        val move = txid(141)
+        insertTx(move, direction = 1, netAmount = -342, payload = byteArrayOf(41), firstSeen = 1_700_000_241)
+        exec("UPDATE transactions SET fee = 342 WHERE txid = ?", move)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", move, funding)
+        insertTxo(move, 0, 9_999_658, "bip44_st")
+
+        // A real send from the same kind of coin: net −(amount + fee) stays a send.
+        val fundingB = seedFundingBelowTheRescan(142, 10_000_000, "recv12_st")
+        val send = txid(143)
+        insertTx(send, direction = 1, netAmount = -1_000_342, payload = byteArrayOf(43), firstSeen = 1_700_000_243)
+        exec("UPDATE transactions SET fee = 342 WHERE txid = ?", send)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, fundingB)
+        insertTxo(send, 1, 8_999_658, "bip44_st")
+        var payloadsParsed = 0
+
+        val byHex = HashMap<String, L1TxUiRecord>()
+        val w = walker(payloadFacts = { payloadsParsed++; null })
+        w.walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+
+        val walked = requireNotNull(byHex[displayHexOf(move)])
+        assertEquals(L1TxUiDirection.INTERNAL, walked.direction)
+        assertEquals(-342L, walked.netAmountDuffs)
+        assertEquals(342L, walked.feeDuffs)
+        assertEquals(L1TxUiDirection.INTERNAL, requireNotNull(w.recordFor(displayHexOf(move))).direction)
+        assertEquals(L1TxUiDirection.OUTGOING, requireNotNull(byHex[displayHexOf(send)]).direction)
+        // Arithmetic only: no payload parsed, nothing written back.
+        assertEquals(0, payloadsParsed)
+        assertEquals(Triple(1, -342L, 342L), storedShape(move))
+    }
+
+    @Test
+    fun feeOnlySendAsInternal_onlyAStandardSendWhoseNetIsItsFee() {
+        val r = L1TxUiRecord(
+            txidHex = "aa",
+            netAmountDuffs = -226,
+            feeDuffs = 226,
+            timestampMs = 1,
+            status = L1TxUiStatus.CHAINLOCKED,
+            direction = L1TxUiDirection.OUTGOING
+        )
+        assertEquals(L1TxUiDirection.INTERNAL, feeOnlySendAsInternal(r, TX_TYPE_KIND_STANDARD).direction)
+        // Value left the wallet.
+        assertEquals(r.copy(netAmountDuffs = -1_226), feeOnlySendAsInternal(r.copy(netAmountDuffs = -1_226), 0))
+        // No fee known: nothing proves every input was ours.
+        assertEquals(r.copy(feeDuffs = null), feeOnlySendAsInternal(r.copy(feeDuffs = null), TX_TYPE_KIND_STANDARD))
+        // A zero fee proves nothing (net 0 is not a self-transfer shape).
+        val zero = r.copy(netAmountDuffs = 0, feeDuffs = 0)
+        assertEquals(zero, feeOnlySendAsInternal(zero, TX_TYPE_KIND_STANDARD))
+        // Special kinds keep their own display paths.
+        assertEquals(r, feeOnlySendAsInternal(r, TX_TYPE_KIND_ASSET_LOCK))
+        assertEquals(r, feeOnlySendAsInternal(r, TX_TYPE_KIND_COINJOIN))
+        // Only OUTGOING is re-shaped.
+        val incoming = r.copy(direction = L1TxUiDirection.INCOMING)
+        assertEquals(incoming, feeOnlySendAsInternal(incoming, TX_TYPE_KIND_STANDARD))
+    }
+
+    @Test
+    fun everyOutputPaysWallet_onlyWhenNoOutputLeavesTheWallet() {
+        val sweep = TxPayloadFacts(
+            outputsTotalDuffs = 1_000,
+            outputCount = 2,
+            inputCount = 1,
+            outputAddresses = listOf("change", "otherAccount")
+        )
+        val known = setOf("change", "otherAccount")
+        assertTrue(everyOutputPaysWallet(sweep, known))
+        // A send with change: one output pays an address the wallet doesn't hold.
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputAddresses = listOf("change", "payee")), known))
+        // An address-less output (OP_RETURN burn) is value leaving the wallet.
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputAddresses = listOf("change", null)), known))
+        // No per-output addresses, or no outputs: nothing proves a self-transfer.
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputAddresses = emptyList()), known))
+        assertFalse(everyOutputPaysWallet(sweep.copy(outputCount = 0, outputAddresses = emptyList()), known))
+    }
+
+    @Test
     fun firstUnmirroredKnownOutput_flagsOnlyTrackedAddressGaps() {
         val payload = TxPayloadFacts(
             outputsTotalDuffs = 1_000,
