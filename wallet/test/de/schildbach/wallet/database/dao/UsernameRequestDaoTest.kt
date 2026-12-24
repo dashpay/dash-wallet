@@ -24,7 +24,9 @@ import de.schildbach.wallet.database.entity.UsernameRequest
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,8 +34,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * [UsernameRequestDao.updateKeepingLink] against a real table: a refresh that could not read a
- * contender's verification link must not change the link, and must not create a row.
+ * [UsernameRequestDao.updateKeepingLink] and [UsernameRequestDao.storePoll] against a real table:
+ * a refresh that could not read a contender's verification link must not change the link and must
+ * not create a row, and a poll with such a contender not stored yet is left exactly as it was.
  */
 @RunWith(RobolectricTestRunner::class)
 // a plain Application: this test needs only a Context for Room, and booting the real
@@ -115,5 +118,70 @@ class UsernameRequestDaoTest {
         assertEquals(0, refreshWithoutALink())
 
         assertNull(dao.getRequest(requestId))
+    }
+
+    private fun contender(n: Int, link: String?, votes: Int) = UsernameRequest(
+        requestId = "contender-$n-alice",
+        username = "alice",
+        normalizedLabel = "a11ce",
+        createdAt = 1_000L * n,
+        identity = "contender-$n",
+        link = link,
+        votes = votes,
+        lockVotes = 0,
+        isApproved = false
+    )
+
+    /** Every column of a row. [UsernameRequest] itself compares equal on the request id alone. */
+    private fun UsernameRequest.columns(): List<Any?> =
+        listOf(requestId, username, normalizedLabel, createdAt, identity, link, votes, lockVotes, isApproved)
+
+    private suspend fun storedRows(): List<List<Any?>> = dao.getAll().map { it.columns() }
+
+    @Test
+    fun aPollWithAnUnknownLinkForAStoredContender_isStoredWhole() = runBlocking {
+        dao.insert(contender(1, link = "https://example.org/one", votes = 1))
+
+        val stored = dao.storePoll(
+            linkKnown = listOf(contender(2, link = "https://example.org/two", votes = 5)),
+            // What a refresh that could not read the link carries: the new votes, and no link.
+            linkUnknown = listOf(contender(1, link = null, votes = 9))
+        )
+
+        assertTrue(stored)
+        assertEquals(
+            listOf(
+                // The new votes, and the link that was stored.
+                contender(1, link = "https://example.org/one", votes = 9).columns(),
+                contender(2, link = "https://example.org/two", votes = 5).columns()
+            ),
+            storedRows().sortedBy { it.first().toString() }
+        )
+    }
+
+    @Test
+    fun aPollWithAnUnknownLinkForAContenderNotStoredYet_changesNoRowOfThePoll() = runBlocking {
+        // Contender 1 is stored, contender 2 is not, and neither link could be read. Refreshing
+        // contender 1 before contender 2 turns out to be missing would leave the poll half-written.
+        val before = contender(1, link = "https://example.org/one", votes = 1)
+        dao.insert(before)
+
+        val stored = dao.storePoll(
+            linkKnown = listOf(contender(3, link = null, votes = 4)),
+            linkUnknown = listOf(contender(1, link = null, votes = 9), contender(2, link = null, votes = 2))
+        )
+
+        assertFalse(stored)
+        assertEquals(listOf(before.columns()), storedRows())
+    }
+
+    @Test
+    fun aPollWhoseLinksAreAllKnown_replacesItsRows() = runBlocking {
+        dao.insert(contender(1, link = "https://example.org/one", votes = 1))
+
+        // A definite "no link" clears the stored one.
+        assertTrue(dao.storePoll(linkKnown = listOf(contender(1, link = null, votes = 3)), linkUnknown = emptyList()))
+
+        assertEquals(listOf(contender(1, link = null, votes = 3).columns()), storedRows())
     }
 }

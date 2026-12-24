@@ -2786,31 +2786,25 @@ class PlatformSynchronizationService @Inject constructor(
      * The poll is stored whole or not at all. A contender whose link is unknown and who has no
      * stored row can neither be stored with "no link" nor be left out: Quick Vote picks the first
      * request among the stored ones, and the list hides a name with a single stored request. So
-     * the unknown links are written first, and when one of them finds no row nothing more is
-     * written for this poll in this pass. What was stored for it stays, and the next pass that
-     * can read every link stores it.
+     * [UsernameRequestDao.storePoll] looks for such a contender before it writes anything, in one
+     * transaction with the writes, and when it finds one nothing is written for this poll in this
+     * pass: no other contender's row is refreshed either. What was stored for it stays, and the
+     * next pass that can read every link stores it.
      */
     private suspend fun storePollRequests(normalizedLabel: String, requests: List<ContenderRequest>) {
-        for (contender in requests.filterNot { it.linkKnown }) {
-            val request = contender.request
-            val updated = usernameRequestDao.updateKeepingLink(
-                requestId = request.requestId,
-                username = request.username,
-                createdAt = request.createdAt,
-                votes = request.votes,
-                lockVotes = request.lockVotes,
-                isApproved = request.isApproved
+        if (requests.isEmpty()) return
+        val (linkKnown, linkUnknown) = requests.partition { it.linkKnown }
+        val stored = usernameRequestDao.storePoll(
+            linkKnown = linkKnown.map { it.request },
+            linkUnknown = linkUnknown.map { it.request }
+        )
+        if (!stored) {
+            log.warn(
+                "a verification link for {} could not be read for a contender not stored yet: " +
+                    "the poll is left as stored in this pass",
+                normalizedLabel
             )
-            if (updated == 0) {
-                log.warn(
-                    "a verification link for {} could not be read for a contender not stored yet: " +
-                        "the poll is left as stored in this pass",
-                    normalizedLabel
-                )
-                return
-            }
         }
-        requests.filter { it.linkKnown }.forEach { contender -> usernameRequestDao.insert(contender.request) }
     }
 
     /**

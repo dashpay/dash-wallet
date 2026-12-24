@@ -563,7 +563,9 @@ class PlatformUsernameReconcileTest {
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
 
         // The poll that was listed is refreshed as usual.
-        coVerify(exactly = 1) { requests.insert(match { it.normalizedLabel == "alice" }) }
+        coVerify(exactly = 1) {
+            requests.storePoll(linkKnown = match { it.single().normalizedLabel == "alice" }, linkUnknown = emptyList())
+        }
         // Nothing is pruned on a list that may be missing polls.
         coVerify(exactly = 0) { votes.remove(any()) }
     }
@@ -586,30 +588,37 @@ class PlatformUsernameReconcileTest {
     fun aVerificationLinkThatIsUnknown_refreshesTheStoredRequestWithoutWritingALink() = runBlocking {
         val votes = openPollForAlice()
         val (requestId, verifyQueries) = aliceWithAnUnreadableLink()
-        val requests = mockk<UsernameRequestDao>(relaxed = true) {
-            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 1
-        }
+        val requests = mockk<UsernameRequestDao>(relaxed = true)
 
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
 
-        // The one write is the statement that leaves the link column alone. A whole-row write
-        // would carry a link read earlier, or none, over whatever is stored by then.
-        coVerify(exactly = 1) { requests.updateKeepingLink(requestId, "alice", 1_000L, 1, 0, false) }
+        // The request is handed over as one whose link is unknown, which the DAO refreshes with
+        // the statement that leaves the link column alone. A whole-row write would carry a link
+        // read earlier, or none, over whatever is stored by then.
+        coVerify(exactly = 1) {
+            requests.storePoll(linkKnown = emptyList(), linkUnknown = match { it.single().isAliceRefresh(requestId) })
+        }
         coVerify(exactly = 0) { requests.insert(any()) }
     }
+
+    /** The refreshed values of the one contender [contenderFor] makes, whatever link the row carries. */
+    private fun UsernameRequest.isAliceRefresh(id: String) =
+        requestId == id && username == "alice" && createdAt == 1_000L && votes == 1 && lockVotes == 0 && !isApproved
 
     @Test
     fun aVerificationLinkThatIsUnknown_forAContenderNotStoredYet_storesNothing() = runBlocking {
         val votes = openPollForAlice()
         val (_, verifyQueries) = aliceWithAnUnreadableLink()
-        // No row yet: the update finds nothing.
+        // No row yet: the DAO refuses the poll.
         val requests = mockk<UsernameRequestDao>(relaxed = true) {
-            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 0
+            coEvery { storePoll(any(), any()) } returns false
         }
 
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
 
-        // A row written now would say "no link" for a contender whose link is only unknown.
+        // A row written now would say "no link" for a contender whose link is only unknown: it is
+        // never handed over as a request to store whole, and nothing is written around the DAO.
+        coVerify(exactly = 1) { requests.storePoll(linkKnown = emptyList(), linkUnknown = match { it.size == 1 }) }
         coVerify(exactly = 0) { requests.insert(any()) }
         // The poll is still open, so nothing recorded for it is dropped either.
         coVerify(exactly = 0) { votes.remove("alice") }
@@ -619,13 +628,15 @@ class PlatformUsernameReconcileTest {
     fun theSingleNameRefresh_treatsAnUnknownVerificationLinkTheSameWay() = runBlocking {
         val (requestId, verifyQueries) = aliceWithAnUnreadableLink()
         val requests = mockk<UsernameRequestDao>(relaxed = true) {
-            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 0
+            coEvery { storePoll(any(), any()) } returns false
         }
 
         service(usernameRequestDao = requests, sdkIdentityVerifyQueries = verifyQueries)
             .updateUsernameRequestWithVotes("alice")
 
-        coVerify(exactly = 1) { requests.updateKeepingLink(requestId, "alice", 1_000L, 1, 0, false) }
+        coVerify(exactly = 1) {
+            requests.storePoll(linkKnown = emptyList(), linkUnknown = match { it.single().isAliceRefresh(requestId) })
+        }
         coVerify(exactly = 0) { requests.insert(any()) }
     }
 
@@ -658,9 +669,9 @@ class PlatformUsernameReconcileTest {
     @Test
     fun aPollWithAnUnknownLinkForAContenderNotStoredYet_isNotStoredInPart() = runBlocking {
         val votes = openPollForAlice()
-        val (_, _, verifyQueries) = aliceWithTwoContenders_theFirstLinkUnreadable()
+        val (firstId, secondId, verifyQueries) = aliceWithTwoContenders_theFirstLinkUnreadable()
         val requests = mockk<UsernameRequestDao>(relaxed = true) {
-            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 0
+            coEvery { storePoll(any(), any()) } returns false
         }
 
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
@@ -668,8 +679,17 @@ class PlatformUsernameReconcileTest {
             .updateUsernameRequestWithVotes("alice")
 
         // Storing only the second contender would make it the first request of the poll, the one
-        // Quick Vote picks, and a name with one stored request is not listed as contested.
+        // Quick Vote picks, and a name with one stored request is not listed as contested. So
+        // both refreshes hand the poll over in one piece, for the DAO to store whole or refuse
+        // (UsernameRequestDaoTest), and write nothing around it.
+        coVerify(exactly = 2) {
+            requests.storePoll(
+                linkKnown = match { it.single().requestId == secondId },
+                linkUnknown = match { it.single().requestId == firstId }
+            )
+        }
         coVerify(exactly = 0) { requests.insert(any()) }
+        coVerify(exactly = 0) { requests.updateKeepingLink(any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { requests.remove(any()) }
         coVerify(exactly = 0) { votes.remove("alice") }
     }
@@ -679,15 +699,18 @@ class PlatformUsernameReconcileTest {
         val votes = openPollForAlice()
         val (firstId, secondId, verifyQueries) = aliceWithTwoContenders_theFirstLinkUnreadable()
         val requests = mockk<UsernameRequestDao>(relaxed = true) {
-            coEvery { updateKeepingLink(any(), any(), any(), any(), any(), any()) } returns 1
+            coEvery { storePoll(any(), any()) } returns true
         }
 
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
 
         // The first contender keeps whatever link is stored; the second is replaced with its answer.
-        coVerify(exactly = 1) { requests.updateKeepingLink(firstId, "alice", 1_000L, 1, 0, false) }
-        coVerify(exactly = 1) { requests.insert(match { it.requestId == secondId && it.link == null }) }
-        coVerify(exactly = 0) { requests.insert(match { it.requestId == firstId }) }
+        coVerify(exactly = 1) {
+            requests.storePoll(
+                linkKnown = match { it.single().run { requestId == secondId && link == null } },
+                linkUnknown = match { it.single().isAliceRefresh(firstId) }
+            )
+        }
     }
 
     @Test
@@ -705,7 +728,11 @@ class PlatformUsernameReconcileTest {
         service(votes, requests, verifyQueries).updateUsernameRequestsWithVotes()
 
         // A definite "no link" is taken as such: the row is replaced whole.
-        coVerify(exactly = 1) { requests.insert(match { it.requestId == requestId && it.link == null }) }
-        coVerify(exactly = 0) { requests.updateKeepingLink(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) {
+            requests.storePoll(
+                linkKnown = match { it.single().run { this.requestId == requestId && link == null } },
+                linkUnknown = emptyList()
+            )
+        }
     }
 }
