@@ -51,7 +51,6 @@ import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
-import org.dashj.platform.sdk.platform.DomainDocument
 import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
@@ -88,14 +87,15 @@ class RestoreIdentityWorker @AssistedInject constructor(
         const val NOTIFICATION_ID = 1000
 
         /**
-         * Wall-clock ceiling for the UNTARGETED (broad) contested-name scan — the
-         * path taken only when this identity has no known candidate name at all
-         * (see [ownContestedCandidates]). Checked BEFORE each per-name network
-         * query, so the scan is bounded by this budget plus one query; it never
-         * interrupts a query in flight. Blowing the budget is not an error: the
-         * outcome is exactly "no contested name found", which is what the broad
-         * scan reports for the overwhelming majority of restores anyway, and
-         * restoration proceeds to [BlockchainIdentityData.finishRestoration].
+         * Wall-clock ceiling for the UNTARGETED (broad) walk of contests that have already
+         * ENDED — the second walk, taken only when this identity has no known candidate
+         * name at all (see [ownContestedCandidates]). Checked BEFORE each per-name network
+         * query, so that walk is bounded by this budget plus one query; it never interrupts
+         * a query in flight.
+         *
+         * It does NOT bound a walk that covers the OPEN polls. A request that is paid for
+         * and still pending can only be in an open poll, so that walk runs to its end or
+         * fails the attempt retryably — see [broadScanOutOfTime].
          */
         const val BROAD_SCAN_BUDGET_MS = 60_000L
     }
@@ -301,11 +301,10 @@ class RestoreIdentityWorker @AssistedInject constructor(
                 var voteStateFailure: Exception? = null
                 val contenderVerdict = if (contestedReregistrationCheckApplies(requestedLabel)) {
                     try {
-                        val contenders = if (blockchainIdentity.params is DevNetParams) {
-                            platformRepo.recoveryContenders(blockchainIdentity, requestedLabel!!)
-                        } else {
-                            platformRepo.getVoteContendersOrThrow(requestedLabel!!)
-                        }
+                        val contenders = platformRepo.recoveryContenders(
+                            requestedLabel!!,
+                            blockchainIdentity.uniqueIdentifier
+                        )
                         isOwnIdentityAContender(contenders.map.keys, blockchainIdentity.uniqueIdentifier)
                     } catch (e: CancellationException) {
                         throw e
@@ -466,7 +465,10 @@ class RestoreIdentityWorker @AssistedInject constructor(
                 val watch = Stopwatch.createStarted()
                 // On devnet use one SDK index walk below for active and completed contests.
                 // The per-name vote state includes the winner when a poll has finished.
-                val currentlyContestedNames = if (listsCanMatch && blockchainIdentity.params !is DevNetParams) {
+                // That walk is then the only one to read the open polls, which decides
+                // whether it may stop on its time budget — see [broadScanOutOfTime].
+                val openPollsAlreadyWalked = blockchainIdentity.params !is DevNetParams
+                val currentlyContestedNames = if (listsCanMatch && openPollsAlreadyWalked) {
                     platformRepo.platform.names.getCurrentlyContestedNames().also {
                         log.info("getCurrentlyContestedNames returns {} names and took {}", it.size, watch)
                     }
@@ -486,16 +488,14 @@ class RestoreIdentityWorker @AssistedInject constructor(
                     if (targetedScan) currentlyContestedToCheck.toString() else "(broad scan)"
                 )
 
+                // The OPEN polls. A request this identity paid for and that is still pending
+                // can only be here, so this walk has no time budget: it ends by reading
+                // every poll, or by a read that throws and fails the attempt retryably with
+                // `restoring` still set. Stopping part-way and going on to "no contested
+                // name" would park the identity and send its owner to pick another name
+                // while the request they paid for is still being voted on.
                 for (name in currentlyContestedToCheck) {
-                    if (!targetedScan && scanWatch.elapsed(TimeUnit.MILLISECONDS) > BROAD_SCAN_BUDGET_MS) {
-                        log.warn(
-                            "contested-name check: BROAD scan exceeded its {} ms budget after {} — " +
-                                "stopping at '{}'; treating as no contested name so restoration can finish",
-                            BROAD_SCAN_BUDGET_MS, scanWatch, name
-                        )
-                        break
-                    }
-                    val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
+                    val voteContenders = platformRepo.recoveryContenders(name, blockchainIdentity.uniqueIdentifier)
                     val winner = voteContenders.winner
                     voteContenders.map.forEach { (identifier, documentWithVotes) ->
                         if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -538,14 +538,11 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             // as the USERNAME pref, and leaving it normalized is what
                             // put the normalized form on the More-screen tile
                             // (observed live).
-                            documentWithVotes.serializedDocument?.let { serialized ->
-                                val contestedDocument = DomainDocument(
-                                    platformRepo.platform.names.deserialize(serialized)
-                                )
-                                label = contestedDocument.label
+                            documentWithVotes.label?.let { contestedLabel ->
+                                label = contestedLabel
                                 blockchainIdentity.currentUsername = label
                                 blockchainIdentity.primaryUsername = label
-                                votingStartedAt = contestedDocument.createdAt ?: -1L
+                                votingStartedAt = documentWithVotes.createdAt ?: -1L
                             }
                             // Devnets have no identity-verify contract in SystemContractIds.
                             val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
@@ -586,15 +583,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                             // entry). Non-positive/missing timestamps must never win:
                             // a 0 here was persisted as votingPeriodStart and rendered
                             // as "Results on Dec 31, 1969" (observed live).
-                            val earliestCreatedAt = voteContenders.map.values
-                                .mapNotNull { contender ->
-                                    contender.serializedDocument
-                                        ?.let { platformRepo.platform.names.deserialize(it) }
-                                        ?.createdAt
-                                }
-                                .filter { createdAt -> createdAt > 0 }
-                                .minOrNull()
-                                ?: votingStartedAt
+                            val earliestCreatedAt = voteContenders.earliestRequestTime() ?: votingStartedAt
 
                             if (earliestCreatedAt > 0) {
                                 usernameInfo.votingStartedAt = earliestCreatedAt
@@ -652,15 +641,21 @@ class RestoreIdentityWorker @AssistedInject constructor(
 
                     // now much of this can be put in BlockchainIdentity
                     for (name in contestedNamesToCheck) {
-                        if (!targetedScan && scanWatch.elapsed(TimeUnit.MILLISECONDS) > BROAD_SCAN_BUDGET_MS) {
+                        if (broadScanOutOfTime(
+                                targetedScan,
+                                openPollsAlreadyWalked,
+                                watch2.elapsed(TimeUnit.MILLISECONDS)
+                            )
+                        ) {
                             log.warn(
-                                "contested-name check: BROAD scan exceeded its {} ms budget after {} — " +
-                                    "stopping at '{}'; treating as no contested name so restoration can finish",
-                                BROAD_SCAN_BUDGET_MS, scanWatch, name
+                                "contested-name check: BROAD scan of ended contests exceeded its {} ms " +
+                                    "budget after {} — stopping at '{}'; every open poll was read, so no " +
+                                    "pending request is being left behind",
+                                BROAD_SCAN_BUDGET_MS, watch2, name
                             )
                             break
                         }
-                        val voteContenders = platformRepo.recoveryContenders(blockchainIdentity, name)
+                        val voteContenders = platformRepo.recoveryContenders(name, blockchainIdentity.uniqueIdentifier)
                         val winner = voteContenders.winner
                         voteContenders.map.forEach { (identifier, documentWithVotes) ->
                             if (blockchainIdentity.uniqueIdentifier == identifier) {
@@ -699,14 +694,11 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                 // loop above: the index name is normalized; the user's
                                 // own document carries the typed display label, and
                                 // primaryUsername is what gets persisted as USERNAME.
-                                documentWithVotes.serializedDocument?.let { serialized ->
-                                    val contestedDocument = DomainDocument(
-                                        platformRepo.platform.names.deserialize(serialized)
-                                    )
-                                    label = contestedDocument.label
+                                documentWithVotes.label?.let { contestedLabel ->
+                                    label = contestedLabel
                                     blockchainIdentity.currentUsername = label
                                     blockchainIdentity.primaryUsername = label
-                                    votingStartedAt = contestedDocument.createdAt ?: -1L
+                                    votingStartedAt = documentWithVotes.createdAt ?: -1L
                                 }
                                 // Devnets have no identity-verify contract in SystemContractIds.
                                 val verifyDocument = if (blockchainIdentity.params is DevNetParams) null else {
@@ -748,15 +740,7 @@ class RestoreIdentityWorker @AssistedInject constructor(
                                 // non-positive/missing timestamps must never win — a 0
                                 // here was persisted as votingPeriodStart and rendered
                                 // as the Unix epoch.
-                                val earliestCreatedAt = voteContenders.map.values
-                                    .mapNotNull { contender ->
-                                        contender.serializedDocument
-                                            ?.let { platformRepo.platform.names.deserialize(it) }
-                                            ?.createdAt
-                                    }
-                                    .filter { createdAt -> createdAt > 0 }
-                                    .minOrNull()
-                                    ?: votingStartedAt
+                                val earliestCreatedAt = voteContenders.earliestRequestTime() ?: votingStartedAt
 
                                 if (earliestCreatedAt > 0) {
                                     usernameInfo.votingStartedAt = earliestCreatedAt
@@ -826,14 +810,13 @@ class RestoreIdentityWorker @AssistedInject constructor(
             // username" path (a genuine device restore of a name-less identity).
             if (blockchainIdentity.identity != null && blockchainIdentity.currentUsername == null) {
                 // ...unless the guard above already SAW this identity's contender document.
-                // Then the name exists and has been paid for, and the walks' failure to find
-                // it is a failed read: they call getVoteContenders, which collapses an
-                // exception into an empty map (PlatformRepo.kt:207), so a contender read that
-                // errors is indistinguishable there from a name with no contenders. Parking
-                // the identity on that evidence clears `restoring`, shows the name as
-                // unavailable and sends the user off to choose another one — discarding a
-                // contested name whose 0.2 DASH prefund is already spent. Defer instead, the
-                // way the registration paths do.
+                // Then the name exists and has been paid for, and the walks not finding it
+                // cannot mean it is absent: a vote state they cannot read throws, and the
+                // open polls are read to the end, so they came up empty because the lists
+                // that drive them did not hold the name. Parking the identity on that
+                // evidence clears `restoring`, shows the name as unavailable and sends the
+                // user off to choose another one — discarding a contested name whose 0.2 DASH
+                // prefund is already spent. Defer instead, the way the registration paths do.
                 when (missingNameOutcome(confirmedOwnContender)) {
                     MissingNameOutcome.DEFER_CONFIRMED_CONTENDER ->
                         throw IllegalStateException(
@@ -1072,10 +1055,9 @@ internal enum class MissingNameOutcome {
  *
  * [confirmedOwnContender] is true once the re-registration guard has positively read this
  * identity's own contender document. After that, the recovery walks failing to find the name
- * cannot mean it is absent — they call `getVoteContenders`, which collapses an exception into
- * an empty map (`PlatformRepo.kt:207`), so a contender read that errors looks exactly like a
- * name with no contenders. The only honest reading is "could not read it back", which is
- * retryable.
+ * cannot mean it is absent. A vote state they cannot read throws and the open polls are read to
+ * the end (see [broadScanOutOfTime]), so they came up empty because the lists that drive them did
+ * not hold the name. The only honest reading is "could not read it back", which is retryable.
  *
  * Pure — host-testable.
  */
@@ -1087,9 +1069,32 @@ internal fun missingNameOutcome(confirmedOwnContender: Boolean): MissingNameOutc
     }
 
 /**
+ * Whether a contested-name walk may stop before its next name because it has run for longer than
+ * [RestoreIdentityWorker.BROAD_SCAN_BUDGET_MS].
+ *
+ * Stopping makes the walk incomplete, and the caller goes on as if it had found nothing, which
+ * for an identity with no name ends in [MissingNameOutcome.PARK_ASK_FOR_NEW_NAME]. That is only
+ * acceptable for the walk of contests that have already ENDED: what it can still find there is a
+ * name this identity lost or that was locked, and the owner has to choose another name either
+ * way. So the budget applies only when all three hold:
+ * - the scan is broad ([targetedScan] is false). A targeted scan reads the few names this
+ *   wallet asked for and always finishes;
+ * - the open polls were read by an earlier walk ([openPollsAlreadyWalked]). A request that is
+ *   paid for and still pending can only be in an open poll, so a walk that is the one to read
+ *   them must end by reading them all or by a read that throws, which fails the attempt
+ *   retryably. Giving up on it part-way would send the owner of a pending request to pick, and
+ *   pay for, another name;
+ * - [elapsedMs] is over the budget.
+ *
+ * Pure — host-testable.
+ */
+internal fun broadScanOutOfTime(targetedScan: Boolean, openPollsAlreadyWalked: Boolean, elapsedMs: Long): Boolean =
+    !targetedScan && openPollsAlreadyWalked && elapsedMs > RestoreIdentityWorker.BROAD_SCAN_BUDGET_MS
+
+/**
  * The three-way guard decision, split out from the I/O so it is host-testable.
  *
- * [ownIdentityIsContender] is the answer from `getVoteContendersOrThrow`, or **null** when
+ * [ownIdentityIsContender] is the answer from `recoveryContenders`, or **null** when
  * that read failed. Null is the case that matters: the first version of this guard folded it
  * into `true` (skip), reasoning that a duplicate costs 0.2 DASH while deferring costs one
  * worker trigger. That is right about the duplicate and wrong about the deferral — skipping

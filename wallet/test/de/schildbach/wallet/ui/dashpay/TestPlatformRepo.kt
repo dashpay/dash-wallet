@@ -20,20 +20,22 @@ package de.schildbach.wallet.ui.dashpay
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.service.platform.sdk.SdkVotingQueries
 import io.mockk.mockk
 
 /** A real [PlatformRepo] whose collaborators are all relaxed mocks; stub [walletApplication] as needed. */
 fun testPlatformRepo(
     walletApplication: WalletApplication = mockk(relaxed = true),
     sdkIdentityQueries: SdkIdentityQueries = mockk(relaxed = true),
-    sdkUsernameQueries: SdkUsernameQueries = mockk(relaxed = true)
+    sdkUsernameQueries: SdkUsernameQueries = mockk(relaxed = true),
+    sdkVotingQueries: SdkVotingQueries = mockk(relaxed = true)
 ) = PlatformRepo(
     walletApplication = walletApplication,
     appDatabase = mockk(relaxed = true),
     platform = mockk(relaxed = true),
     dashPayConfig = mockk(relaxed = true),
     sdkUsernameQueries = sdkUsernameQueries,
-    sdkVotingQueries = mockk(relaxed = true),
+    sdkVotingQueries = sdkVotingQueries,
     sdkProfileQueries = mockk(relaxed = true),
     identityCreationStatus = mockk(relaxed = true),
     sdkIdentityQueries = sdkIdentityQueries

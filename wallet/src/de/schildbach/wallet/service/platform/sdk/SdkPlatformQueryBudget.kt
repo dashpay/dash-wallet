@@ -62,9 +62,10 @@ import java.util.Optional
  *   this at int36.
  *
  * The bound therefore stays as a routing choice for the adapters that still
- * have a legacy fallback. The identity reads in [SdkIdentityQueries] and the
- * DPNS name reads in [SdkUsernameQueries] have no fallback and use
- * [SDK_IDENTITY_READ_TIMEOUT_MS] and [SDK_DPNS_READ_TIMEOUT_MS] instead.
+ * have a legacy fallback. The identity reads in [SdkIdentityQueries], the DPNS
+ * name reads in [SdkUsernameQueries] and the vote-state reads in
+ * [SdkVotingQueries] have no fallback and use [SDK_IDENTITY_READ_TIMEOUT_MS],
+ * [SDK_DPNS_READ_TIMEOUT_MS] and [SDK_VOTE_STATE_READ_TIMEOUT_MS] instead.
  *
  * ## Why 6 s
  *
@@ -126,6 +127,15 @@ internal const val SDK_IDENTITY_READ_TIMEOUT_MS = 45_000L
  * unregistered name or an identity without names.
  */
 internal const val SDK_DPNS_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
+
+/**
+ * Wall-clock ceiling for ONE Kotlin-SDK contested-name round trip in
+ * [SdkVotingQueries] (a name's vote state, and the devnet recovery listing).
+ *
+ * No legacy fallback, so the same bound as [SDK_DPNS_READ_TIMEOUT_MS] and for
+ * the same reason. A timeout is unknown, never "nobody contests this name".
+ */
+internal const val SDK_VOTE_STATE_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
 
 /**
  * Wall-clock ceiling for ONE LEGACY (`org.dashj.platform` / `DapiClient`)

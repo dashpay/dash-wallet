@@ -82,10 +82,11 @@ internal suspend fun identityOwnsOrContendsFor(
     label: String
 ): Boolean {
     val normalized = DpnsNames.normalizeLabel(label)
+    val identityId = Identifier.from(identityIdBase58)
     return repo.getOwnedUsernamesOrThrow(identityIdBase58).any { DpnsNames.normalizeLabel(it) == normalized } ||
         (
             DpnsNames.isUsernameContestable(label) &&
-                repo.getVoteContendersOrThrow(label).map.keys.any { it == Identifier.from(identityIdBase58) }
+                repo.recoveryContenders(label, identityId).map.containsKey(identityId)
             )
 }
 

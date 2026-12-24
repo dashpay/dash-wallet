@@ -23,6 +23,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.IdentityRecordKey
 import de.schildbach.wallet.livedata.Resource
+import de.schildbach.wallet.service.platform.sdk.VoteContenders
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import io.mockk.coEvery
 import io.mockk.every
@@ -33,7 +34,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.dashj.platform.dpp.voting.BlockInfo
-import org.dashj.platform.dpp.voting.Contenders
 import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -90,7 +90,7 @@ class IdentityConditionalWriteTest {
         }
         every { platformRepo.getUsername(any()) } returns Resource.success(null)
         every { platformRepo.getVoteContenders("alice") } returns
-            Contenders(Optional.of(Pair(locked, mockk<BlockInfo>())), mapOf(), 0, 0)
+            VoteContenders(Optional.of(Pair(locked, mockk<BlockInfo>())), mapOf(), 0, 0)
 
         // the check waits at its write (it writes in line, as one conditional write)
         val check = launch(Dispatchers.IO) { service(config).checkUsernameVotingStatus() }

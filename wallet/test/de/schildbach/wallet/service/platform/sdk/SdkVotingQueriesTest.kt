@@ -17,13 +17,11 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import io.mockk.coEvery
-import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -31,20 +29,22 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Optional
 
 /**
- * Host-JVM tests for the Phase 3d vote-state read facade: the SDK-JSON →
- * dashj [org.dashj.platform.dpp.voting.Contenders] mapping and the
- * flag/fallback orchestration. No native calls — the native query surface is
- * faked via [SdkVotingSource].
+ * Host-JVM tests for the vote-state read facade: the SDK-JSON →
+ * [VoteContenders] mapping and the facade's known / empty / unknown answers.
+ * The facade has no flag and no legacy route. No native calls — the native
+ * query surface is faked via [SdkVotingSource].
  *
  * Fixture JSON mirrors the shape produced by the SDK's FFI layer
  * (`rs-sdk-ffi/src/contested_resource/queries/vote_state.rs`):
  * `abstain_vote_tally`/`lock_vote_tally` numbers, `winner_info` as
  * `"NoWinner"`/`"Locked"`/`{"type":"WonByIdentity","identity_id":…}` with a
  * `block_info` object, and `contenders` entries of
- * `{"identity_id","vote_count","document"(hex)|null}`. An empty contest is
- * a null payload (FFI NoData), not empty JSON.
+ * `{"identity_id","vote_count","document"(hex)|null}` plus, decoded from the
+ * document by the SDK, `"label"` and `"created_at"`. An empty contest is a
+ * null payload (FFI NoData), not empty JSON.
  */
 class SdkVotingQueriesTest {
 
@@ -61,7 +61,8 @@ class SdkVotingQueriesTest {
               "abstain_vote_tally": 3,
               "lock_vote_tally": 5,
               "contenders": [
-                {"identity_id":"$identityId","vote_count":7,"document":"00ff10"},
+                {"identity_id":"$identityId","vote_count":7,"document":"00ff10",
+                 "label":"Alice","created_at":1760140800000},
                 {"identity_id":"$otherIdentityId","vote_count":2,"document":null}
               ]
             }
@@ -77,11 +78,15 @@ class SdkVotingQueriesTest {
 
         val first = contenders.map[Identifier.from(identityId)]!!
         assertEquals(7, first.votes)
-        assertArrayEquals(byteArrayOf(0x00, 0xff.toByte(), 0x10), first.serializedDocument)
+        // The label as the contender typed it and when the request was made, as the SDK decoded them.
+        assertEquals("Alice", first.label)
+        assertEquals(1760140800000L, first.createdAt)
 
         val second = contenders.map[Identifier.from(otherIdentityId)]!!
         assertEquals(2, second.votes)
-        assertNull(second.serializedDocument)
+        // No document on record for this contender: no label and no creation time.
+        assertNull(second.label)
+        assertNull(second.createdAt)
     }
 
     @Test
@@ -93,7 +98,7 @@ class SdkVotingQueriesTest {
               "winner_info": {"type":"WonByIdentity","identity_id":"$identityId"},
               "block_info": {"height":12345,"core_height":678,"timestamp":1700000000000},
               "contenders": [
-                {"identity_id":"$identityId","vote_count":9,"document":"aa"}
+                {"identity_id":"$identityId","vote_count":9,"document":"aa","label":"alice","created_at":1760140800000}
               ]
             }
         """.trimIndent()
@@ -120,7 +125,7 @@ class SdkVotingQueriesTest {
               "winner_info": "Locked",
               "block_info": {"height":1,"core_height":1,"timestamp":1},
               "contenders": [
-                {"identity_id":"$identityId","vote_count":4,"document":"bb"}
+                {"identity_id":"$identityId","vote_count":4,"document":"bb","label":"alice","created_at":1760140800000}
               ]
             }
         """.trimIndent()
@@ -165,8 +170,8 @@ class SdkVotingQueriesTest {
               "abstain_vote_tally": 0,
               "lock_vote_tally": 0,
               "contenders": [
-                {"identity_id":"$identityId","vote_count":1,"document":"cc"},
-                {"vote_count":9,"document":"dd"},
+                {"identity_id":"$identityId","vote_count":1,"document":"cc","label":"alice","created_at":1760140800000},
+                {"vote_count":9,"document":"dd","label":"alice","created_at":1760140800000},
                 {"identity_id":"not-a-valid-identifier###","vote_count":9},
                 "not-an-object"
               ]
@@ -248,22 +253,25 @@ class SdkVotingQueriesTest {
     }
 
     @Test
-    fun recoveryRequiresVerifiedIndexAndVoteStateEvenWithFlagOff() = runBlocking {
+    fun recoveryRequiresVerifiedIndexAndVoteState() = runBlocking {
         val source = FakeSource { """[{"id":"\\0xf0rd"}]""" }
-        val reads = queries(source, enabled = false)
+        val reads = queries(source)
         assertEquals(listOf("0xf0rd"), reads.recoveryContestedNames())
         source.result = { null }
         assertTrue(reads.recoveryContestedNames().isEmpty())
-        assertTrue(reads.recoveryContenders("oxford").map.isEmpty())
+        assertTrue(reads.recoveryContenders("oxford", asker).map.isEmpty())
         assertEquals("""["dash","\\0xf0rd"]""", source.indexValuesJson)
         source.result = { """{"contenders":[{}]}""" }
-        assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
+        assertTrue(runCatching { reads.recoveryContenders("oxford", asker) }.isFailure)
         source.result = { error("unknown quorum") }
         assertTrue(runCatching { reads.recoveryContestedNames() }.isFailure)
-        assertTrue(runCatching { reads.recoveryContenders("oxford") }.isFailure)
+        assertTrue(runCatching { reads.recoveryContenders("oxford", asker) }.isFailure)
     }
 
     private fun contenderId(index: Int) = Identifier.from(ByteArray(32) { index.toByte() })
+
+    /** The identity a recovery read asks about; none of the fixtures' contenders. */
+    private val asker = Identifier.from(ByteArray(32) { 0x7f })
 
     private fun voteState(size: Int, winnerJson: String? = null): String {
         val rows = (1..size).joinToString(",") { index ->
@@ -277,15 +285,65 @@ class SdkVotingQueriesTest {
     fun recoveryRejectsAFullActivePageEvenWhenEveryContenderIsValid() {
         val source = FakeSource { voteState(99) }
         val reads = queries(source)
-        assertEquals(99, runBlocking { reads.recoveryContenders("alice") }.map.size)
+        assertEquals(99, runBlocking { reads.recoveryContenders("alice", asker) }.map.size)
         assertEquals(100, source.count)
 
         source.result = { voteState(100) }
-        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice") } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice", asker) } }
         assertEquals(100, source.count)
         // The display path can still show the same 100 distinct, valid rows.
         assertEquals(100, reads.getVoteContendersOrNull("alice")!!.map.size)
         assertEquals(0, source.count)
+    }
+
+    /**
+     * A full page may be cut short, so it cannot say an identity is NOT a contender. It can say
+     * one IS: the identity is right there. Rejecting the page anyway kept an identity that
+     * contends for a name with a hundred or more requests from ever being recognised as a
+     * contender, so its name retry and its verification link could not complete.
+     */
+    @Test
+    fun aFullActivePage_answersForAnIdentityItHolds_andStaysUnknownForOneItDoesNot() {
+        val source = FakeSource { voteState(100) }
+        val reads = queries(source)
+
+        val held = contenderId(42)
+        val found = runBlocking { reads.recoveryContenders("alice", held) }
+        assertEquals(100, found.map.size)
+        assertTrue(found.map.containsKey(held))
+
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { reads.recoveryContenders("alice", contenderId(101)) }
+        }
+        assertTrue(failure.message.orEmpty().startsWith(VOTE_STATE_UNAVAILABLE))
+    }
+
+    /**
+     * The retry screens recognise an unreadable vote state by how its error begins. An SDK error
+     * that escaped with its own message ("NetworkError…") was not recognised, and the home tile
+     * asked the owner of a registered request for another name.
+     */
+    @Test
+    fun aRecoveryReadTheSdkFails_isReportedAsUnavailable_withTheCauseKept() {
+        val reads = queries(FakeSource { throw RuntimeException("NetworkError: unknown quorum") })
+
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { reads.recoveryContenders("alice", asker) }
+        }
+
+        assertTrue(failure.message, failure.message.orEmpty().startsWith(VOTE_STATE_UNAVAILABLE))
+        // The coroutine machinery may hand back a copy of the exception, so compare what it says.
+        assertTrue(failure.cause is RuntimeException)
+        assertEquals("NetworkError: unknown quorum", failure.cause?.message)
+    }
+
+    @Test
+    fun aCancelledRecoveryRead_staysACancellation() {
+        val reads = queries(FakeSource { throw CancellationException("stopped") })
+
+        assertThrows(CancellationException::class.java) {
+            runBlocking { reads.recoveryContenders("alice", asker) }
+        }
     }
 
     @Test
@@ -293,19 +351,19 @@ class SdkVotingQueriesTest {
         val winner = contenderId(101)
         val source = FakeSource { voteState(101, """{"type":"WonByIdentity","identity_id":"$winner"}""") }
         val reads = queries(source)
-        val completed = reads.recoveryContenders("alice")
+        val completed = reads.recoveryContenders("alice", asker)
         assertEquals(100, source.count)
         assertEquals(101, completed.map.size)
         assertTrue(completed.map.containsKey(winner))
         assertTrue(completed.winner.get().first.isWinner(winner))
 
         source.result = { voteState(100, "\"Locked\"") }
-        val locked = reads.recoveryContenders("alice")
+        val locked = reads.recoveryContenders("alice", asker)
         assertEquals(100, locked.map.size)
         assertTrue(locked.winner.get().first.isLocked)
 
         source.result = { voteState(100, "\"NoWinner\"") }
-        assertTrue(reads.recoveryContenders("alice").winner.get().first.noWinner)
+        assertTrue(reads.recoveryContenders("alice", asker).winner.get().first.noWinner)
     }
 
     @Test
@@ -314,30 +372,64 @@ class SdkVotingQueriesTest {
         for (extra in listOf("{}", row)) {
             val source = FakeSource { """{"winner_info":"Locked","contenders":[$row,$extra]}""" }
             assertThrows(IllegalStateException::class.java) {
-                runBlocking { queries(source).recoveryContenders("alice") }
+                runBlocking { queries(source).recoveryContenders("alice", asker) }
             }
         }
     }
 
-    private fun config(enabled: Boolean): DashPayConfig = mockk {
-        coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DPNS_READS) } returns enabled
-    }
-
     private fun queries(
-        source: FakeSource,
-        enabled: Boolean = true,
-        contractId: Identifier? = Identifier.from(dpnsContractId)
-    ) = SdkVotingQueries(source, config(enabled), { contractId })
+        source: SdkVotingSource,
+        contractId: Identifier? = Identifier.from(dpnsContractId),
+        timeoutMs: Long = SDK_VOTE_STATE_READ_TIMEOUT_MS
+    ) = SdkVotingQueries(source, { contractId }, timeoutMs)
 
     @Test
-    fun flagOff_returnsNull_andNeverTouchesSdk() {
-        val source = FakeSource()
-        assertNull(queries(source, enabled = false).getVoteContendersOrNull("alice"))
-        assertEquals(0, source.calls)
+    fun aDocumentTheSdkDidNotDecode_makesTheVoteStateUnknown() {
+        // The contender's request is on record but its label could not be read. Mapping it as
+        // "no label" would make the callers treat the contender's poll as finished.
+        val undecoded = """{"contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee"}]}"""
+        assertNull(SdkVotingMapping.contendersFromVoteStateJson(undecoded))
+        assertNull(queries(FakeSource(result = { undecoded })).getVoteContendersOrNull("alice"))
     }
 
     @Test
-    fun missingContractId_returnsNull_forDashjFallback() {
+    fun aDocumentWithoutACreationTime_keepsItsLabel() {
+        val json = """{"contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee","label":"Alice"}]}"""
+        val contender = SdkVotingMapping.contendersFromVoteStateJson(json)!!.map[Identifier.from(identityId)]!!
+        assertEquals("Alice", contender.label)
+        assertNull(contender.createdAt)
+    }
+
+    @Test
+    fun aReadThatRunsPastItsBound_isUnknown_notUncontested() {
+        val hanging = object : SdkVotingSource {
+            override suspend fun contestedNames(contractId: String, count: Int): String? = awaitCancellation()
+            override suspend fun contestedResourceVoteState(
+                contractId: String,
+                documentTypeName: String,
+                indexName: String,
+                indexValuesJson: String,
+                resultType: Int,
+                allowIncludeLockedAndAbstaining: Boolean,
+                count: Int
+            ): String? = awaitCancellation()
+        }
+        val reads = queries(hanging, timeoutMs = 50)
+
+        // Null, never the empty result that means "nobody contests this name".
+        assertNull(reads.getVoteContendersOrNull("alice"))
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContenders("alice", asker) } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { reads.recoveryContestedNames() } }
+    }
+
+    @Test
+    fun theDefaultBound_isTheNoFallbackOne() {
+        assertEquals(SDK_IDENTITY_READ_TIMEOUT_MS, SDK_VOTE_STATE_READ_TIMEOUT_MS)
+        assertTrue(SDK_VOTE_STATE_READ_TIMEOUT_MS > SDK_PLATFORM_QUERY_TIMEOUT_MS)
+    }
+
+    @Test
+    fun missingContractId_returnsNull_asUnknown() {
         val source = FakeSource(result = { """{"contenders":[]}""" })
         assertNull(queries(source, contractId = null).getVoteContendersOrNull("alice"))
         assertEquals(0, source.calls)
@@ -348,7 +440,7 @@ class SdkVotingQueriesTest {
         val source = FakeSource(
             result = {
                 """{"abstain_vote_tally":0,"lock_vote_tally":2,
-                    "contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee"}]}"""
+                    "contenders":[{"identity_id":"$identityId","vote_count":4,"document":"ee","label":"alice","created_at":1760140800000}]}"""
             }
         )
 
@@ -383,11 +475,40 @@ class SdkVotingQueriesTest {
     }
 
     @Test
-    fun sdkFailure_returnsNull_forDashjFallback() {
+    fun sdkFailure_returnsNull_asUnknown() {
         val failing = FakeSource(result = { throw DashSdkError.NetworkError("no quorum") })
         assertNull(queries(failing).getVoteContendersOrNull("alice"))
 
         val malformed = FakeSource(result = { "garbage{" })
         assertNull(queries(malformed).getVoteContendersOrNull("alice"))
+    }
+
+    @Test
+    fun earliestRequestTime_isTheFirstRequestAmongAllContenders() {
+        fun contender(index: Int, createdAt: Long?) =
+            contenderId(index) to VoteContender(contenderId(index), votes = 0, label = "alice", createdAt = createdAt)
+
+        // The poll started with the first request, whoever made it: a later joiner's own
+        // request time is not when voting began.
+        val poll = VoteContenders(
+            Optional.empty(),
+            mapOf(contender(1, 2_000L), contender(2, 1_000L), contender(3, 3_000L)),
+            0,
+            0
+        )
+        assertEquals(1_000L, poll.earliestRequestTime())
+
+        // A missing or non-positive time never wins: it would read as the Unix epoch.
+        val partlyUnreadable = VoteContenders(
+            Optional.empty(),
+            mapOf(contender(1, null), contender(2, 0L), contender(3, 3_000L)),
+            0,
+            0
+        )
+        assertEquals(3_000L, partlyUnreadable.earliestRequestTime())
+
+        val noUsableTime = VoteContenders(Optional.empty(), mapOf(contender(1, null), contender(2, 0L)), 0, 0)
+        assertNull(noUsableTime.earliestRequestTime())
+        assertNull(SdkVotingMapping.emptyContenders().earliestRequestTime())
     }
 }
