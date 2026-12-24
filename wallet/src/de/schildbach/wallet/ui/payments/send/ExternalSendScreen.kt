@@ -584,6 +584,8 @@ internal fun iconFor(source: SendBalance): Int = when (source) {
     SendBalance.SHIELDED -> R.drawable.ic_shielded_balance
     SendBalance.PLATFORM -> R.drawable.ic_menu_credits
     SendBalance.IDENTITY -> R.drawable.ic_contact
+    // The look the username payment's Pay-from choice gives it.
+    SendBalance.IDENTITY_SHIELDED -> R.drawable.ic_shielded_balance
 }
 
 @DrawableRes
@@ -595,6 +597,7 @@ internal fun titleFor(source: SendBalance): Int = when (source) {
     SendBalance.SHIELDED -> R.string.external_send_balance_shielded
     SendBalance.PLATFORM -> R.string.external_send_balance_platform
     SendBalance.IDENTITY -> R.string.external_send_balance_identity
+    SendBalance.IDENTITY_SHIELDED -> R.string.username_pay_source_identity_shielded
 }
 
 @StringRes
@@ -606,6 +609,7 @@ internal fun balanceNameFor(source: SendBalance): Int = when (source) {
     SendBalance.SHIELDED -> R.string.external_send_balance_name_shielded
     SendBalance.PLATFORM -> R.string.external_send_balance_name_platform
     SendBalance.IDENTITY -> R.string.external_send_balance_name_identity
+    SendBalance.IDENTITY_SHIELDED -> R.string.username_pay_source_identity_shielded
 }
 
 @Preview(showBackground = true, widthDp = 420, heightDp = 926)

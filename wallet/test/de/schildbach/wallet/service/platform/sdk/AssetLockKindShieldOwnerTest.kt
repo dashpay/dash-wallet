@@ -29,6 +29,7 @@ import org.dashfoundation.dashsdk.persistence.DashDatabase
 import org.dashfoundation.dashsdk.persistence.dao.AssetLockDao
 import org.dashfoundation.dashsdk.persistence.dao.TransactionDao
 import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
+import de.schildbach.wallet_test.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.fail
@@ -60,6 +61,17 @@ class AssetLockKindShieldOwnerTest {
     @Test
     fun anotherRecipient_isASend() {
         assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(foreign, own))
+    }
+
+    @Test
+    fun theIdentityShieldedAddress_isAnOwnMoveIntoIdentityShielded() {
+        val identity = ByteArray(43) { 9 }
+        assertEquals(AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED, classifyShieldLock(identity.copyOf(), own, identity))
+        // Account 0's address wins; another address is still a send; unknown is as before.
+        assertEquals(AssetLockKind.SHIELD, classifyShieldLock(own.copyOf(), own, identity))
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(foreign, own, identity))
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(identity, own, null))
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, classifyShieldLock(identity, own, ByteArray(42) { 9 }))
     }
 
     @Test
@@ -103,7 +115,9 @@ class AssetLockKindShieldOwnerTest {
     /** The wallet's default Orchard address, as the SDK answers it now (per wallet id hex). */
     private var defaultAddress: suspend (String) -> ByteArray? = { id -> if (id == walletIdHex) own else null }
 
-    private fun resolver() = AssetLockKindResolver(
+    private fun resolver(
+        identityShielded: suspend () -> IdentityShieldedAddressRead = { IdentityShieldedAddressRead.NoIdentity }
+    ) = AssetLockKindResolver(
         mockk<BlockchainIdentityConfig> {
             coEvery { get(BlockchainIdentityConfig.ASSET_LOCK_TXID) } returns null
         },
@@ -111,8 +125,47 @@ class AssetLockKindShieldOwnerTest {
         mockk<InvitationsDao> { coEvery { loadByUsername(any()) } returns null },
         sdkService,
         defaultShieldedAddress = { walletId -> defaultAddress(wireHexOf(walletId)) },
+        identityShieldedAddress = { identityShielded() },
         shieldedDisplayHrp = { "tdash" }
     )
+
+    @Test
+    fun aLockPayingTheIdentitysShieldedAccount_isAnOwnMove_unknownKeepsTheSend() = runTest {
+        val identity = ByteArray(43) { 9 }
+        lockRows = { listOf(lockRow(identity, 4)) }
+        assertEquals(
+            AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED,
+            resolver { IdentityShieldedAddressRead.Address(identity) }.kindForOrThrow(hex)
+        )
+        // Decided: no identity at all, or the identity's address read and different, is a send.
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver { IdentityShieldedAddressRead.NoIdentity }.kindForOrThrow(hex))
+        assertEquals(
+            AssetLockKind.SHIELD_EXTERNAL,
+            resolver { IdentityShieldedAddressRead.Address(ByteArray(43) { 1 }) }.kindForOrThrow(hex)
+        )
+        // Undecided (the account not proved after a restart, or a failed read): the row keeps
+        // what it shows, never turned into a send.
+        for (read in listOf<suspend () -> IdentityShieldedAddressRead>(
+            { IdentityShieldedAddressRead.Unknown },
+            { throw IOException("busy") }
+        )) {
+            try {
+                resolver(read).kindForOrThrow(hex)
+                fail("expected the kind to be undecided")
+            } catch (e: AssetLockKindUnavailableException) {
+                assertEquals(AssetLockKind.SHIELD_UNDECIDED, e.fallbackKind)
+            }
+            assertEquals(AssetLockKind.SHIELD_UNDECIDED, resolver(read).kindFor(hex))
+        }
+        // Account 0's own address never needs the identity read.
+        lockRows = { listOf(lockRow(own.copyOf(), 4)) }
+        assertEquals(AssetLockKind.SHIELD, resolver { throw IOException("busy") }.kindForOrThrow(hex))
+        // The row of such a lock: an own "Internal Transfer", named into Identity Shielded.
+        assertEquals(R.string.transaction_row_internal_transfer, assetLockRowTitleRes(AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED))
+        assertEquals(R.string.username_pay_source_identity_shielded, AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED.routeLabelRes)
+        assertEquals(true, AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED.isPoolTransfer)
+        assertEquals(false, AssetLockKind.SHIELD_TO_IDENTITY_SHIELDED.isShieldSend)
+    }
 
     @Test
     fun externalPending_andConsumed_resolveToTheSend() = runTest {

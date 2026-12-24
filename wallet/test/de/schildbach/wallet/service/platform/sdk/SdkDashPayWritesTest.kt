@@ -682,6 +682,11 @@ class SdkDashPayWritesTest {
                 ),
                 REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE,
                 NotSentReason.NOT_SYNCED
+            ),
+            Triple(
+                DashSdkError.PlatformWallet.ShieldedPlanChanged("Shielded spend plan changed"),
+                REASON_SHIELDED_PLAN_CHANGED,
+                NotSentReason.BALANCE_CHANGED
             )
         )
         for ((error, reason, notSent) in cases) {

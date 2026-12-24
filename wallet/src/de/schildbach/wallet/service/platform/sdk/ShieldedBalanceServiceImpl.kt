@@ -207,6 +207,7 @@ internal fun toShieldedActivityEntry(entity: ShieldedActivityEntity): ShieldedAc
         counterparty = entity.counterparty.copyOf(),
         identityId = entity.identityId.copyOf(),
         noteCmxs = entity.noteCmxs.copyOf(),
+        spentNullifiers = entity.spentNullifiers.copyOf(),
         blockHeight = entity.blockHeight.takeIf { entity.hasBlockHeight && it >= 0 }
     )
 }
@@ -1090,6 +1091,23 @@ interface ShieldedSource {
     suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray?
 
     /**
+     * Raw 43-byte default Orchard address of the bound [account] of [walletId] (an identity's
+     * shielded account, say), from the RUNNING SDK only: null when it is not running or the
+     * account is not bound. Default throws: only the production source (and fakes that exercise
+     * it) need it.
+     */
+    suspend fun runningShieldedDefaultAddress(walletId: ByteArray, account: Int): ByteArray? =
+        throw UnsupportedOperationException("account default addresses not supported by this source")
+
+    /**
+     * The identity shielded accounts of [walletId] whose viewing key the SDK has stored
+     * (`shieldedDao().getViewingKeysByWallet`), proved in this session or not. Default throws, as
+     * [runningShieldedDefaultAddress].
+     */
+    suspend fun storedIdentityShieldedAccounts(walletId: ByteArray): List<Int> =
+        throw UnsupportedOperationException("stored identity accounts not supported by this source")
+
+    /**
      * Prove the shielded account of the wallet identity [identityId] for this session
      * (`prepareShieldedIdentityAddress`; idempotent, publishes nothing, moves no funds) and
      * return the account's raw 43-byte default address. Until it has run,
@@ -1130,16 +1148,18 @@ interface ShieldedSource {
         throw UnsupportedOperationException("identity shielded accounts not supported by this source")
 
     /**
-     * The SDK's plan of a shielded transfer of [amount] from [account]'s notes on [walletId]
-     * (`shieldedPlanSpend` with [ShieldedSpendKind.Transfer]): the notes it would select now and
-     * their exact fee. Reserves and sends nothing. Requires a prior bind; uses the running SDK
+     * The SDK's plan of a spend of [kind] of [amount] from [account]'s notes on [walletId]
+     * (`shieldedPlanSpend`): the notes it would select now and their exact fee. [coreFeePerByte]
+     * is a withdrawal's only. Reserves and sends nothing. Requires a prior bind; uses the running SDK
      * only and starts nothing (throws when it is not running). Default throws: only the
      * production source (and fakes that exercise it) need it.
      */
-    suspend fun planShieldedTransfer(
+    suspend fun planShieldedSpend(
         walletId: ByteArray,
         account: Int,
-        amount: SdkShieldedSpendAmount
+        amount: SdkShieldedSpendAmount,
+        kind: ShieldedSpendKind,
+        coreFeePerByte: Int?
     ): SdkShieldedSpendPlan =
         throw UnsupportedOperationException("shielded spend plans not supported by this source")
 
@@ -1293,6 +1313,59 @@ interface ShieldedSource {
      */
     suspend fun estimateSpendFeeCredits(kind: ShieldedFeeKind): Long =
         throw UnsupportedOperationException("fee estimate not supported by this source")
+
+    // ── Account-explicit writes (MO-1269: the Identity Shielded balance) ──
+    //
+    // The writes above use account 0. These name the Orchard account: the one a spend takes its
+    // notes from, or the one a self-shield credits. The caller passes an account the SDK
+    // reported for the user's identity in this session, never a guessed one. The spends are the
+    // SDK's plan-bound overloads: exactly [plan]'s notes, amount and fee, or `ShieldedPlanChanged`
+    // with nothing reserved or sent. Default throws: only the production source (and fakes that
+    // exercise them) need them.
+
+    /** Type 16 of [plan] from [account]'s notes to [recipientRaw43]. Blocks for the proof. */
+    suspend fun transferFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        recipientRaw43: ByteArray,
+        plan: SdkShieldedSpendPlan
+    ): Unit = throw UnsupportedOperationException("account transfers not supported by this source")
+
+    /** Type 17 of [plan] from [account]'s notes to [toPlatformAddress]. Blocks for the proof. */
+    suspend fun unshieldFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        toPlatformAddress: String,
+        plan: SdkShieldedSpendPlan
+    ): Unit = throw UnsupportedOperationException("account unshields not supported by this source")
+
+    /** Type 19 of [plan] (its own Core fee rate) from [account]'s notes to [toCoreAddress]. Blocks for the proof. */
+    suspend fun withdrawFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        toCoreAddress: String,
+        plan: SdkShieldedSpendPlan
+    ): Unit = throw UnsupportedOperationException("account withdrawals not supported by this source")
+
+    /** Type 22 of [plan] from [account]'s notes to the identity [identityId]. Blocks for the proof. */
+    suspend fun identityTopUpFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        identityId: ByteArray,
+        plan: SdkShieldedSpendPlan
+    ): Unit = throw UnsupportedOperationException("account identity top-ups not supported by this source")
+
+    /** Type 15 self-shield into [account]'s default address. Blocks for the proof. */
+    suspend fun shieldIntoAccount(walletId: ByteArray, account: Int, amountCredits: Long): Unit =
+        throw UnsupportedOperationException("account shields not supported by this source")
+
+    /** Type 21 self-shield from the managed identity [identityId] into [account]'s default address. */
+    suspend fun shieldFromIdentityIntoAccount(
+        walletId: ByteArray,
+        account: Int,
+        identityId: ByteArray,
+        amountCredits: Long
+    ): Unit = throw UnsupportedOperationException("account identity shields not supported by this source")
 }
 
 /**
@@ -1407,6 +1480,14 @@ internal class DashSdkShieldedSource(
     override suspend fun shieldedDefaultAddress(walletId: ByteArray): ByteArray? =
         manager().shieldedDefaultAddress(walletId, account = 0)
 
+    override suspend fun storedIdentityShieldedAccounts(walletId: ByteArray): List<Int> =
+        database().shieldedDao().getViewingKeysByWallet(walletId)
+            .map { it.accountIndex }
+            .filter(::isIdentityShieldedAccount)
+
+    override suspend fun runningShieldedDefaultAddress(walletId: ByteArray, account: Int): ByteArray? =
+        service.walletManagerOrNull()?.shieldedDefaultAddress(walletId, account)
+
     override suspend fun prepareIdentityAccount(walletId: ByteArray, identityId: ByteArray): ByteArray =
         manager().prepareShieldedIdentityAddress(walletId, identityId)
 
@@ -1429,14 +1510,16 @@ internal class DashSdkShieldedSource(
         identityId: ByteArray
     ): ShieldedIdentityBalance? = service.walletManagerOrNull()?.shieldedIdentityBalance(walletId, identityId)
 
-    override suspend fun planShieldedTransfer(
+    override suspend fun planShieldedSpend(
         walletId: ByteArray,
         account: Int,
-        amount: SdkShieldedSpendAmount
+        amount: SdkShieldedSpendAmount,
+        kind: ShieldedSpendKind,
+        coreFeePerByte: Int?
     ): SdkShieldedSpendPlan {
         // The running manager only, never ensureStarted(): a plan is no reason to start the SDK.
         val manager = checkNotNull(service.walletManagerOrNull()) { "SDK wallet manager is not running" }
-        return manager.shieldedPlanSpend(walletId, ShieldedSpendKind.Transfer, amount, account)
+        return manager.shieldedPlanSpend(walletId, kind, amount, account, coreFeePerByte)
     }
 
     override suspend fun sendShieldedTip(
@@ -1659,6 +1742,77 @@ internal class DashSdkShieldedSource(
             identityId = identityId,
             amount = amountCredits
         )
+
+    override suspend fun transferFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        recipientRaw43: ByteArray,
+        plan: SdkShieldedSpendPlan
+    ) = manager().shieldedTransfer(
+        walletId = walletId,
+        recipientRaw43 = recipientRaw43,
+        amount = plan.amount,
+        account = account,
+        plan = plan
+    )
+
+    override suspend fun unshieldFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        toPlatformAddress: String,
+        plan: SdkShieldedSpendPlan
+    ) = manager().shieldedUnshield(
+        walletId = walletId,
+        toPlatformAddress = toPlatformAddress,
+        amount = plan.amount,
+        account = account,
+        plan = plan
+    )
+
+    override suspend fun withdrawFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        toCoreAddress: String,
+        plan: SdkShieldedSpendPlan
+    ) = manager().shieldedWithdraw(
+        walletId = walletId,
+        toCoreAddress = toCoreAddress,
+        amount = plan.amount,
+        coreFeePerByte = plan.coreFeePerByte,
+        account = account,
+        plan = plan
+    )
+
+    override suspend fun identityTopUpFromAccount(
+        walletId: ByteArray,
+        account: Int,
+        identityId: ByteArray,
+        plan: SdkShieldedSpendPlan
+    ) = manager().shieldedIdentityTopUpFromPool(
+        walletId = walletId,
+        identityId = identityId,
+        amount = plan.amount,
+        account = account,
+        plan = plan
+    )
+
+    override suspend fun shieldIntoAccount(walletId: ByteArray, account: Int, amountCredits: Long) =
+        manager().shieldedShield(walletId = walletId, amount = amountCredits, shieldedAccount = account)
+
+    override suspend fun shieldFromIdentityIntoAccount(
+        walletId: ByteArray,
+        account: Int,
+        identityId: ByteArray,
+        amountCredits: Long
+    ) {
+        // The proven post-debit identity balance is not needed (as [shieldFromIdentity]).
+        manager().shieldedShieldFromIdentity(
+            walletId = walletId,
+            identityId = identityId,
+            amount = amountCredits,
+            shieldedAccount = account
+        )
+    }
 
     override suspend fun estimateSpendFeeCredits(kind: ShieldedFeeKind): Long =
         manager().estimateShieldedFee(
@@ -3070,7 +3224,7 @@ class ShieldedBalanceServiceImpl internal constructor(
         val contactId = contactIdentityIdBase58?.let {
             requireNotNull(decodeIdentityId(it)) { "malformed contact identity id" }
         }
-        // The identity is read only for Identity Shielded (as [planShieldedTransfer]): a Shielded
+        // The identity is read only for Identity Shielded (as [planShieldedSpend]): a Shielded
         // review from account 0 needs no payer identity. An unreadable identity record is
         // unknown, as [observeIdentityShieldedBalance] reads it, never "no identity".
         val tipSource = tipSourceOf(paySource) {
@@ -3087,10 +3241,12 @@ class ShieldedBalanceServiceImpl internal constructor(
         return ContactTipReview(walletIdHex, review, paySource)
     }
 
-    override suspend fun planShieldedTransfer(
+    override suspend fun planShieldedSpend(
         paySource: ShieldedPaySource,
-        amount: SdkShieldedSpendAmount
-    ): PlannedShieldedTransfer? {
+        amount: SdkShieldedSpendAmount,
+        kind: ShieldedSpendKind,
+        coreFeePerByte: Int?
+    ): PlannedShieldedSpend? {
         // Never a bring-up, as [reviewShieldedTip]: a plan the amount screen abandoned keeps
         // running, and must not start (or restart after a stop) the shielded runtime.
         val walletIdHex = synchronized(readyMonitor) {
@@ -3116,8 +3272,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                 }
             }
         }
-        val plan = withContext(Dispatchers.IO) { source.planShieldedTransfer(walletId, account, amount) }
-        return PlannedShieldedTransfer(walletIdHex, account, plan)
+        val plan = withContext(Dispatchers.IO) {
+            source.planShieldedSpend(walletId, account, amount, kind, coreFeePerByte)
+        }
+        return PlannedShieldedSpend(walletIdHex, account, plan)
     }
 
     override suspend fun sendShieldedTip(request: ShieldedTipSendRequest): ShieldedTipSendResult {
@@ -3174,7 +3332,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             // [tipSourceOf]: Shielded is account 0; Identity Shielded is the identity itself, never
             // its account number (the SDK refuses the account of a slot that holds an identity, and
             // proves the identity's account with the notes claimed). The plan was made for the
-            // account the SDK reports for this identity ([planShieldedTransfer]); a plan for another
+            // account the SDK reports for this identity ([planShieldedSpend]); a plan for another
             // account is ShieldedPlanChanged. No readable identity: nothing is sent.
             val ownIdentity = if (request.source == ShieldedPaySource.IDENTITY_SHIELDED) {
                 try {
@@ -3967,6 +4125,23 @@ class ShieldedBalanceServiceImpl internal constructor(
         return raw ?: throw ShieldedStoreReadException(IllegalStateException("shielded address unbound"))
     }
 
+    override suspend fun ownIdentityShieldedAddresses(walletIdHex: String): Map<Int, ByteArray> {
+        val walletId = walletIdFromHex(walletIdHex) ?: return emptyMap()
+        return try {
+            withContext(Dispatchers.IO) {
+                source.storedIdentityShieldedAccounts(walletId).associateWith { account ->
+                    // The bind takes in every stored account, so unbound means not yet: no answer.
+                    checkNotNull(source.runningShieldedDefaultAddress(walletId, account)) {
+                        "identity shielded address unbound"
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw ShieldedStoreReadException(t)
+        }
+    }
+
     override suspend fun shieldedReceiveAddress(): String? {
         if (!ensureShieldedReady()) return null
         val walletId = readyWalletIdHex.value?.let(::walletIdFromHex) ?: return null
@@ -4171,6 +4346,11 @@ class ShieldedBalanceServiceImpl internal constructor(
          * [classifyWalletShieldFailure].
          */
         externalRecipientRaw43: ByteArray? = null,
+        /**
+         * [externalRecipientRaw43] is the wallet's own Identity Shielded address, proved by the
+         * SDK: classified as a shield into the default address is.
+         */
+        recipientIsOwn: Boolean = false,
         /**
          * Receives the display txid of the lock this call built, after a COMPLETED attempt,
          * when it can be identified (best-effort; [shieldFromWalletToAddress]). Never throws.
@@ -4398,7 +4578,7 @@ class ShieldedBalanceServiceImpl internal constructor(
                             if (t is CancellationException) throw t
                             classifyWalletShieldFailure(
                                 operation, walletId, lockedBefore, t,
-                                externalRecipient = externalRecipientRaw43 != null
+                                externalRecipient = externalRecipientRaw43 != null && !recipientIsOwn
                             )
                         }
                     }
@@ -4542,6 +4722,19 @@ class ShieldedBalanceServiceImpl internal constructor(
                 return cachedDefault
             }
 
+            // The identity's shielded account's default address (Identity Shielded, MO-1269),
+            // looked up at most once per sweep and only for a lock that did not pay account 0:
+            // a resumed Core → Identity Shielded transfer is an own-pool completion too.
+            var identityLookedUp = false
+            var cachedIdentity: ByteArray? = null
+            suspend fun identityShieldedDefaultAddress(): ByteArray? {
+                if (!identityLookedUp) {
+                    identityLookedUp = true
+                    cachedIdentity = runningIdentityShieldedDefaultAddressOrNull(walletId)
+                }
+                return cachedIdentity
+            }
+
             var resumed = 0
             var resumedToOwnPool = 0
             for (lock in pending) {
@@ -4586,7 +4779,10 @@ class ShieldedBalanceServiceImpl internal constructor(
                         endLocalSpend(spendStartedAtMs)
                     }
                     resumed++
-                    if (lock.shieldedRecipientRaw43 == null || recipient.contentEquals(defaultAddress())) {
+                    if (lock.shieldedRecipientRaw43 == null ||
+                        recipient.contentEquals(defaultAddress()) ||
+                        identityShieldedDefaultAddress()?.contentEquals(recipient) == true
+                    ) {
                         resumedToOwnPool++
                     }
                     log.info("pending wallet-shield lock {} resumed and consumed", lock.outPointHex)
@@ -4760,6 +4956,219 @@ class ShieldedBalanceServiceImpl internal constructor(
             )
             is SdkWriteResult.NotBroadcast -> result
             is SdkWriteResult.Ambiguous -> result
+        }
+    }
+
+    // ── Identity Shielded moves (MO-1269) ────────────────────────────
+
+    /** The registered identity's shielded account, as the SDK reports it now. Never logged. */
+    private class IdentityShieldedAccount(val identityId: ByteArray, val account: Int) {
+        override fun toString(): String = "IdentityShieldedAccount(<redacted>)"
+    }
+
+    /**
+     * The registered identity's shielded account on [walletId], as the SDK reports it for that
+     * identity in this session (`shieldedIdentityBalance`, the read [planShieldedSpend] and
+     * [observeIdentityShieldedBalance] use), never a guessed one. [forSpend]: its ledger must be
+     * established too ([ShieldedIdentityBalance.Available]), as a spend selects its notes; a move
+     * into it needs the account proved only ([ShieldedIdentityBalance.Unavailable] also names it).
+     * No registered identity, an account not proved in this session, an SDK not running, a read
+     * that fails, or an account that is not an identity account → [PreBroadcastRejection]:
+     * nothing is submitted. Called inside a [runShieldedWrite] block.
+     */
+    /**
+     * The default address of the registered identity's shielded account on [walletId], as the
+     * RUNNING SDK reports it (the account from `shieldedIdentityBalance`, proved in this session;
+     * its address from `shieldedDefaultAddress`), or null when any of it is not known now or a read
+     * fails: callers then treat a recipient as not this account's (fail closed, never guessed).
+     * Starts nothing; never throws but cancellation.
+     */
+    private suspend fun runningIdentityShieldedDefaultAddressOrNull(walletId: ByteArray): ByteArray? = try {
+        val identityId = ownIdentityId().first()?.let(::decodeIdentityId)
+        val account = identityId?.let {
+            when (val read = withContext(Dispatchers.IO) { source.runningIdentityShieldedBalance(walletId, it) }) {
+                is ShieldedIdentityBalance.Available -> read.account
+                is ShieldedIdentityBalance.Unavailable -> read.account
+                ShieldedIdentityBalance.Unverified, null -> null
+            }
+        }?.takeIf { it >= SHIELDED_IDENTITY_ACCOUNT_BASE }
+        account?.let { withContext(Dispatchers.IO) { source.runningShieldedDefaultAddress(walletId, it) } }
+            ?.takeIf { it.size == ORCHARD_RAW_ADDRESS_SIZE }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("identity shielded address unreadable; not counted as an own-pool completion ({})", safeErrorSummary(t))
+        null
+    }
+
+    private suspend fun identityShieldedAccount(walletId: ByteArray, forSpend: Boolean): IdentityShieldedAccount {
+        val identityId = try {
+            ownIdentityId().first()?.let(::decodeIdentityId)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw PreBroadcastRejection("own identity unreadable", t)
+        } ?: throw PreBroadcastRejection("no readable registered identity")
+        val read = try {
+            withContext(Dispatchers.IO) { source.runningIdentityShieldedBalance(walletId, identityId) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw PreBroadcastRejection("identity shielded account unreadable", t)
+        }
+        val account = when (read) {
+            is ShieldedIdentityBalance.Available -> read.account
+            is ShieldedIdentityBalance.Unavailable ->
+                if (forSpend) throw PreBroadcastRejection("identity shielded ledger not established") else read.account
+            ShieldedIdentityBalance.Unverified, null -> throw PreBroadcastRejection("identity shielded account not proved")
+        }
+        if (account < SHIELDED_IDENTITY_ACCOUNT_BASE) {
+            throw PreBroadcastRejection("the SDK reported an account outside the identity range")
+        }
+        return IdentityShieldedAccount(identityId, account)
+    }
+
+    /**
+     * The identity's prepared default address (`prepareShieldedIdentityAddress`, the address its
+     * profile publishes; idempotent, moves no funds): where a move into Identity Shielded pays.
+     * Throws [PreBroadcastRejection] when the SDK refuses or answers no address.
+     */
+    private suspend fun identityShieldedAddress(walletId: ByteArray, identity: IdentityShieldedAccount): ByteArray {
+        val address = try {
+            withContext(Dispatchers.IO) { source.prepareIdentityAccount(walletId, identity.identityId) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw PreBroadcastRejection("identity shielded address unavailable", t)
+        }
+        if (address.size != ORCHARD_RAW_ADDRESS_SIZE) throw PreBroadcastRejection("identity shielded address malformed")
+        return address
+    }
+
+    /** Account 0's default address, the Shielded balance's own. Throws [PreBroadcastRejection]. */
+    private suspend fun walletShieldedAddress(walletId: ByteArray): ByteArray {
+        val address = try {
+            source.shieldedDefaultAddress(walletId)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw PreBroadcastRejection("own shielded address unreadable", t)
+        } ?: throw PreBroadcastRejection("own shielded address unknown")
+        if (address.size != ORCHARD_RAW_ADDRESS_SIZE) throw PreBroadcastRejection("own shielded address malformed")
+        return address
+    }
+
+    /**
+     * The account [from] spends from on [walletId]: account 0, or the identity's proved account
+     * ([identityShieldedAccount]). Throws [PreBroadcastRejection].
+     */
+    private suspend fun spendingAccount(walletId: ByteArray, from: ShieldedPaySource): Int = when (from) {
+        ShieldedPaySource.SHIELDED -> DEFAULT_SHIELDED_ACCOUNT
+        ShieldedPaySource.IDENTITY_SHIELDED -> identityShieldedAccount(walletId, forSpend = true).account
+    }
+
+    override suspend fun transferBetweenOwnShieldedAccounts(
+        from: ShieldedPaySource,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> =
+        runPlannedWrite("transferBetweenOwnShieldedAccounts", plan, ShieldedSpendKind.Transfer) { walletId ->
+            val account = spendingAccount(walletId, from)
+            val to = when (from) {
+                ShieldedPaySource.SHIELDED -> {
+                    val address = identityShieldedAddress(walletId, identityShieldedAccount(walletId, forSpend = false))
+                    // Never back into account 0: the identity's address must be its own.
+                    if (address.contentEquals(walletShieldedAddress(walletId))) {
+                        throw PreBroadcastRejection(REASON_OWN_SHIELDED_RECIPIENT)
+                    }
+                    address
+                }
+                ShieldedPaySource.IDENTITY_SHIELDED -> walletShieldedAddress(walletId)
+            }
+            source.transferFromAccount(walletId, account, to, plan.sdkPlan)
+        }
+
+    override suspend fun withdrawOwnShieldedToCore(
+        from: ShieldedPaySource,
+        addressBase58: String,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> {
+        val operation = "withdrawOwnShieldedToCore"
+        val address = addressBase58.trim()
+        if (address.isEmpty()) return notBroadcast(operation, "empty core address", null)
+        return runPlannedWrite(operation, plan, ShieldedSpendKind.Withdrawal) { walletId ->
+            source.withdrawFromAccount(walletId, spendingAccount(walletId, from), address, plan.sdkPlan)
+        }
+    }
+
+    /** The hold is never released: see [heldSelfPaymentHashes]. */
+    override suspend fun unshieldOwnShieldedToPlatform(
+        from: ShieldedPaySource,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> =
+        runPlannedWrite("unshieldOwnShieldedToPlatform", plan, ShieldedSpendKind.Unshield) { walletId ->
+            // The paying account first: an identity account not proved holds no destination.
+            val account = spendingAccount(walletId, from)
+            val target = reserveSelfUnshieldDestination(walletId).first
+            source.unshieldFromAccount(walletId, account, target, plan.sdkPlan)
+        }.alsoResyncPlatform()
+
+    override suspend fun topUpIdentityFromOwnShielded(
+        from: ShieldedPaySource,
+        identityId: ByteArray,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> {
+        val operation = "topUpIdentityFromOwnShielded"
+        if (identityId.size != IDENTITY_ID_LENGTH) return notBroadcast(operation, "identity id is not 32 bytes", null)
+        val target = identityId.copyOf()
+        return runPlannedWrite(operation, plan, ShieldedSpendKind.IdentityTopUp) { walletId ->
+            source.identityTopUpFromAccount(walletId, spendingAccount(walletId, from), target, plan.sdkPlan)
+        }
+    }
+
+    override suspend fun shieldFromWalletToIdentityShielded(
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<ShieldFromWalletOutcome> {
+        val operation = "shieldFromWalletToIdentityShielded"
+        if (!isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
+        // The recipient is resolved before the staged shield (which re-checks all of this): a
+        // runtime that is not ready, another wallet, or an identity account not proved → nothing
+        // is built.
+        if (!ensureShieldedReady()) return notBroadcast(operation, "shielded runtime not ready", null)
+        val walletIdHex = readyWalletIdHex.value ?: return notBroadcast(operation, "shielded runtime not ready", null)
+        if (!walletIdHex.equals(expectedWalletIdHex, ignoreCase = true)) {
+            return notBroadcast(operation, "the shielded runtime is bound to another wallet", null)
+        }
+        val walletId = walletIdFromHex(walletIdHex) ?: return notBroadcast(operation, "shielded runtime not ready", null)
+        val recipient = try {
+            identityShieldedAddress(walletId, identityShieldedAccount(walletId, forSpend = false))
+        } catch (e: PreBroadcastRejection) {
+            return notBroadcast(operation, e.reason, e.cause)
+        }
+        return shieldFromWalletInternal(
+            amount,
+            fundingPath = null,
+            expectedWalletIdHex = expectedWalletIdHex,
+            externalRecipientRaw43 = recipient,
+            recipientIsOwn = true
+        )
+    }
+
+    override suspend fun shieldFromCreditsToIdentityShielded(
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> =
+        runShieldedWrite("shieldFromCreditsToIdentityShielded", amount, expectedWalletIdHex) { walletId, credits ->
+            val identity = identityShieldedAccount(walletId, forSpend = false)
+            source.shieldIntoAccount(walletId, identity.account, credits)
+        }.alsoResyncPlatform()
+
+    override suspend fun shieldFromIdentityToIdentityShielded(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> {
+        val operation = "shieldFromIdentityToIdentityShielded"
+        if (identityId.size != IDENTITY_ID_LENGTH) return notBroadcast(operation, "identity id is not 32 bytes", null)
+        val fromId = identityId.copyOf()
+        return runShieldedWrite(operation, amount, expectedWalletIdHex) { walletId, credits ->
+            val identity = identityShieldedAccount(walletId, forSpend = false)
+            source.shieldFromIdentityIntoAccount(walletId, identity.account, fromId, credits)
         }
     }
 
@@ -5011,7 +5420,30 @@ class ShieldedBalanceServiceImpl internal constructor(
         } catch (e: ArithmeticException) {
             return notBroadcast(operation, "amount out of range", e)
         }
+        return runReadyShieldedWrite(operation, expectedWalletIdHex) { walletId -> block(walletId, amountCredits) }
+    }
 
+    /**
+     * [runShieldedWrite] for the spend the user confirmed as [plan], which must be of [kind]: the
+     * amount is the plan's own, in credits, and the write is pinned to the wallet it was made on.
+     */
+    private suspend fun runPlannedWrite(
+        operation: String,
+        plan: ShieldedSpendPlan.Planned,
+        kind: ShieldedSpendKind,
+        block: suspend (walletId: ByteArray) -> Unit
+    ): SdkWriteResult<Unit> {
+        if (!isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
+        if (plan.sdkPlan.kind != kind) return notBroadcast(operation, "a plan of another kind of spend", null)
+        return runReadyShieldedWrite(operation, plan.walletIdHex, block)
+    }
+
+    /** [runShieldedWrite] from the runtime check on: the flag and the amount are checked. */
+    private suspend fun runReadyShieldedWrite(
+        operation: String,
+        expectedWalletIdHex: String?,
+        block: suspend (walletId: ByteArray) -> Unit
+    ): SdkWriteResult<Unit> {
         // Preflight — nothing has been submitted if any of this fails.
         if (!ensureShieldedReady()) {
             return notBroadcast(operation, "shielded runtime not ready", null)
@@ -5035,7 +5467,7 @@ class ShieldedBalanceServiceImpl internal constructor(
             return notBroadcast(operation, "could not record the pending spend", null)
         }
         val result = try {
-            block(walletId, amountCredits)
+            block(walletId)
             SdkWriteResult.Broadcast(Unit)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -5383,6 +5815,13 @@ class ShieldedBalanceServiceImpl internal constructor(
 
         /** The one ZIP-32 shielded account the app binds (example-app parity). */
         internal const val DEFAULT_SHIELDED_ACCOUNT = 0
+
+        /**
+         * The first Orchard account of the identity range (rs-platform-wallet
+         * `SHIELDED_IDENTITY_ACCOUNT_BASE`): an identity's shielded account is this plus its
+         * slot. An Identity Shielded move refuses any account the SDK reports below it.
+         */
+        internal const val SHIELDED_IDENTITY_ACCOUNT_BASE = 0x40000000
 
         /** Delay before re-reading an Identity Shielded balance the SDK reported busy. */
         internal const val IDENTITY_BALANCE_BUSY_RETRY_MS = 2_000L

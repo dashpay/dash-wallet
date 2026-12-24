@@ -641,6 +641,7 @@
     <string name="internal_transfer_withdrawal_not_instant">Withdrawals from your Identity balance to Core are not instant and take some time</string>
     <string name="internal_transfer_completes_automatically_title">Transfer in progress</string>
     <string name="internal_transfer_completes_automatically_message">Your funds left your Core balance and will arrive in your Shielded balance automatically. Do not transfer them again.</string>
+    <string name="internal_transfer_completes_automatically_identity_shielded_message">Your funds left your Core balance and will arrive in your Identity Shielded balance automatically. Do not transfer them again.</string>
     <string name="receive_address_unavailable">This address is not available right now</string>
     <string name="dash_connect_revoke_access">Revoke access</string>
     <string name="incomplete_install_title">Install Dash Wallet from Google Play</string>

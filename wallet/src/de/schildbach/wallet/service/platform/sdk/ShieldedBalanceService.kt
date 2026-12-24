@@ -87,6 +87,14 @@ data class ShieldedActivityEntry(
      * Links an entry to its `shielded_notes` rows (see [minNotePositionOf]).
      */
     val noteCmxs: ByteArray = ByteArray(0),
+    /**
+     * The SDK's `spentNullifiers`: the concatenated 32-byte nullifiers of the entry's account's
+     * own notes it spent (a live pool spend's selected notes, or a restored spend's rho-linked
+     * ones); empty for an entry that spent no shielded notes (a shield, including one paying an
+     * Orchard address from Platform or an identity) or whose spent notes the restore could not
+     * link. Never logged.
+     */
+    val spentNullifiers: ByteArray = ByteArray(0),
     /** The Platform block height the SDK recorded the entry at, or null when it has none. */
     val blockHeight: Long? = null
 ) {
@@ -451,9 +459,10 @@ interface ShieldedBalanceService {
     ): ContactTipReview? = null
 
     /**
-     * Plan a shielded transfer of [amount] from [paySource]'s account on the bound wallet
-     * (`shieldedPlanSpend`, [org.dashfoundation.dashsdk.wallet.ShieldedSpendKind.Transfer]): the
-     * notes the SDK would select now and their exact fee (MO-1246). [ShieldedPaySource.SHIELDED]
+     * Plan a shielded spend of [amount] from [paySource]'s account on the bound wallet
+     * (`shieldedPlanSpend`): the notes the SDK would select now for a spend of [kind] and their
+     * exact fee (MO-1246). For a withdrawal [amount] is the gross one and [coreFeePerByte] (its
+     * Core fee rate) is needed; the SDK takes no rate for the other kinds. [ShieldedPaySource.SHIELDED]
      * is Orchard account [ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT];
      * [ShieldedPaySource.IDENTITY_SHIELDED] is the registered identity's own account as the SDK
      * reports it for that identity (`shieldedIdentityBalance`), the account a tip paid from the
@@ -462,10 +471,13 @@ interface ShieldedBalanceService {
      * or for [ShieldedPaySource.IDENTITY_SHIELDED] there is no registered identity, or its account
      * is not proved in this session or its ledger not established. Throws what the SDK throws.
      */
-    suspend fun planShieldedTransfer(
+    suspend fun planShieldedSpend(
         paySource: ShieldedPaySource,
-        amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount
-    ): PlannedShieldedTransfer? = null
+        amount: org.dashfoundation.dashsdk.wallet.ShieldedSpendAmount,
+        kind: org.dashfoundation.dashsdk.wallet.ShieldedSpendKind =
+            org.dashfoundation.dashsdk.wallet.ShieldedSpendKind.Transfer,
+        coreFeePerByte: Int? = null
+    ): PlannedShieldedSpend? = null
 
     /**
      * Send the private payment to a username the user confirmed (MO-1247): the SDK's plan-bound
@@ -596,6 +608,20 @@ interface ShieldedBalanceService {
      *   transient, never "not own".
      */
     suspend fun ownShieldedDefaultAddress(walletIdHex: String): ByteArray? = null
+
+    /**
+     * The raw 43-byte default Orchard address of every identity shielded account (Identity
+     * Shielded) of [walletIdHex] whose viewing key the SDK has stored, by account index: the
+     * evidence that a send went to one ([ownShieldedAccountTransfers]). The SDK stores such a key
+     * only for an account it derived from this wallet's own seed, so each is the wallet's own
+     * whichever identity it belongs to, proved in this session or not: the answer does not change
+     * with a restart. Empty when the wallet has none. Address data: never log it. Reads off the
+     * main thread.
+     *
+     * @throws ShieldedStoreReadException when the read fails or a stored account's address is not
+     * readable yet — transient, never "not own".
+     */
+    suspend fun ownIdentityShieldedAddresses(walletIdHex: String): Map<Int, ByteArray> = emptyMap()
 
     /**
      * Live [ShieldedSyncStatus] for the shielded runtime. Starts at
@@ -1119,6 +1145,86 @@ interface ShieldedBalanceService {
         amount: Dash,
         expectedWalletIdHex: String
     ): SdkWriteResult<ShieldToAddressOutcome>
+
+    // ── Identity Shielded moves (MO-1269, the internal transfer) ──────
+    //
+    // Moves out of and into the Identity Shielded balance: the shielded account of the user's
+    // registered identity ([observeIdentityShieldedBalance]). The account is the one the SDK
+    // reports for that identity in this session (`shieldedIdentityBalance`), never a guessed
+    // one: a spend needs it proved with its ledger established
+    // ([org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance.Available]); a move into it
+    // needs it proved ([org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance.Available] or
+    // `Unavailable`). No registered identity, an account not proved, or a read that fails is a
+    // [SdkWriteResult.NotBroadcast] with nothing submitted. Every write is pinned to
+    // [expectedWalletIdHex] as the External Send's are, and blocks for the ~30s proof. The
+    // defaults (fakes) send nothing.
+    //
+    // The moves OUT of a shielded balance (either one) take the [ShieldedSpendPlan.Planned] the
+    // user confirmed and run exactly it, on the wallet it was made on: the SDK spends the plan's
+    // own notes for its own amount and fee, or refuses with nothing reserved or sent
+    // ([REASON_SHIELDED_PLAN_CHANGED]). One attempt, never with another amount. A plan of another
+    // kind is a [SdkWriteResult.NotBroadcast].
+
+    /**
+     * A shielded transfer (Type 16) between the wallet's two own shielded accounts: from
+     * [from]'s notes to the other one's default address — Shielded (account 0) → the identity's
+     * prepared default address ([prepareIdentityShieldedAddress]), or Identity Shielded → account
+     * 0's default address. The funds never leave the shielded pool.
+     */
+    suspend fun transferBetweenOwnShieldedAccounts(
+        from: ShieldedPaySource,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /**
+     * Withdraw [plan] (Type 19) from [from]'s notes to the wallet's own Core address
+     * [addressBase58], at the plan's own Core fee rate.
+     */
+    suspend fun withdrawOwnShieldedToCore(
+        from: ShieldedPaySource,
+        addressBase58: String,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /**
+     * Unshield [plan] (Type 17) from [from]'s notes to an own Platform address, picked and held as
+     * [unshieldToCredits]'s (never released).
+     */
+    suspend fun unshieldOwnShieldedToPlatform(
+        from: ShieldedPaySource,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /** Top up the identity [identityId] (32 bytes) with [plan] (Type 22) from [from]'s notes. */
+    suspend fun topUpIdentityFromOwnShielded(
+        from: ShieldedPaySource,
+        identityId: ByteArray,
+        plan: ShieldedSpendPlan.Planned
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /**
+     * [shieldFromWallet] into the Identity Shielded account: the staged asset lock whose shield
+     * pays the identity's prepared default address (the recipient the SDK records for the lock,
+     * so a resume pays it too). As [shieldFromWalletToAddress], the recipient receives the lock
+     * less the pool fee.
+     */
+    suspend fun shieldFromWalletToIdentityShielded(
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<ShieldFromWalletOutcome> = SdkWriteResult.NotBroadcast("not supported")
+
+    /** [shieldFromCredits] into the Identity Shielded account (a Type 15 self-shield into it). */
+    suspend fun shieldFromCreditsToIdentityShielded(
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
+
+    /** [shieldFromIdentity] into the Identity Shielded account (a Type 21 self-shield into it). */
+    suspend fun shieldFromIdentityToIdentityShielded(
+        identityId: ByteArray,
+        amount: Dash,
+        expectedWalletIdHex: String
+    ): SdkWriteResult<Unit> = SdkWriteResult.NotBroadcast("not supported")
 
     /**
      * The consensus-pinned flat pool fee, in credits, of a single-note (2-action)

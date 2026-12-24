@@ -22,6 +22,7 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.service.platform.sdk.InternalTransferService
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.service.platform.sdk.SendBalance
+import de.schildbach.wallet.service.platform.sdk.ShieldedSpendPlan
 import de.schildbach.wallet.service.platform.sdk.safeErrorSummary
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.payments.send.DashPayConfigInFlightMarker
@@ -44,14 +45,16 @@ import javax.inject.Singleton
 /**
  * Exactly what the user confirmed: captured BEFORE authentication and passed to
  * [InternalTransferService.transfer] unchanged. There is no destination: the service resolves
- * the wallet's own address for [to] at send time. [toString] is redacted.
+ * the wallet's own address for [to] at send time. Out of a shielded balance [plan] is the spend plan
+ * the user confirmed, the one the transfer runs; null for every other pair. [toString] is redacted.
  */
 data class InternalTransferRequest(
     val from: SendBalance,
     val to: SendBalance,
     val amount: Dash,
     val isMax: Boolean,
-    val expectedWalletIdHex: String?
+    val expectedWalletIdHex: String?,
+    val plan: ShieldedSpendPlan.Planned? = null
 ) {
     override fun toString(): String = "InternalTransferRequest($from → $to, <redacted>, isMax=$isMax)"
 }
@@ -206,7 +209,8 @@ class InternalTransferExecutor internal constructor(
                         request.to,
                         request.amount,
                         request.isMax,
-                        request.expectedWalletIdHex
+                        request.expectedWalletIdHex,
+                        request.plan
                     )
                 }
             } catch (e: CancellationException) {
@@ -288,5 +292,6 @@ class InternalTransferExecutor internal constructor(
         ExternalSendResult.MayHaveGoneThrough -> "MayHaveGoneThrough"
         ExternalSendResult.InterruptedCompletesAutomatically -> "InterruptedCompletesAutomatically"
         ExternalSendResult.CompletesAutomatically -> "CompletesAutomatically"
+        ExternalSendResult.CompletesAutomaticallyToIdentityShielded -> "CompletesAutomaticallyToIdentityShielded"
     }
 }

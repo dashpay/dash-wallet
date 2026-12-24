@@ -82,6 +82,10 @@ class ShieldedHistoryRowSyncTest {
     @Volatile
     private var ownAddress: () -> ByteArray? = { ByteArray(43) { 9 } }
 
+    /** The identity accounts' raw addresses ([ShieldedBalanceService.ownIdentityShieldedAddresses]); may throw. */
+    @Volatile
+    private var identityAddresses: () -> Map<Int, ByteArray> = { error("read without a candidate send") }
+
     /** The current rate of the selected currency ([ShieldedHistoryRowSync.readCurrentRate]); may throw. */
     @Volatile
     private var currentRate: () -> TxStoredRate? = { null }
@@ -113,6 +117,7 @@ class ShieldedHistoryRowSyncTest {
         coEvery { service.notePositionsByCmx(any()) } answers { positions() }
         coEvery { service.noteValuesByCmx(any()) } answers { noteValues() }
         coEvery { service.ownShieldedDefaultAddress(any()) } answers { ownAddress() }
+        coEvery { service.ownIdentityShieldedAddresses(any()) } answers { identityAddresses() }
         return ShieldedHistoryRowSync(
             service, dao, bus, { "res:$it" }, scope, Dispatchers.IO, retryDelayMs = 10L, replanDebounceMs = 10L,
             readCurrentRate = { currentRate() },
@@ -273,6 +278,53 @@ class ShieldedHistoryRowSyncTest {
         ownAddress = { ByteArray(43) { 9 } }
         sync.applySnapshot(snapshot)
         assertEquals(setOf("shielded:0:$keep", "shielded:0:${"04".repeat(32)}"), ids())
+    }
+
+    @Test
+    fun aFailedMoveIntoIdentityShielded_isAnInternalTransfer_unreadableAddressesKeepTheRows() = runBlocking {
+        val sync = sync()
+        val address = ByteArray(43) { 4 }
+        val send = entry("01".repeat(32), kindTag = ShieldedActivityKindTag.SENT, status = ShieldedActivityStatus.FAILED)
+            .copy(counterparty = address, spentNullifiers = ByteArray(32) { 8 })
+        val other = entry("02".repeat(32))
+        suspend fun title() = dao.getEntriesByIds(listOf("shielded:0:${"01".repeat(32)}")).single().title
+        val sent = "res:${de.schildbach.wallet_test.R.string.transaction_row_status_sent}"
+        val internal = "res:${de.schildbach.wallet_test.R.string.transaction_row_internal_transfer}"
+
+        // No send that may be one: not read (it would throw).
+        val noCandidate = send.copy(spentNullifiers = ByteArray(0))
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(other, noCandidate))))
+        assertEquals(sent, title())
+
+        // No identity account: the pass goes through, a new entry is written.
+        identityAddresses = { emptyMap() }
+        val third = entry("03".repeat(32))
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(other, send, third))))
+        assertEquals(sent, title())
+        assertEquals(3, dao.getAll().size)
+
+        identityAddresses = { mapOf(ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE + 3 to address) }
+        assertTrue(sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(other, send, third))))
+        assertEquals(internal, title())
+
+        // A failed read writes nothing: the row stays the move it is.
+        identityAddresses = { throw ShieldedStoreReadException(IllegalStateException("busy")) }
+        val failure = runCatching { sync.applySnapshot(ShieldedActivitySnapshot(walletA, listOf(send))) }.exceptionOrNull()
+        assertTrue("$failure", failure is ShieldedStoreReadException)
+        assertEquals(internal, title())
+        assertEquals(3, dao.getAll().size)
+
+        // The running sync retries by itself, with no new activity, until they are readable.
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        identityAddresses = {
+            if (reads.incrementAndGet() < 3) throw ShieldedStoreReadException(IllegalStateException("unbound"))
+            mapOf(ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE to address)
+        }
+        activity.value = ShieldedActivitySnapshot(walletA, listOf(send))
+        sync.start()
+        awaitIds(setOf("shielded:0:${"01".repeat(32)}"))
+        assertTrue("${reads.get()}", reads.get() >= 3)
+        assertEquals(internal, title())
     }
 
     @Test

@@ -332,6 +332,14 @@ class ExternalSendModelsTest {
         externalSendSupport(source, dest, hasIdentity, own)
 
     @Test
+    fun matrix_identityShielded_isNoExternalSendSource() {
+        for (dest in listOf(core, shielded, platform, identity)) {
+            assertEquals(SendSupport.NOT_SUPPORTED_YET, support(SendBalance.IDENTITY_SHIELDED, dest))
+            assertEquals(SendSupport.NOT_SUPPORTED_YET, support(SendBalance.IDENTITY_SHIELDED, dest, own = true))
+        }
+    }
+
+    @Test
     fun matrix_core() {
         assertEquals(SendSupport.SUPPORTED, support(SendBalance.CORE, core))
         assertEquals(SendSupport.SUPPORTED, support(SendBalance.CORE, shielded))
@@ -661,6 +669,8 @@ class ExternalSendModelsTest {
             // → Core withdrawals: 1 000 duffs to the recipient + the 27 360-duff Core fee (190
             // bytes × the SDK's 144 duffs/byte) on top, a Shielded → Core Max included.
             (SendBalance.SHIELDED to SendBalance.CORE) to 1_000L,
+            // Identity Shielded withdraws as Shielded does (the internal transfer only, MO-1269).
+            (SendBalance.IDENTITY_SHIELDED to SendBalance.CORE) to 1_000L,
             (SendBalance.PLATFORM to SendBalance.CORE) to 1_000L,
             (SendBalance.IDENTITY to SendBalance.CORE) to 1_000L,
             (SendBalance.PLATFORM to SendBalance.IDENTITY) to 200L

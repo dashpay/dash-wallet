@@ -31,10 +31,11 @@ internal fun sdkTransferPlan(
     kind: ShieldedSpendKind = ShieldedSpendKind.Transfer,
     amount: Long = recipientCredits,
     totalInput: Long = totalDebitedCredits,
-    noteCount: Int = 1
+    noteCount: Int = 1,
+    coreFeePerByte: Int = 0
 ): SdkShieldedSpendPlan = SdkShieldedSpendPlan(
     kind = kind,
-    coreFeePerByte = 0,
+    coreFeePerByte = coreFeePerByte,
     amount = amount,
     recipientAmount = recipientCredits,
     fee = feeCredits,
@@ -51,3 +52,29 @@ internal fun plannedForTest(
     totalDebitedCredits: Long = recipientCredits + feeCredits
 ): ShieldedSpendPlan.Planned =
     ShieldedSpendPlan.Planned(sdkTransferPlan(feeCredits, recipientCredits, totalDebitedCredits), FIXTURE_WALLET_ID_HEX)
+
+/**
+ * The plan of an internal transfer into the own [to] balance delivering [recipientCredits], as the
+ * SDK would make it: to Core the gross amount carries the asset unlock's Core fee, which comes out
+ * of it ([useSdkWithdrawalCoreFeeRate] first).
+ */
+internal fun plannedMoveForTest(
+    to: SendBalance,
+    recipientCredits: Long,
+    feeCredits: Long = 1_000_000L,
+    walletIdHex: String = FIXTURE_WALLET_ID_HEX
+): ShieldedSpendPlan.Planned {
+    val toCore = to == SendBalance.CORE
+    val gross = recipientCredits + if (toCore) withdrawalCoreFeeCredits() else 0L
+    return ShieldedSpendPlan.Planned(
+        sdkTransferPlan(
+            feeCredits = feeCredits,
+            recipientCredits = recipientCredits,
+            totalDebitedCredits = gross + feeCredits,
+            kind = shieldedSpendKindFor(to),
+            amount = gross,
+            coreFeePerByte = if (toCore) WithdrawalCoreFeeRate.duffsPerByte() else 0
+        ),
+        walletIdHex
+    )
+}

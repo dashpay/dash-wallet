@@ -209,6 +209,14 @@ internal const val REASON_SHIELDED_SPEND_TOO_MANY_NOTES =
 internal const val REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE =
     "pre-broadcast: no commitment-tree checkpoint covers a selected shielded note yet"
 
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.ShieldedPlanChanged]: the
+ * wallet's notes or the fee no longer match the plan the user confirmed. Refused before anything
+ * is sent, with no note left reserved; plan again and confirm the new figures.
+ */
+internal const val REASON_SHIELDED_PLAN_CHANGED =
+    "pre-broadcast: the confirmed shielded spend plan no longer holds"
+
 /** Whether [t], or an error in its cause chain, is [DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded]. */
 private fun isPlatformShieldCapacityExceeded(t: Throwable): Boolean {
     var cause: Throwable? = t
@@ -277,6 +285,10 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
         SdkWriteResult.NotBroadcast(REASON_SHIELDED_WITHDRAWAL_AMOUNT_OUT_OF_RANGE, t)
     t is DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes ->
         SdkWriteResult.NotBroadcast(REASON_SHIELDED_SPEND_TOO_MANY_NOTES, t)
+    // Only a plan-bound spend raises it, always before the broadcast: when its notes are selected,
+    // or when the fee is checked again before the transition is built.
+    t is DashSdkError.PlatformWallet.ShieldedPlanChanged ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_PLAN_CHANGED, t)
     t is DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable ->
         SdkWriteResult.NotBroadcast(REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE, t)
     t is DashSdkError.InvalidParameter ||

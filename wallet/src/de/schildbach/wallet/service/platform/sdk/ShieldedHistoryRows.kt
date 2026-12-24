@@ -447,8 +447,9 @@ internal fun paysOrchardAddress(entry: ShieldedActivityEntry): Boolean =
  * Whether [entry] ([paysOrchardAddress]) went to [ownShieldedAddress], the wallet's raw
  * 43-byte default Orchard address: a self-transfer the SDK recorded as a send to someone
  * else (the app could once pay its own default address; the note came back). Such an
- * entry has no row. Null [ownShieldedAddress] matches nothing — callers read it, failing
- * closed, whenever a snapshot holds an entry [paysOrchardAddress]. Pure.
+ * entry has no row, unless the identity's shielded account paid it (a move into Shielded:
+ * [ownShieldedAccountTransfers], [baseKindSpec]). Null [ownShieldedAddress] matches nothing —
+ * callers read it, failing closed, whenever a snapshot holds an entry [paysOrchardAddress]. Pure.
  */
 internal fun isOwnShieldedAddressSpend(entry: ShieldedActivityEntry, ownShieldedAddress: ByteArray?): Boolean =
     ownShieldedAddress != null &&
@@ -483,9 +484,10 @@ private enum class DestinationRole {
  * @param outgoing it lowers the shielded balance: the row value is −principal.
  * @param signless a move between the wallet's own balances: the amount renders without
  *   a sign ([TxDisplayCacheEntry.signless]; the stored value keeps its sign).
- * @param routeRes the route pill ("Platform → Shielded", …); null = the shortened
- *   destination address, else "Shielded". On a row a memo wins over it, except on an
- *   Identity Shielded receipt ([routeLabelOf]).
+ * @param routeRes the route pill ("Platform → Shielded", …; "Identity Shielded" for the
+ *   identity's account, [withShieldedAccountOf]); null = the shortened destination address,
+ *   else the balance's name. On a row a memo wins over it, except on an Identity Shielded
+ *   receipt ([routeLabelOf]).
  * @param awaitsCorePayout an own withdrawal still in Platform's queue: "Pending" until
  *   its Core payout lands (unless the entry failed or is unknown).
  * @param showsIdentityId the detail names the funded identity (an identity registration).
@@ -538,15 +540,216 @@ private val SENT_TO_IDENTITY = SENT_TO_OTHER.copy(destination = DestinationRole.
  * top-up cannot be told apart — otherwise a send) or, to an Orchard address or
  * to no recorded target, an unresolved "Shielded Spend"; a self-transfer has no
  * row (it may be change of an own spend: no principal), and neither has a Sent (3)
- * or 7 to the wallet's own default Orchard address [ownShieldedAddress]
- * ([isOwnShieldedAddressSpend]).
+ * or 7 from account 0 to its own default Orchard address [ownShieldedAddress]
+ * ([isOwnShieldedAddressSpend]; from the identity's account, see [baseKindSpec]).
  */
 private fun kindSpec(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
-    ownShieldedAddress: ByteArray?
-): ShieldedKindSpec? = baseKindSpec(entry, ownership, ownShieldedAddress)?.let { spec ->
-    if (isIdentityShieldedReceipt(entry)) IDENTITY_SHIELDED_RECEIVED_OVERRIDE(spec) else spec
+    ownShieldedAddress: ByteArray?,
+    ownTransfer: OwnShieldedTransferRole? = null
+): ShieldedKindSpec? = when (ownTransfer) {
+    is OwnShieldedTransferRole.Paid -> ownShieldedAccountTransferSpec(entry.accountIndex, ownTransfer.toAccount)
+    OwnShieldedTransferRole.Received -> null
+    null -> baseKindSpec(entry, ownership, ownShieldedAddress)?.let { spec ->
+        if (isIdentityShieldedReceipt(entry)) {
+            IDENTITY_SHIELDED_RECEIVED_OVERRIDE(spec)
+        } else {
+            spec.withShieldedAccountOf(entry)
+        }
+    }
+}
+
+/**
+ * Whether [accountIndex] is an identity's shielded account (Identity Shielded): one of the
+ * range the SDK reserves for identities ([ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE]
+ * and up). The entry carries the account the SDK recorded it under. Pure.
+ */
+internal fun isIdentityShieldedAccount(accountIndex: Int): Boolean =
+    accountIndex >= ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
+
+/** The balance name of the shielded account [accountIndex]: Shielded, or Identity Shielded. */
+@StringRes
+private fun shieldedBalanceNameRes(accountIndex: Int): Int =
+    if (isIdentityShieldedAccount(accountIndex)) {
+        R.string.username_pay_source_identity_shielded
+    } else {
+        R.string.external_send_balance_name_shielded
+    }
+
+/**
+ * [this] with its shielded side named after the account the SDK recorded [entry] under
+ * (MO-1269): an Identity Shielded entry's From / To "Shielded balance" reads "Identity
+ * Shielded" (an unshield, withdrawal or top-up out of it, a shield into it), and so does its
+ * route: the plain balance name, as its receipts and Core → Identity Shielded show it (there is
+ * no two-sided text for it). A kind routed to its recipient's address keeps that. Every other
+ * entry is unchanged.
+ */
+private fun ShieldedKindSpec.withShieldedAccountOf(entry: ShieldedActivityEntry): ShieldedKindSpec {
+    if (!isIdentityShieldedAccount(entry.accountIndex)) return this
+    val shielded = R.string.external_send_balance_name_shielded
+    val name = shieldedBalanceNameRes(entry.accountIndex)
+    return copy(
+        routeRes = routeRes?.let { name },
+        fromBalanceRes = if (fromBalanceRes == shielded) name else fromBalanceRes,
+        toBalanceRes = if (toBalanceRes == shielded) name else toBalanceRes
+    )
+}
+
+/**
+ * A move between the wallet's own two shielded accounts (Shielded ↔ Identity Shielded,
+ * [ownShieldedAccountTransfers]): one "Internal Transfer", unsigned, From / To named after
+ * the two accounts. It never leaves the pool.
+ */
+private fun ownShieldedAccountTransferSpec(fromAccount: Int, toAccount: Int) = ShieldedKindSpec(
+    R.string.transaction_row_internal_transfer, R.string.transaction_row_internal_transfer,
+    TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = true,
+    routeRes = R.string.transaction_route_shielded,
+    fromBalanceRes = shieldedBalanceNameRes(fromAccount),
+    toBalanceRes = shieldedBalanceNameRes(toAccount)
+)
+
+/** The part an entry plays in a move between the wallet's own shielded accounts. */
+sealed interface OwnShieldedTransferRole {
+    /** The paying entry: it renders the move, to [toAccount]. */
+    data class Paid(val toAccount: Int) : OwnShieldedTransferRole
+
+    /** The receiving account's Received (2) of the same note: no row of its own. */
+    data object Received : OwnShieldedTransferRole
+}
+
+/**
+ * The moves between the wallet's own shielded accounts in [entries] (MO-1269), by row id
+ * ([shieldedHistoryRowId]) — found from the SDK's own per-account records, no address read:
+ * the SDK records such a transfer twice, as the paying account's send and as the receiving
+ * account's Received (2) of the paid note (decrypted with that account's incoming key:
+ * provably the wallet's own).
+ *
+ * The send must provably be a spend of the paying account's own shielded notes: a Sent (3) or
+ * a ShieldedSpend (7) to an Orchard address that records the nullifiers of the notes it spent
+ * ([ShieldedActivityEntry.spentNullifiers]) and whose [ShieldedActivityEntry.noteCmxs] list
+ * every output it can see, the paid note included. A shield that pays an Orchard address from
+ * Platform or an identity (an External Send to the user's own Identity Shielded address) is a
+ * Sent too, but spends no notes: it is never linked and keeps its funding-neutral row.
+ *
+ * A Received of one account whose notes are ALL among the outputs of exactly one such send of
+ * ANOTHER account, and whose amount is that send's whole principal, is that send's other half.
+ * A smaller Received is not: a restore merges the sends of one block into one, so the rest may
+ * have paid someone else, and an own move must never hide it. A Received linked to several
+ * sends, or a send linked by several Receiveds, is left as it is (never guessed), as is
+ * everything when the receiving half is not recorded yet (except as below), or
+ * the send's spent notes could not be linked (a restored send the SDK found no nullifiers for),
+ * or the send recorded no principal (its own row could not show the move: both halves would
+ * vanish).
+ *
+ * A move needs no receiving half to be known as one when it pays the other account's own
+ * default address: out of the identity's account to [ownShieldedAddress] (account 0's), or out of
+ * account 0 to one of [identityShieldedAddresses] (its identity accounts', by account index;
+ * [mayPayIdentityShielded]). None matches nothing. So it shows with its status while pending and
+ * after it failed, when there is no Received. Only for a send the SDK recorded as it was made
+ * ([isRecordedLive]), whose principal is that one payment's: a restored one may be several
+ * merged. A private payment from Shielded to the user's own username pays that same address: it
+ * is this move too, and keeps its memo.
+ *
+ * The predicate is this one function's, so History rows, the row sync's duplicate
+ * exclusion and the detail sheet agree. Pure.
+ */
+internal fun ownShieldedAccountTransfers(
+    entries: List<ShieldedActivityEntry>,
+    ownShieldedAddress: ByteArray? = null,
+    identityShieldedAddresses: Map<Int, ByteArray> = emptyMap()
+): Map<String, OwnShieldedTransferRole> {
+    // Each visible output commitment → the note-spending sends that list it.
+    val sendsByCmx = HashMap<String, MutableList<ShieldedActivityEntry>>()
+    for (send in entries) {
+        if (!isNoteSpendingOrchardSend(send)) continue
+        noteCmxSetOf(send)?.forEach { cmx -> sendsByCmx.getOrPut(cmx) { ArrayList(1) } += send }
+    }
+    val links = mutableListOf<Pair<ShieldedActivityEntry, ShieldedActivityEntry>>()
+    for (receipt in entries) {
+        if (receipt.kindTag != ShieldedActivityKindTag.RECEIVED) continue
+        val cmxs = noteCmxSetOf(receipt) ?: continue
+        // The sends of another account that list EVERY note of the receipt.
+        var paying: Set<ShieldedActivityEntry>? = null
+        for (cmx in cmxs) {
+            val listing = sendsByCmx[cmx].orEmpty().filterTo(HashSet()) { it.accountIndex != receipt.accountIndex }
+            paying = paying?.intersect(listing) ?: listing
+            if (paying.isEmpty()) break
+        }
+        paying?.singleOrNull()?.let { send -> links += send to receipt }
+    }
+    val roles = HashMap<String, OwnShieldedTransferRole>()
+    for ((send, receiptsOfSend) in links.groupBy({ it.first }, { it.second })) {
+        val receipt = receiptsOfSend.singleOrNull() ?: continue
+        if (receipt.amountCredits != send.amountCredits) continue
+        roles[shieldedHistoryRowId(send.accountIndex, send.id)] = OwnShieldedTransferRole.Paid(receipt.accountIndex)
+        roles[shieldedHistoryRowId(receipt.accountIndex, receipt.id)] = OwnShieldedTransferRole.Received
+    }
+    for (send in entries) {
+        if (!isRecordedLive(send) || !isNoteSpendingOrchardSend(send)) continue
+        val toAccount = when {
+            isIdentityShieldedAccount(send.accountIndex) && isOwnShieldedAddressSpend(send, ownShieldedAddress) ->
+                ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT
+            mayPayIdentityShielded(send) ->
+                identityShieldedAddresses.entries.firstOrNull { isOwnShieldedAddressSpend(send, it.value) }?.key
+            else -> null
+        } ?: continue
+        roles.putIfAbsent(shieldedHistoryRowId(send.accountIndex, send.id), OwnShieldedTransferRole.Paid(toAccount))
+    }
+    return roles
+}
+
+/**
+ * Whether [entry] can be a move out of Shielded into an identity's account that
+ * [ownShieldedAccountTransfers] knows by its address alone: a send of account 0's own notes that
+ * the SDK recorded as it was made. Only then are those addresses read. Pure.
+ */
+internal fun mayPayIdentityShielded(entry: ShieldedActivityEntry): Boolean =
+    entry.accountIndex == ShieldedBalanceServiceImpl.DEFAULT_SHIELDED_ACCOUNT &&
+        isRecordedLive(entry) &&
+        isNoteSpendingOrchardSend(entry)
+
+/**
+ * Whether the SDK recorded [entry] when the operation ran, not from a scan of the chain: only
+ * then does it have a record time. Pure.
+ */
+private fun isRecordedLive(entry: ShieldedActivityEntry): Boolean = entry.timestampMs > 0
+
+/**
+ * Whether [entry] pays an Orchard address ([paysOrchardAddress]) by spending its account's own
+ * shielded notes — outgoing, with at least one well-formed spent nullifier recorded — and
+ * records the principal its row shows. Pure.
+ */
+private fun isNoteSpendingOrchardSend(entry: ShieldedActivityEntry): Boolean {
+    val nullifiers = entry.spentNullifiers
+    return paysOrchardAddress(entry) &&
+        entry.direction == ShieldedActivityDirection.OUT &&
+        // The send must render the move itself: its recorded principal. A send with none (a
+        // restored ShieldedSpend, or a Sent whose amount only notes could rebuild) is not
+        // linked, so its receipt is never hidden behind a row that may not show.
+        entry.amountCredits > 0 &&
+        nullifiers.isNotEmpty() &&
+        nullifiers.size % NULLIFIER_BYTES == 0
+}
+
+/**
+ * Whether [entry] provably spent none of its account's notes: the SDK recorded it as it was made,
+ * with every note it spent, and lists none (a shield paid by Platform or an identity). On a
+ * restored entry an empty list only means that the scan could not link the notes, and a
+ * malformed one proves nothing: unknown, so false. Pure.
+ */
+private fun isKnownToSpendNoNotes(entry: ShieldedActivityEntry): Boolean =
+    isRecordedLive(entry) && entry.spentNullifiers.isEmpty()
+
+/** Byte length of one nullifier in [ShieldedActivityEntry.spentNullifiers]. */
+private const val NULLIFIER_BYTES = 32
+
+/** [entry]'s note commitments as lowercase wire hex, or null when it links none or the list is malformed. */
+private fun noteCmxSetOf(entry: ShieldedActivityEntry): Set<String>? {
+    val cmxs = entry.noteCmxs
+    if (cmxs.isEmpty() || cmxs.size % NOTE_CMX_BYTES != 0) return null
+    return (0 until cmxs.size / NOTE_CMX_BYTES)
+        .mapTo(HashSet()) { i -> wireHexOf(cmxs.copyOfRange(i * NOTE_CMX_BYTES, (i + 1) * NOTE_CMX_BYTES)) }
 }
 
 /**
@@ -566,12 +769,21 @@ private val IDENTITY_SHIELDED_RECEIVED_OVERRIDE: (ShieldedKindSpec) -> ShieldedK
     )
 }
 
+/**
+ * How an entry that is no known move between the own shielded accounts renders. A send to
+ * account 0's own default address has no row, except one the identity's account recorded that is
+ * not known to have spent no notes ([isKnownToSpendNoNotes]): a restored one
+ * [ownShieldedAccountTransfers] did not link may include a payment to someone else in the same
+ * block, so it shows as any other send rather than vanish. Its receipt then keeps its own row.
+ */
 private fun baseKindSpec(
     entry: ShieldedActivityEntry,
     ownership: CounterpartyOwnership,
     ownShieldedAddress: ByteArray?
 ): ShieldedKindSpec? =
-    if (isOwnShieldedAddressSpend(entry, ownShieldedAddress)) {
+    if (isOwnShieldedAddressSpend(entry, ownShieldedAddress) &&
+        !(isIdentityShieldedAccount(entry.accountIndex) && !isKnownToSpendNoNotes(entry))
+    ) {
         null
     } else if (entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND) {
         when (shieldedSpendTargetOf(entry)) {
@@ -709,8 +921,8 @@ private fun fixedKindSpec(kindTag: Int): ShieldedKindSpec? = when (kindTag) {
 /** Why [planShieldedHistoryRowOrSkip] produced no row (value-free, loggable). */
 enum class ShieldedRowSkip {
     /**
-     * De-dup (Core tx row), no honest amount, a self-transfer (including a send to the
-     * wallet's own default Orchard address, [isOwnShieldedAddressSpend]) or unknown
+     * De-dup (Core tx row), no honest amount, a self-transfer (including account 0's send to
+     * its own default Orchard address, [isOwnShieldedAddressSpend]) or unknown
      * kind — by design.
      */
     KIND_NOT_SHOWN,
@@ -723,6 +935,12 @@ enum class ShieldedRowSkip {
 
     /** A withdrawal whose destination's owner is unknown: skipped rather than risk a double count. */
     OWNERSHIP_UNKNOWN,
+
+    /**
+     * The receiving half of a move between the wallet's own shielded accounts
+     * ([ownShieldedAccountTransfers]): the paying half's row shows the move.
+     */
+    OWN_ACCOUNT_TRANSFER,
 
     /**
      * A Received (2) that is the restore scan's re-record of one of the wallet's
@@ -817,9 +1035,9 @@ private fun shortenMiddle(value: String, keep: Int): String =
 /**
  * The route pill of a row of [spec] (dashwallet-ios `detailsText`): the memo when
  * there is one, else the kind's route, else the shortened [destinationAddress],
- * else "Shielded". An Identity Shielded receipt ([isIdentityShieldedReceipt]) always shows
- * its route: the payer writes the memo, and it must not hide which balance the funds
- * landed in. Its sheet shows the memo ([platformActivityTypeText]).
+ * else the name of the entry's shielded balance. An Identity Shielded receipt
+ * ([isIdentityShieldedReceipt]) always shows its route: the payer writes the memo, and it must
+ * not hide which balance the funds landed in. Its sheet shows the memo ([platformActivityTypeText]).
  */
 private fun routeLabelOf(
     spec: ShieldedKindSpec,
@@ -830,7 +1048,12 @@ private fun routeLabelOf(
     entry.memo?.takeIf { it.isNotBlank() && !isIdentityShieldedReceipt(entry) }
         ?: spec.routeRes?.let(resolveString)
         ?: destinationAddress?.let(::shortenForRow)
-        ?: resolveString(R.string.transaction_route_shielded)
+        ?: resolveString(shieldedRouteRes(isIdentityShieldedAccount(entry.accountIndex)))
+
+/** The plain route of an entry with no other text: the name of its shielded balance. */
+@StringRes
+private fun shieldedRouteRes(identityShielded: Boolean): Int =
+    if (identityShielded) R.string.username_pay_source_identity_shielded else R.string.transaction_route_shielded
 
 /**
  * The recipient a row of [spec] names (its route pill and the sheet's copyable "To"
@@ -884,7 +1107,8 @@ fun counterpartyDisplayAddress(entry: ShieldedActivityEntry, params: NetworkPara
  * [unknownDateSortTime] sentinel, ordered by [minNotePosition]
  * ([minNotePositionOf]; null when no own note is linked). A send to
  * [ownShieldedAddress] (the wallet's raw default Orchard address, read whenever the
- * entry [paysOrchardAddress]) is a self-transfer: no row ([isOwnShieldedAddressSpend]).
+ * entry [paysOrchardAddress]) from account 0 is a self-transfer: no row
+ * ([isOwnShieldedAddressSpend]).
  */
 internal fun planShieldedHistoryRowOrSkip(
     entry: ShieldedActivityEntry,
@@ -895,11 +1119,14 @@ internal fun planShieldedHistoryRowOrSkip(
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
     ownShieldedAddress: ByteArray? = null,
     firstSeenMs: Long? = null,
-    tipRecipient: ShieldedTipRecipient? = null
+    tipRecipient: ShieldedTipRecipient? = null,
+    ownTransfer: OwnShieldedTransferRole? = null
 ): ShieldedRowPlan {
-    val spec = kindSpec(entry, ownership, ownShieldedAddress)
+    val spec = kindSpec(entry, ownership, ownShieldedAddress, ownTransfer)
         ?: return ShieldedRowPlan.Skipped(
-            if (isWithdrawalLike(entry) && ownership == CounterpartyOwnership.UNKNOWN) {
+            if (ownTransfer == OwnShieldedTransferRole.Received) {
+                ShieldedRowSkip.OWN_ACCOUNT_TRANSFER
+            } else if (isWithdrawalLike(entry) && ownership == CounterpartyOwnership.UNKNOWN) {
                 ShieldedRowSkip.OWNERSHIP_UNKNOWN
             } else {
                 ShieldedRowSkip.KIND_NOT_SHOWN
@@ -910,7 +1137,7 @@ internal fun planShieldedHistoryRowOrSkip(
     val shownAddress = shownDestinationOf(spec, entry, destinationAddress)
     // A private payment to a username: named from the app's own record of whom it paid, by the
     // address it went to ([tipRecipientFor]); no record, the generic "Sent".
-    val named = tipRecipient?.takeIf { isNameableTipSend(entry) }
+    val named = tipRecipient?.takeIf { ownTransfer == null && isNameableTipSend(entry) }
     return ShieldedRowPlan.Row(
         TxDisplayCacheEntry(
             rowId = shieldedHistoryRowId(entry.accountIndex, entry.id),
@@ -938,7 +1165,11 @@ internal fun planShieldedHistoryRowOrSkip(
             // username columns: a row with them renders as a Core contact row (the name
             // alone), not as "Sent to <name>".
             contactUserId = named?.identityId,
-            filterFlags = shieldedRowFilterFlags(entry.direction, spec.outgoing),
+            // A move between the two own shielded accounts stays in the pool: both sides.
+            filterFlags = shieldedRowFilterFlags(
+                if (ownTransfer != null) ShieldedActivityDirection.INTERNAL else entry.direction,
+                spec.outgoing
+            ),
             customIconId = null,
             source = TxDisplayCacheEntry.SOURCE_SHIELDED,
             routeLabel = routeLabelOf(spec, entry, shownAddress, resolveString),
@@ -978,7 +1209,8 @@ internal data class ShieldedHistoryPlan(
  * [counterpartyDisplayAddress]; [noteValues] the note evidence for entries with
  * no recorded principal; [ownShieldedAddress] the wallet's raw default Orchard
  * address ([isOwnShieldedAddressSpend]; the caller reads it whenever an entry
- * [paysOrchardAddress]). Duplicate keys keep the first entry.
+ * [paysOrchardAddress]); [identityShieldedAddresses] its identity accounts', read when an entry
+ * [mayPayIdentityShielded]. Duplicate keys keep the first entry.
  */
 internal fun planShieldedHistoryRows(
     entries: List<ShieldedActivityEntry>,
@@ -990,10 +1222,12 @@ internal fun planShieldedHistoryRows(
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
     ownShieldedAddress: ByteArray? = null,
     firstSeenMs: (ShieldedActivityEntry) -> Long? = { null },
-    tipRecipient: (ShieldedActivityEntry) -> ShieldedTipRecipient? = { null }
+    tipRecipient: (ShieldedActivityEntry) -> ShieldedTipRecipient? = { null },
+    identityShieldedAddresses: Map<Int, ByteArray> = emptyMap()
 ): ShieldedHistoryPlan {
     val rows = LinkedHashMap<String, TxDisplayCacheEntry>()
     val skipped = HashMap<ShieldedRowSkip, Int>()
+    val ownTransfers = ownShieldedAccountTransfers(entries, ownShieldedAddress, identityShieldedAddresses)
     for (entry in entries) {
         if (shieldedHistoryRowId(entry.accountIndex, entry.id) in ownShieldDuplicates) {
             skipped.merge(ShieldedRowSkip.OWN_SHIELD_DUPLICATE, 1, Int::plus)
@@ -1008,7 +1242,8 @@ internal fun planShieldedHistoryRows(
             noteValues,
             ownShieldedAddress,
             firstSeenMs(entry),
-            tipRecipient(entry)
+            tipRecipient(entry),
+            ownTransfers[shieldedHistoryRowId(entry.accountIndex, entry.id)]
         )
         when (plan) {
             is ShieldedRowPlan.Row -> rows.putIfAbsent(plan.entry.rowId, plan.entry)
@@ -1089,14 +1324,14 @@ fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
 
 /**
  * The sheet's "Type" text: the memo when there is one, else the route, else the
- * shortened destination, else "Shielded" — the Home row's route pill, except that an
+ * shortened destination, else the shielded balance's name — the Home row's route pill, except that an
  * Identity Shielded receipt's memo shows only here (its To row names the balance). Pure.
  */
 fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int) -> String): String =
     detail.memo?.takeIf { it.isNotBlank() }
         ?: detail.routeRes?.let(resolveString)
         ?: detail.toAddress?.let(::shortenForRow)
-        ?: resolveString(R.string.transaction_route_shielded)
+        ?: resolveString(shieldedRouteRes(detail.fromBalanceRes == R.string.username_pay_source_identity_shielded))
 
 /**
  * Map an entry to its detail-sheet model, or null for every entry that has no
@@ -1111,9 +1346,10 @@ fun platformActivityDetailOf(
     destinationAddress: String? = null,
     noteValues: ShieldedNoteValues = ShieldedNoteValues.EMPTY,
     ownShieldedAddress: ByteArray? = null,
-    tipRecipient: ShieldedTipRecipient? = null
+    tipRecipient: ShieldedTipRecipient? = null,
+    ownTransfer: OwnShieldedTransferRole? = null
 ): PlatformActivityDetail? {
-    val spec = kindSpec(entry, ownership, ownShieldedAddress) ?: return null
+    val spec = kindSpec(entry, ownership, ownShieldedAddress, ownTransfer) ?: return null
     val principal = principalDuffsOrNull(entry, spec.outgoing, noteValues) ?: return null
     return PlatformActivityDetail(
         titleRes = spec.detailTitleRes,
@@ -1134,7 +1370,7 @@ fun platformActivityDetailOf(
         identityId = entry.identityId.takeIf { spec.showsIdentityId && it.size == IDENTITY_ID_BYTES }
             ?.let { Base58.encode(it) },
         restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND,
-        toRecipient = tipRecipient?.takeIf { isNameableTipSend(entry) },
+        toRecipient = tipRecipient?.takeIf { ownTransfer == null && isNameableTipSend(entry) },
         shieldedTransfer = isShieldedTransfer(entry)
     )
 }

@@ -26,6 +26,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -67,6 +68,7 @@ class PlatformActivityDetailFeedTest {
         every { it.observeShieldedActivityOrNotReady() } returns feed
         coEvery { it.counterpartyOwnership(any(), any()) } answers { ownership() }
         coEvery { it.ownShieldedDefaultAddress(any()) } returns ByteArray(43) { 9 }
+        coEvery { it.ownIdentityShieldedAddresses(any()) } returns emptyMap()
     }
 
     private fun PlatformActivityDetailState.statusRes() = (this as PlatformActivityDetailState.Shown).detail.statusRes
@@ -158,6 +160,83 @@ class PlatformActivityDetailFeedTest {
         advanceTimeBy(1_001L)
         runCurrent()
         assertEquals(R.string.transaction_details_amount_sent, (states.last() as PlatformActivityDetailState.Shown).detail.titleRes)
+    }
+
+    @Test
+    fun aMoveBetweenTheOwnShieldedAccounts_showsAsAnInternalTransfer_itsReceivingHalfHasNoSheet() = runTest {
+        // MO-1269: Shielded (account 0) → Identity Shielded; the identity account's Received of
+        // the same note is the other half.
+        val identityAccount = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
+        val note = ByteArray(32) { 5 }
+        val send = entry(ShieldedActivityStatus.CONFIRMED, kindTag = ShieldedActivityKindTag.SENT)
+            .copy(counterparty = ByteArray(43) { 4 }, noteCmxs = note + ByteArray(32) { 6 }, spentNullifiers = ByteArray(32) { 8 })
+        val receipt = entry(ShieldedActivityStatus.CONFIRMED, kindTag = ShieldedActivityKindTag.RECEIVED, id = "02".repeat(32))
+            .copy(accountIndex = identityAccount, direction = ShieldedActivityDirection.IN, noteCmxs = note)
+        val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot(walletA, listOf(send, receipt)))
+
+        val states = mutableListOf<PlatformActivityDetailState>()
+        launch { platformActivityDetailFeed(service(feed), rowId).collect { states += it } }
+        runCurrent()
+        val detail = (states.last() as PlatformActivityDetailState.Shown).detail
+        assertEquals(R.string.transaction_row_internal_transfer, detail.titleRes)
+        assertEquals(R.string.external_send_balance_name_shielded, detail.fromBalanceRes)
+        assertEquals(R.string.username_pay_source_identity_shielded, detail.toBalanceRes)
+
+        val receiptStates = mutableListOf<PlatformActivityDetailState>()
+        launch {
+            platformActivityDetailFeed(service(feed), shieldedHistoryRowId(identityAccount, "02".repeat(32)))
+                .collect { receiptStates += it }
+        }
+        runCurrent()
+        assertEquals(listOf<PlatformActivityDetailState>(PlatformActivityDetailState.Unavailable), receiptStates)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aPendingMoveIntoIdentityShielded_showsAsHistoryDoes_aFailedAddressReadRetries() = runTest {
+        val address = ByteArray(43) { 4 }
+        val send = entry(ShieldedActivityStatus.PENDING, kindTag = ShieldedActivityKindTag.SENT)
+            .copy(counterparty = address, spentNullifiers = ByteArray(32) { 8 }, memo = "savings")
+        val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot(walletA, listOf(send)))
+        var read: () -> Map<Int, ByteArray> = { throw ShieldedStoreReadException(IllegalStateException("busy")) }
+        val svc = service(feed).also { coEvery { it.ownIdentityShieldedAddresses(walletA) } answers { read() } }
+
+        val states = mutableListOf<PlatformActivityDetailState>()
+        launch { platformActivityDetailFeed(svc, rowId, readRetryDelayMs = 1_000L).collect { states += it } }
+        runCurrent()
+        assertTrue(states.isEmpty())
+        read = { mapOf(ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE to address) }
+        advanceTimeBy(1_001L)
+        runCurrent()
+        val detail = (states.last() as PlatformActivityDetailState.Shown).detail
+        assertEquals(R.string.transaction_row_internal_transfer, detail.titleRes)
+        assertEquals(R.string.transaction_row_status_pending, detail.statusRes)
+        assertEquals(R.string.username_pay_source_identity_shielded, detail.toBalanceRes)
+        assertEquals("savings", detail.memo)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aPendingMoveOutOfIdentityShielded_opensItsSheet_beforeItsReceiptIsRecorded() = runTest {
+        val identityAccount = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
+        val own = ByteArray(43) { 4 }
+        val send = entry(ShieldedActivityStatus.PENDING, kindTag = ShieldedActivityKindTag.SENT).copy(
+            accountIndex = identityAccount,
+            counterparty = own,
+            noteCmxs = ByteArray(32) { 5 },
+            spentNullifiers = ByteArray(32) { 8 }
+        )
+        val feed = MutableStateFlow<ShieldedActivitySnapshot?>(ShieldedActivitySnapshot(walletA, listOf(send)))
+        val svc = service(feed).also { coEvery { it.ownShieldedDefaultAddress(walletA) } returns own }
+
+        val states = mutableListOf<PlatformActivityDetailState>()
+        val rowId = shieldedHistoryRowId(identityAccount, "01".repeat(32))
+        launch { platformActivityDetailFeed(svc, rowId).collect { states += it } }
+        runCurrent()
+        val detail = (states.last() as PlatformActivityDetailState.Shown).detail
+        assertEquals(R.string.transaction_row_internal_transfer, detail.titleRes)
+        assertEquals(R.string.transaction_row_status_pending, detail.statusRes)
+        coroutineContext.cancelChildren()
     }
 
     @Test

@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.dao.TxGroupCacheDao
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.database.entity.TxGroupCacheEntry
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -51,6 +52,15 @@ import org.bitcoinj.core.Coin
 import org.dash.wallet.common.data.PresentableTxMetadata
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.WalletUIConfig
+import org.dashfoundation.dashsdk.persistence.DashDatabase
+import org.dashfoundation.dashsdk.persistence.dao.AssetLockDao
+import org.dashfoundation.dashsdk.persistence.dao.ShieldedDao
+import org.dashfoundation.dashsdk.persistence.dao.TransactionDao
+import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
+import org.dashfoundation.dashsdk.persistence.entities.ShieldedViewingKeyEntity
+import org.dashfoundation.dashsdk.wallet.ManagedPlatformWallet
+import org.dashfoundation.dashsdk.wallet.PlatformWalletManager
+import org.dashfoundation.dashsdk.wallet.ShieldedIdentityBalance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -1618,6 +1628,124 @@ class CutoverUiDataServiceTest {
         assertEquals(resolve(R.string.transaction_row_shielded_transfer), row.title)
         assertFalse(row.signless)
         assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+    }
+
+    /**
+     * The production resolver over an SDK wallet that holds one Core → Shielded lock paying
+     * [recipient] and, when [hasIdentity], an identity with a shielded account of its own.
+     */
+    private fun shieldLockResolver(
+        displayHex: String,
+        recipient: ByteArray,
+        identityAddress: ByteArray,
+        hasIdentity: Boolean,
+        lockStatus: () -> Int,
+        identityId: Flow<String?>
+    ): AssetLockKindResolver {
+        val walletHex = "cd".repeat(32)
+        val identityAccount = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
+        val config = mockk<BlockchainIdentityConfig> {
+            coEvery { get(BlockchainIdentityConfig.ASSET_LOCK_TXID) } returns null
+            every { observePreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) } returns identityId
+        }
+        val lock = mockk<AssetLockEntity> {
+            every { outPointHex } returns "$displayHex:0"
+            every { statusRaw } answers { lockStatus() }
+            every { shieldedRecipientRaw43 } returns recipient
+        }
+        val wallet = mockk<ManagedPlatformWallet> { coEvery { inMemoryIdentityStates() } returns emptyList() }
+        val manager = mockk<PlatformWalletManager> {
+            every { wallets } returns MutableStateFlow(mapOf(walletHex to wallet))
+            coEvery { shieldedIdentityBalance(any(), any()) } returns
+                ShieldedIdentityBalance.Available(identityAccount, 1L)
+            coEvery { shieldedDefaultAddress(any(), identityAccount) } returns identityAddress
+        }
+        val transactions = mockk<TransactionDao> {
+            coEvery { transactionKindForDisplayTxid(any()) } returns TX_TYPE_KIND_ASSET_LOCK
+        }
+        val locks = mockk<AssetLockDao> {
+            coEvery { fundingTypeForTxid(any()) } returns 5
+            every { observeByWalletAndFundingType(any(), 5) } returns flowOf(listOf(lock))
+        }
+        val shielded = mockk<ShieldedDao> {
+            coEvery { getViewingKeysByWallet(any()) } answers {
+                (listOf(0) + listOf(identityAccount).filter { hasIdentity })
+                    .map { ShieldedViewingKeyEntity(firstArg(), it, ByteArray(96)) }
+            }
+        }
+        val database = mockk<DashDatabase> {
+            every { transactionDao() } returns transactions
+            every { assetLockDao() } returns locks
+            every { shieldedDao() } returns shielded
+        }
+        val sdk = mockk<DashSdkService> {
+            every { databaseOrNull() } returns database
+            every { loadedWalletIds() } returns setOf(walletHex)
+            every { walletManagerOrNull() } returns manager
+        }
+        return AssetLockKindResolver(
+            config,
+            mockk { coEvery { getByTxId(any()) } returns null },
+            mockk { coEvery { loadByUsername(any()) } returns null },
+            sdk,
+            defaultShieldedAddress = { ByteArray(43) { 7 } },
+            identityShieldedAddress = { sdkIdentityShieldedAddress(sdk, config, it) },
+            shieldedDisplayHrp = { "tdash" }
+        )
+    }
+
+    @Test
+    fun postCutover_aRescansMissingIdentityId_leavesACoreToIdentityShieldedRow_thenItIsDecidedAgain() = runTest {
+        val identityAddress = ByteArray(43) { 9 }
+        // The lock consumed, and still on its way (no note of the identity's account exists yet).
+        for (status in listOf(4, 2)) {
+            val txid = displayHex(0x64)
+            val lockTx = record(firstByte = 0x64, net = -500_000, context = 3, direction = 2)
+            val source = FakeSource(records = MutableStateFlow(listOf(lockTx)))
+            val identityId = MutableStateFlow<String?>("G2HnoKSdqpTzcfd1HcU1RYk3R7Zmrc7yPYExrS3bXiDf")
+            val resolver = shieldLockResolver(
+                txid, identityAddress, identityAddress, hasIdentity = true, { status }, identityId
+            )
+            val stored = HashMap<String, TxDisplayCacheEntry>()
+            val (displayDao, groupDao) = storedDaos(stored)
+            val service = buildService(
+                source, configWithState("CUT_OVER"), backgroundScope,
+                displayDao = displayDao, groupDao = groupDao,
+                assetLockKind = resolver::kindForOrThrow, assetLockStatus = { status }
+            )
+            service.start()
+            runCurrent()
+            val decided = stored.getValue(txid)
+            assertEquals("$status", resolve(R.string.transaction_row_internal_transfer), decided.title)
+            assertTrue("$status", decided.signless)
+
+            // The rescan clears the id; a pass runs before it is recovered.
+            identityId.value = null
+            source.lockStatusChanges.emit(setOf(txid))
+            runCurrent()
+            assertEquals("$status", decided, stored.getValue(txid))
+
+            // A row first planned in that window is undecided, never a send to someone else...
+            stored.clear()
+            source.lockStatusChanges.emit(setOf(txid))
+            runCurrent()
+            assertEquals("$status", resolve(R.string.transaction_row_shielded_transfer), stored.getValue(txid).title)
+            // ...and decided once the id is back.
+            identityId.value = "G2HnoKSdqpTzcfd1HcU1RYk3R7Zmrc7yPYExrS3bXiDf"
+            source.lockStatusChanges.emit(setOf(txid))
+            runCurrent()
+            assertEquals("$status", decided.title, stored.getValue(txid).title)
+            assertEquals("$status", decided.routeLabel, stored.getValue(txid).routeLabel)
+            assertTrue("$status", stored.getValue(txid).signless)
+        }
+    }
+
+    @Test
+    fun shieldLockOfAWalletWithNoIdentity_isStillDecidedASend() = runTest {
+        val txid = displayHex(0x65)
+        val foreign = ByteArray(43) { 3 }
+        val resolver = shieldLockResolver(txid, foreign, ByteArray(43) { 9 }, hasIdentity = false, { 4 }, flowOf(null))
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver.kindForOrThrow(txid))
     }
 
     // ── The SDK-definitive re-stamp of PLAIN (non-contact) rows ───────

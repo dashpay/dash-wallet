@@ -19,17 +19,20 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.service.platform.sdk.SendBalance.CORE
 import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY
+import de.schildbach.wallet.service.platform.sdk.SendBalance.IDENTITY_SHIELDED
 import de.schildbach.wallet.service.platform.sdk.SendBalance.PLATFORM
 import de.schildbach.wallet.service.platform.sdk.SendBalance.SHIELDED
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InternalTransferModelsTest {
 
     @Test
-    fun `the full 4x4 matrix - every pair of two different balances is supported`() {
+    fun `the full 5x5 matrix - every pair of two different balances is supported`() {
         for (from in SendBalance.entries) {
             for (to in SendBalance.entries) {
                 val expected = if (from == to) InternalTransferSupport.SAME_BALANCE else InternalTransferSupport.SUPPORTED
@@ -69,8 +72,11 @@ class InternalTransferModelsTest {
     }
 
     @Test
-    fun `Basic mode allows Core and Shielded, Advanced mode every balance`() {
-        assertEquals(listOf(CORE, SHIELDED), SendBalance.entries.filter { balanceAllowedInMode(it, advancedMode = false) })
+    fun `Basic mode allows Core and the shielded balances, Advanced mode every balance`() {
+        assertEquals(
+            listOf(CORE, SHIELDED, IDENTITY_SHIELDED),
+            SendBalance.entries.filter { balanceAllowedInMode(it, advancedMode = false) }
+        )
         assertEquals(SendBalance.entries, SendBalance.entries.filter { balanceAllowedInMode(it, advancedMode = true) })
     }
 
@@ -150,5 +156,89 @@ class InternalTransferModelsTest {
         assertTrue(hasShieldedLeg(SHIELDED, CORE))
         assertTrue(hasShieldedLeg(PLATFORM, SHIELDED))
         assertFalse(hasShieldedLeg(IDENTITY, PLATFORM))
+        assertTrue(hasShieldedLeg(IDENTITY_SHIELDED, CORE))
+        assertTrue(hasShieldedLeg(PLATFORM, IDENTITY_SHIELDED))
+    }
+
+    // ── Identity Shielded (MO-1269) ──────────────────────────────────────────
+
+    @Test
+    fun `Identity Shielded pairs need both the shielded feature and an identity`() {
+        for (other in listOf(CORE, SHIELDED, PLATFORM, IDENTITY)) {
+            for ((from, to) in listOf(IDENTITY_SHIELDED to other, other to IDENTITY_SHIELDED)) {
+                assertEquals("$from → $to", InternalTransferSupport.SUPPORTED, internalTransferSupport(from, to, true, true))
+                assertEquals("$from → $to", InternalTransferSupport.SHIELDED_OFF, internalTransferSupport(from, to, false, true))
+                assertEquals("$from → $to", InternalTransferSupport.NO_IDENTITY, internalTransferSupport(from, to, true, false))
+            }
+        }
+        assertEquals(
+            InternalTransferSupport.SAME_BALANCE,
+            internalTransferSupport(IDENTITY_SHIELDED, IDENTITY_SHIELDED, true, true)
+        )
+    }
+
+    @Test
+    fun `Identity Shielded is listed by the internal transfer only, for a user known to have an identity`() {
+        assertEquals(
+            listOf(CORE, SHIELDED, PLATFORM, IDENTITY, IDENTITY_SHIELDED),
+            pickerBalances(true, advancedMode = true, includeIdentityShielded = true)
+        )
+        assertEquals(listOf(CORE, SHIELDED, IDENTITY_SHIELDED), pickerBalances(true, advancedMode = false, includeIdentityShielded = true))
+        for (hasIdentity in listOf(false, null)) {
+            assertEquals(listOf(CORE, SHIELDED, PLATFORM), pickerBalances(hasIdentity, true, includeIdentityShielded = true))
+            assertEquals(listOf(CORE, SHIELDED), pickerBalances(hasIdentity, false, includeIdentityShielded = true))
+        }
+        // The External Send never lists it.
+        assertEquals(listOf(CORE, SHIELDED, PLATFORM, IDENTITY), pickerBalances(true, advancedMode = true))
+        assertEquals(listOf(CORE, SHIELDED), pickerBalances(true, advancedMode = false))
+    }
+
+    @Test
+    fun `picking Identity Shielded swaps like any balance, and the default pair never opens with it`() {
+        val pair = InternalTransferPair(IDENTITY_SHIELDED, SHIELDED)
+        assertEquals(InternalTransferPair(SHIELDED, IDENTITY_SHIELDED), pair.swapped())
+        assertEquals(InternalTransferPair(SHIELDED, IDENTITY_SHIELDED), pair.withFrom(SHIELDED))
+        assertEquals(InternalTransferPair(SHIELDED, IDENTITY_SHIELDED), pair.withTo(IDENTITY_SHIELDED))
+        assertEquals(InternalTransferPair(IDENTITY_SHIELDED, CORE), pair.withTo(CORE))
+        assertEquals(InternalTransferPair(CORE, IDENTITY_SHIELDED), InternalTransferPair(CORE, SHIELDED).withTo(IDENTITY_SHIELDED))
+        for (shielded in listOf(true, false)) {
+            for (identity in listOf(true, false)) {
+                for (advanced in listOf(true, false)) {
+                    val default = defaultInternalTransferPair(shielded, identity, advanced)
+                    assertFalse(IDENTITY_SHIELDED == default.from || IDENTITY_SHIELDED == default.to)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `Identity Shielded has the Shielded source's minimums and fee kinds`() {
+        useSdkWithdrawalCoreFeeRate()
+        for (to in listOf(CORE, PLATFORM, IDENTITY, SHIELDED)) {
+            assertEquals("IS → $to", minimumSendAmount(SHIELDED, to), minimumSendAmount(IDENTITY_SHIELDED, to))
+        }
+        for (from in listOf(CORE, PLATFORM, IDENTITY, SHIELDED)) {
+            assertEquals("$from → IS", minimumSendAmount(from, SHIELDED), minimumSendAmount(from, IDENTITY_SHIELDED))
+        }
+        assertEquals(SHIELDED, asShieldedKind(IDENTITY_SHIELDED))
+        assertEquals(CORE, asShieldedKind(CORE))
+        assertEquals(ShieldedFeeKind.TRANSFER, shieldedFeeKindFor(IDENTITY_SHIELDED))
+    }
+
+    @Test
+    fun `out of a shielded balance the plan is of the source's account and the destination's kind of spend`() {
+        assertEquals(ShieldedPaySource.SHIELDED, shieldedPaySourceOf(SHIELDED))
+        assertEquals(ShieldedPaySource.IDENTITY_SHIELDED, shieldedPaySourceOf(IDENTITY_SHIELDED))
+        for (from in listOf(CORE, PLATFORM, IDENTITY)) assertNull(shieldedPaySourceOf(from))
+        assertEquals(
+            mapOf(
+                CORE to ShieldedSpendKind.Withdrawal,
+                SHIELDED to ShieldedSpendKind.Transfer,
+                IDENTITY_SHIELDED to ShieldedSpendKind.Transfer,
+                PLATFORM to ShieldedSpendKind.Unshield,
+                IDENTITY to ShieldedSpendKind.IdentityTopUp
+            ),
+            SendBalance.entries.associateWith(::shieldedSpendKindFor)
+        )
     }
 }

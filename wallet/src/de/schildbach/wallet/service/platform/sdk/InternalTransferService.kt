@@ -33,7 +33,11 @@ interface InternalTransferService {
     /** [ExternalSendService.observeBalance]: live spendable balance of [balance]; null = unknown. */
     fun observeBalance(balance: SendBalance): Flow<Dash?>
 
-    /** [ExternalSendService.observeHasIdentity]; null = could not tell (the UI hides Identity). */
+    /**
+     * Whether the user has a registered identity: the stored id alone, wherever its creation or
+     * recovery stands, as for the Identity Shielded balance. Whether the wallet manages it is
+     * checked by [transfer]. Null = could not tell (the UI hides Identity and Identity Shielded).
+     */
     fun observeHasIdentity(): Flow<Boolean?>
 
     /**
@@ -46,10 +50,16 @@ interface InternalTransferService {
     /** [ExternalSendService.currentWalletIdOrNull]: captured, without suspending, at confirmation. */
     fun currentWalletIdOrNull(): String?
 
-    /** The fee of a [from] → [to] transfer, null when it cannot be known before the send (never fabricated). */
+    /**
+     * The fee of a [from] → [to] transfer, null when it cannot be known before the send (never
+     * fabricated). Null out of a shielded balance: its exact fee is the [ShieldedSpendPlanner]'s.
+     */
     suspend fun estimateFee(from: SendBalance, to: SendBalance): FeeEstimate?
 
-    /** The Max of a [from] → [to] transfer (the balance minus the fee paid on top), null when unknown. */
+    /**
+     * The Max of a [from] → [to] transfer (the balance minus the fee paid on top), null when
+     * unknown. Null out of a shielded balance: its Max is the [ShieldedSpendPlanner]'s sweep.
+     */
     suspend fun maxSendable(from: SendBalance, to: SendBalance): Dash?
 
     /**
@@ -69,6 +79,12 @@ interface InternalTransferService {
      * an unavailable destination is [NotSentReason.GENERIC] with nothing submitted. A Core
      * destination is NEVER the advertised receive address.
      *
+     * Out of a shielded balance (Shielded or Identity Shielded) [plan] is required: the
+     * [ShieldedSpendPlanner]'s plan of the pair's spend ([shieldedSpendKindFor]) that the user
+     * confirmed, made on that same wallet and delivering [amount]. Exactly it is sent, once: when
+     * it no longer holds nothing is sent ([NotSentReason.BALANCE_CHANGED]), never another amount.
+     * Every other source takes no plan.
+     *
      * Shielded legs block for a ~30s proof: run this on an application-scoped owner.
      */
     suspend fun transfer(
@@ -76,6 +92,7 @@ interface InternalTransferService {
         to: SendBalance,
         amount: Dash,
         isMax: Boolean,
-        expectedWalletIdHex: String?
+        expectedWalletIdHex: String?,
+        plan: ShieldedSpendPlan.Planned? = null
     ): ExternalSendResult
 }

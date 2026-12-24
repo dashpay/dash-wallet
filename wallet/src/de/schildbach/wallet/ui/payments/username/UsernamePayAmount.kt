@@ -34,6 +34,7 @@ import de.schildbach.wallet.ui.payments.contact.reviewMatchesRecipient
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
 import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.wallet.ShieldedSpendKind
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
 import java.util.Locale
 
@@ -161,7 +162,8 @@ internal fun feeDashOf(credits: Long): Dash = Dash(ceilCreditsToDuffs(credits))
 
 /**
  * What a plan was asked for: the [source], the [amount] and the source's [balance] at the
- * time, and which [attempt] it is (a retry of a failed plan asks again for the same figures).
+ * time, which [attempt] it is (a retry of a failed plan asks again for the same figures), and the
+ * [kind] of spend (a payment to a username is a transfer; an internal transfer's follows its To).
  * A plan answers only the key it was asked for; once any of them changes it is stale and never
  * used.
  */
@@ -169,9 +171,10 @@ data class PlanKey(
     val source: ShieldedPaySource,
     val amount: ShieldedSpendAmount,
     val balance: Dash,
-    val attempt: Int = 0
+    val attempt: Int = 0,
+    val kind: ShieldedSpendKind = ShieldedSpendKind.Transfer
 ) {
-    override fun toString(): String = "PlanKey($source, $amount)"
+    override fun toString(): String = "PlanKey($source, $amount, $kind)"
 }
 
 /** The plan for [key]; [plan] null while it is being made. */
