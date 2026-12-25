@@ -25,6 +25,7 @@ import org.dash.wallet.common.payments.parsers.AddressNetwork
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import de.schildbach.wallet_test.R
 import org.dash.wallet.common.payments.parsers.DashPaymentParsers
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
@@ -46,7 +47,9 @@ class DashAddressInputFragment : AddressInputFragment() {
         if (ConnectAvailability.isEnabled && DashConnectUri.isConnectUri(input)) {
             // DashConnect QR, handled by the Connections screen. Where the feature is off
             // these URIs fall through to the normal unrecognised-QR error.
-            safeNavigate(DashAddressInputFragmentDirections.addressInputToConnections(input))
+            if (!findNavController().openSignRequest(input)) {
+                safeNavigate(DashAddressInputFragmentDirections.addressInputToConnections(input))
+            }
             return true
         }
         return false

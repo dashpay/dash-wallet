@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.ui.main
 
+import de.schildbach.wallet.ui.more.connections.sign.isSignedRowId
 import android.content.res.Resources
 import android.graphics.Paint
 import android.text.format.DateUtils
@@ -222,7 +223,9 @@ class TransactionViewHolder(
     private fun setPrimaryStatus(txView: TransactionRowView) {
         if (txView.contact != null) {
             val name = txView.contact.displayName.ifEmpty { txView.contact.username }
-            binding.primaryStatus.text = name
+            // A signed request's row says itself that it was sent, and to whom.
+            val title = txView.title?.takeIf { isSignedRowId(txView.id) }?.format(resources)
+            binding.primaryStatus.text = title ?: name
         } else if (txView.title != null) {
             binding.primaryStatus.text = txView.title!!.format(resources)
         } else {

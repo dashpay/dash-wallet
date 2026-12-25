@@ -40,7 +40,7 @@ class BitcoinPaymentIntentParser : MayaPaymentIntentParser("BTC", "bitcoin", "BT
                 )
                 return@withContext createPaymentIntent(address)
             } catch (ex: IllegalArgumentException) {
-                log.info("got invalid bitcoin uri: '$input'", ex)
+                log.info("got an invalid bitcoin uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -54,9 +54,9 @@ class BitcoinPaymentIntentParser : MayaPaymentIntentParser("BTC", "bitcoin", "BT
             if (addressParser.isValidAddress(input)) {
                 return@withContext createPaymentIntent(input)
             } else {
-                log.info("got invalid address: '{}'", input)
+                log.info("got an invalid address")
                 throw PaymentIntentParserException(
-                    IllegalArgumentException(input),
+                    IllegalArgumentException("Unrecognized input"),
                     ResourceString(
                         R.string.error,
                         listOf()
@@ -65,9 +65,9 @@ class BitcoinPaymentIntentParser : MayaPaymentIntentParser("BTC", "bitcoin", "BT
             }
         }
 
-        log.info("cannot classify: '{}'", input)
+        log.info("cannot classify input of {} characters", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("Unrecognized input"),
             ResourceString(
                 R.string.error,
                 listOf(input)

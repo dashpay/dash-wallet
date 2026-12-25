@@ -95,6 +95,7 @@ import org.dash.wallet.integrations.maya.utils.SwapBackend
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import de.schildbach.wallet.service.L1SyncUiStatus
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import org.dash.wallet.common.services.ReceiveAddressUnavailableException
 
 @AndroidEntryPoint
@@ -354,7 +355,9 @@ class WalletFragment : Fragment(R.layout.home_content) {
             DashConnectUri::isConnectUri
         )
         when (route) {
-            is ScanRoute.DashConnect -> safeNavigate(WalletFragmentDirections.homeToConnections(route.input))
+            is ScanRoute.DashConnect -> if (!findNavController().openSignRequest(route.input)) {
+                safeNavigate(WalletFragmentDirections.homeToConnections(route.input))
+            }
             is ScanRoute.ExternalSend -> openExternalSend(route.input)
             ScanRoute.WrongNetwork -> AdaptiveDialog.create(
                 R.drawable.ic_error,
@@ -414,7 +417,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
             }
 
             override fun cannotClassify(input: String) {
-                log.info("cannot classify: '{}'", input)
+                log.info("cannot classify input of {} characters", input.length)
                 error(null, cannotClassifyCustomMessageResId, input)
             }
         }.parse()

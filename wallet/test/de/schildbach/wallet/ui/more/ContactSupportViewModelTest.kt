@@ -71,8 +71,22 @@ class ContactSupportViewModelTest {
         dashPayConfig = mockk(relaxed = true),
         dashjDiagnosticSyncState = mockk(relaxed = true),
         l1ShadowSyncService = l1ShadowSyncService,
-        sdkService = mockk(relaxed = true)
+        sdkService = mockk(relaxed = true),
+        signRecords = mockk(relaxed = true)
     )
+
+    @Test
+    fun pendingSignRequests_areCountedWithTheirTimesOnly() {
+        assertNull(pendingSignRequestsLine(emptyList()))
+        assertEquals(
+            "1 pending sign request, sent at 2026-12-24 10:00:00 UTC",
+            pendingSignRequestsLine(listOf(1_798_106_400_000))
+        )
+        assertEquals(
+            "2 pending sign requests, sent at 2026-12-24 10:00:00 UTC, 2026-12-24 10:00:01 UTC",
+            pendingSignRequestsLine(listOf(1_798_106_401_000, 1_798_106_400_000))
+        )
+    }
 
     @Test
     fun safeModeRetryInProgress_takesNoWallet_andNeverReadsIt() {

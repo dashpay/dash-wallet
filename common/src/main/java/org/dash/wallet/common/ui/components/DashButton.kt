@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import android.content.res.Configuration
 import androidx.compose.ui.tooling.preview.Preview
@@ -34,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.dash.wallet.common.ui.components.MyTheme.OverlineSemibold
 
+/** @param growsWithText wraps a long label and makes the button taller instead of cutting the label off. */
 @Composable
 fun DashButton(
     modifier: Modifier = Modifier,
@@ -45,6 +48,7 @@ fun DashButton(
     stretch: Boolean = true,
     isEnabled: Boolean = true,
     isLoading: Boolean = false,
+    growsWithText: Boolean = false,
     onClick: () -> Unit
 ) {
     val colors = LocalDashColors.current
@@ -93,7 +97,7 @@ fun DashButton(
 
     val buttonModifier = modifier
         .then(if (stretch) Modifier.fillMaxWidth() else Modifier)
-        .height(size.minHeight)
+        .then(if (growsWithText) Modifier.heightIn(min = size.minHeight) else Modifier.height(size.minHeight))
         .background(backgroundColor, shape = RoundedCornerShape(size.cornerRadius))
         .border(BorderStroke(2.dp, borderColor), shape = RoundedCornerShape(size.cornerRadius))
         .clip(RoundedCornerShape(size.cornerRadius))
@@ -139,6 +143,7 @@ fun DashButton(
                 style = OverlineSemibold,
                 color = contentColor,
                 overflow = TextOverflow.Ellipsis,
+                textAlign = if (growsWithText) TextAlign.Center else null
                 // modifier = Modifier.padding(vertical = 2.dp)
             )
         }

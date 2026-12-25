@@ -18,6 +18,7 @@
 package de.schildbach.wallet.ui.util
 
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet_test.R
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Transaction
 import org.dash.wallet.common.data.PaymentIntent
@@ -27,6 +28,7 @@ import org.dash.wallet.common.payments.parsers.DashPaymentIntentParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 /**
  * URI schemes are case-insensitive: a contact's `DASH:<address>?user=…` QR (uppercase for a
@@ -67,5 +69,18 @@ class PaymentUriSchemeCaseTest {
             assertNull(scheme, errorRes)
             assertEquals(scheme, "alice", parsed?.payeeUsername)
         }
+    }
+
+    @Test
+    fun `an answer that names no type is reported, not thrown`() {
+        var errorRes: Int? = null
+        object : InputParser.StreamInputParser(null, ByteArrayInputStream(ByteArray(0))) {
+            override fun handlePaymentIntent(paymentIntent: PaymentIntent) = Unit
+
+            override fun error(x: Exception?, messageResId: Int, vararg messageArgs: Any?) {
+                errorRes = messageResId
+            }
+        }.parse()
+        assertEquals(R.string.input_parser_cannot_classify, errorRes)
     }
 }

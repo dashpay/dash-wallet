@@ -25,6 +25,13 @@ object AnalyticsConstants {
         // When adding a parameter, make sure to create a custom definition for it in Firebase Analytics.
         // Better yet, use one of the parameters already added here.
         VALUE("value"),
+        CARRIER("carrier"),
+        REASON("reason"),
+        KIND("kind"),
+        DESCRIBED("described"),
+        HIGH_RISK("high_risk"),
+        TOPPED_UP("topped_up"),
+        OUTCOME("outcome"),
         TIME("time"),
         ARG1("arg1"),
         ARG2("arg2")
@@ -341,6 +348,15 @@ object AnalyticsConstants {
         const val TRANSFER_ERROR_CLOSE = "coinbase_transfer_error_b_close"
 
         const val QUOTE_CONFIRM = "coinbase_buy_quote_b_confirm"
+    }
+
+    object DashConnectSign {
+        const val RECEIVED = "dashconnect_sign_received"
+        const val REFUSED = "dashconnect_sign_refused"
+        const val SHOWN = "dashconnect_sign_shown"
+        const val APPROVED = "dashconnect_sign_approved"
+        const val DECLINED = "dashconnect_sign_declined"
+        const val RESULT = "dashconnect_sign_result"
     }
 
     object UsernameVoting {

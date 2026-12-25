@@ -40,7 +40,7 @@ open class SuiPaymentIntentParser(
                 val address = input.substring(uriPrefix.length + 1)
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got an invalid uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf(input))
@@ -57,9 +57,9 @@ open class SuiPaymentIntentParser(
                 )
             }
         }
-        log.info("cannot classify as SUI address: '{}'", input)
+        log.info("cannot classify as SUI address input of {} characters", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("Unrecognized input"),
             ResourceString(R.string.error, listOf(input))
         )
     }

@@ -280,7 +280,6 @@ class CutoverUiDataServiceTest {
     fun rowPlan_outgoingAssetLock_takesItsPlatformTitleAndKeepsTheSendValue() {
         val expected = mapOf(
             AssetLockKind.UPGRADE to R.string.dashpay_upgrade_fee,
-            AssetLockKind.TOPUP to R.string.dashpay_topup_fee,
             AssetLockKind.INVITE to R.string.transaction_row_invitation,
             AssetLockKind.PLATFORM to R.string.transaction_row_platform,
             AssetLockKind.SHIELD_EXTERNAL to R.string.transaction_row_status_sending,
@@ -355,8 +354,18 @@ class CutoverUiDataServiceTest {
         // A Core → Platform-address External Send (funding type 4): a payment to a
         // third party, so it applies to the OUTGOING row and keeps the sent arrow.
         assertTrue(AssetLockKind.PLATFORM.appliesToOutgoing)
-        assertFalse(AssetLockKind.PLATFORM.isPoolTransfer)
+        assertFalse(AssetLockKind.PLATFORM.isOwnTransfer)
         assertEquals(R.string.transaction_row_platform, assetLockTitleRes(AssetLockKind.PLATFORM))
+    }
+
+    @Test
+    fun ownIdentityMoves_areInternalTransfersWithTheirRoute() {
+        assertTrue(AssetLockKind.TOPUP.isOwnTransfer)
+        assertEquals(R.string.transaction_route_transparent_to_identity, AssetLockKind.TOPUP.routeLabelRes)
+        assertTrue(AssetLockKind.IDENTITY_WITHDRAWAL.isOwnTransfer)
+        assertFalse(AssetLockKind.IDENTITY_WITHDRAWAL.hasFundingLock)
+        assertEquals(R.string.transaction_route_identity_to_transparent, AssetLockKind.IDENTITY_WITHDRAWAL.routeLabelRes)
+        assertEquals(R.string.transaction_row_internal_transfer, assetLockRowTitleRes(AssetLockKind.IDENTITY_WITHDRAWAL))
     }
 
     @Test
@@ -364,10 +373,10 @@ class CutoverUiDataServiceTest {
         // A Core → third-party Shielded External Send: a payment, so the sent arrow; the
         // own shield keeps the transfer look. So does an undecided owner.
         assertTrue(AssetLockKind.SHIELD_UNDECIDED.appliesToOutgoing)
-        assertFalse(AssetLockKind.SHIELD_UNDECIDED.isPoolTransfer)
+        assertFalse(AssetLockKind.SHIELD_UNDECIDED.isOwnTransfer)
         assertTrue(AssetLockKind.SHIELD_EXTERNAL.appliesToOutgoing)
-        assertFalse(AssetLockKind.SHIELD_EXTERNAL.isPoolTransfer)
-        assertTrue(AssetLockKind.SHIELD.isPoolTransfer)
+        assertFalse(AssetLockKind.SHIELD_EXTERNAL.isOwnTransfer)
+        assertTrue(AssetLockKind.SHIELD.isOwnTransfer)
         assertEquals(R.string.transaction_row_shielded, assetLockTitleRes(AssetLockKind.SHIELD_EXTERNAL))
     }
 
@@ -520,9 +529,10 @@ class CutoverUiDataServiceTest {
         val kinds = mapOf(r.txidHex to AssetLockKind.TOPUP)
         val plan = planL1DisplaySync(listOf(r), mapOf(existing.rowId to existing), emptySet(), resolve, now, kindByTxid = kinds)
         val row = plan.updates.single()
-        assertEquals(resolve(R.string.dashpay_topup_fee), row.title)
+        assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_transparent_to_identity), row.routeLabel)
         assertEquals("the stale cached value is corrected too", -3_000_000L, row.valueSatoshis)
-        assertEquals(TxDisplayCacheEntry.ICON_SENT, row.iconType)
+        assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
         assertEquals("memo", row.comment)
 

@@ -312,6 +312,8 @@ internal fun l1CategoryFlags(flags: Int, record: L1TxUiRecord, kind: AssetLockKi
         record.direction == L1TxUiDirection.INCOMING -> when (kind) {
             AssetLockKind.UNSHIELD -> TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED
             AssetLockKind.UNSHIELD_EXTERNAL -> TxDisplayCacheEntry.FLAG_RECEIVED
+            // A plain move between own balances, as an internal Core transfer is.
+            AssetLockKind.IDENTITY_WITHDRAWAL -> 0
             else -> return flags
         }
         else -> when (kind) {
@@ -449,7 +451,7 @@ private fun planL1TxRowShape(
             rowId = record.txidHex,
             titleRes = assetLockRowTitleRes(assetLockKind, lockStatusRaw),
             statusRes = assetLockStatusRes(assetLockKind, lockPending),
-            iconType = if (assetLockKind.isPoolTransfer) {
+            iconType = if (assetLockKind.isOwnTransfer) {
                 TxDisplayCacheEntry.ICON_INTERNAL
             } else {
                 TxDisplayCacheEntry.ICON_SENT
@@ -461,7 +463,7 @@ private fun planL1TxRowShape(
             isIncoming = false,
             routeLabelRes = assetLockKind.routeLabelRes,
             routeLabelText = shieldRecipientAddress?.takeIf { assetLockKind.isShieldSend }?.let(::shortenForRow),
-            signless = assetLockKind.isPoolTransfer
+            signless = assetLockKind.isOwnTransfer
         )
     } else L1TxRowPlan(
         rowId = record.txidHex,
@@ -489,7 +491,7 @@ private fun planL1TxRowShape(
             rowId = record.txidHex,
             titleRes = assetLockRowTitleRes(assetLockKind, lockStatusRaw),
             statusRes = assetLockStatusRes(assetLockKind, lockPending),
-            iconType = if (assetLockKind.isPoolTransfer) {
+            iconType = if (assetLockKind.isOwnTransfer) {
                 TxDisplayCacheEntry.ICON_INTERNAL
             } else {
                 TxDisplayCacheEntry.ICON_SENT
@@ -501,7 +503,7 @@ private fun planL1TxRowShape(
             isIncoming = false,
             routeLabelRes = assetLockKind.routeLabelRes,
             routeLabelText = shieldRecipientAddress?.takeIf { assetLockKind.isShieldSend }?.let(::shortenForRow),
-            signless = assetLockKind.isPoolTransfer
+            signless = assetLockKind.isOwnTransfer
         )
     } else L1TxRowPlan(
         rowId = record.txidHex,
@@ -535,10 +537,10 @@ private fun planL1TxRowShape(
             timestampMs = record.timestampMs,
             isIncoming = true
         )
-    } else if (assetLockKind == AssetLockKind.UNSHIELD) {
-        // The unshield/withdraw (AssetUnlock) returns pool funds to the
-        // transparent wallet — the SDK records it INCOMING, but it is a
-        // self-move, not an external receive. Relabel it "Unshielded" and
+    } else if (assetLockKind == AssetLockKind.UNSHIELD || assetLockKind == AssetLockKind.IDENTITY_WITHDRAWAL) {
+        // The unshield/withdraw (AssetUnlock) returns pool or identity funds to
+        // the transparent wallet — the SDK records it INCOMING, but it is a
+        // self-move, not an external receive. Title it "Internal Transfer" and
         // mark it NON-incoming so it never triggers the coins-received
         // notification (planL1DisplaySync's notify guard is keyed on
         // isIncoming). Per the product spec the row carries the INTERNAL
@@ -589,14 +591,16 @@ private fun planL1TxRowShape(
 
 /**
  * The shield/unshield pair moves value between the wallet and its own
- * shielded pool — a self-transfer, not a payment — so both list rows render
+ * shielded pool, and a top-up and an own identity withdrawal between it and its own
+ * identity — a self-transfer, not a payment — so their list rows render
  * the INTERNAL (double-arrows) transfer icon instead of the sent/received
  * arrows (product spec; the fee-like kinds keep the sent arrow). A shield to
  * ANOTHER wallet ([AssetLockKind.SHIELD_EXTERNAL]) is a payment, not a pool
  * transfer, so it keeps the sent arrow.
  */
-internal val AssetLockKind.isPoolTransfer: Boolean
-    get() = this == AssetLockKind.SHIELD || this == AssetLockKind.UNSHIELD
+internal val AssetLockKind.isOwnTransfer: Boolean
+    get() = this == AssetLockKind.SHIELD || this == AssetLockKind.UNSHIELD ||
+        this == AssetLockKind.TOPUP || this == AssetLockKind.IDENTITY_WITHDRAWAL
 
 /**
  * A Core → Shielded lock that pays an address not provably the wallet's own: proven
@@ -608,15 +612,15 @@ internal val AssetLockKind.isShieldSend: Boolean
     get() = this == AssetLockKind.SHIELD_EXTERNAL || this == AssetLockKind.SHIELD_UNDECIDED
 
 /**
- * The HOME ROW title of an asset-lock kind (dashwallet-ios parity): the two
- * own-pool moves read "Internal Transfer" — their route pill
+ * The HOME ROW title of an asset-lock kind (dashwallet-ios parity): the moves
+ * between the wallet's own balances ([isOwnTransfer]) read "Internal Transfer" — their route pill
  * ([routeLabelRes]) names the direction — a Core → Shielded payment "Sending"
  * until Platform consumed its lock ([lockStatusRaw], [isShieldLockConsumed]) and
  * "Sent" after, every other kind its [assetLockTitleRes]. The detail sheet keeps
  * [assetLockTitleRes].
  */
 internal fun assetLockRowTitleRes(kind: AssetLockKind, lockStatusRaw: Int? = null): Int = when {
-    kind.isPoolTransfer -> R.string.transaction_row_internal_transfer
+    kind.isOwnTransfer -> R.string.transaction_row_internal_transfer
     kind == AssetLockKind.SHIELD_EXTERNAL -> if (isShieldLockConsumed(lockStatusRaw)) {
         R.string.transaction_row_status_sent
     } else {
@@ -635,6 +639,8 @@ internal val AssetLockKind.routeLabelRes: Int?
     get() = when (this) {
         AssetLockKind.SHIELD -> R.string.transaction_route_transparent_to_shielded
         AssetLockKind.UNSHIELD -> R.string.transaction_route_shielded_to_transparent
+        AssetLockKind.TOPUP -> R.string.transaction_route_transparent_to_identity
+        AssetLockKind.IDENTITY_WITHDRAWAL -> R.string.transaction_route_identity_to_transparent
         // A Core → Shielded payment shows its shortened recipient
         // ([L1TxRowPlan.routeLabelText]); "Shielded" only when none was recorded.
         AssetLockKind.SHIELD_EXTERNAL, AssetLockKind.SHIELD_UNDECIDED -> R.string.transaction_route_shielded
@@ -647,7 +653,8 @@ internal val AssetLockKind.routeLabelRes: Int?
  * ([isAssetLockInFlight]).
  */
 internal val AssetLockKind.hasFundingLock: Boolean
-    get() = this != AssetLockKind.UNSHIELD && this != AssetLockKind.UNSHIELD_EXTERNAL
+    get() = this != AssetLockKind.UNSHIELD && this != AssetLockKind.UNSHIELD_EXTERNAL &&
+        this != AssetLockKind.IDENTITY_WITHDRAWAL
 
 /**
  * Whether an asset lock's `statusRaw` (the max over the txid's outpoints) says it
@@ -715,7 +722,7 @@ internal fun assetLockTitleRes(kind: AssetLockKind): Int = when (kind) {
     // two, so the row reads plain "Withdrawal" (user decision, 2026-11-08,
     // replacing "Unshielded Withdrawal" of 2026-09-30); the arrow still
     // carries the receive.
-    AssetLockKind.UNSHIELD_EXTERNAL -> R.string.transaction_row_withdrawal
+    AssetLockKind.UNSHIELD_EXTERNAL, AssetLockKind.IDENTITY_WITHDRAWAL -> R.string.transaction_row_withdrawal
 }
 
 /**
@@ -6454,7 +6461,8 @@ class CutoverUiDataService internal constructor(
                         // receive stays "Received" (the resolver returns null).
                         when (val kind = probeKind(record.txidHex)) {
                             AssetLockKind.UNSHIELD,
-                            AssetLockKind.UNSHIELD_EXTERNAL -> kindByTxid[record.txidHex] = kind
+                            AssetLockKind.UNSHIELD_EXTERNAL,
+                            AssetLockKind.IDENTITY_WITHDRAWAL -> kindByTxid[record.txidHex] = kind
                             else -> {}
                         }
                     L1TxUiDirection.OUTGOING ->

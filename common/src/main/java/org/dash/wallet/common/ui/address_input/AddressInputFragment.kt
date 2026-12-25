@@ -38,6 +38,7 @@ import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.R
 import org.dash.wallet.common.databinding.FragmentAddressInputBinding
@@ -126,7 +127,7 @@ abstract class AddressInputFragment : Fragment(R.layout.fragment_address_input) 
         binding.addressInput.setOnEditorActionListener { _, actionId, _ ->
             when (actionId) {
                 EditorInfo.IME_ACTION_NEXT -> {
-                    continueAction()
+                    doContinueAction()
                     true
                 }
                 else -> false
@@ -194,7 +195,7 @@ abstract class AddressInputFragment : Fragment(R.layout.fragment_address_input) 
     }
     abstract fun continueAction()
     private fun doContinueAction() {
-        lifecycleScope.launch {
+        viewLifecycleOwner.lifecycleScope.launch {
             val input = binding.addressInput.text.toString().trim()
             if (handleSpecialInput(input)) {
                 return@launch
@@ -205,8 +206,11 @@ abstract class AddressInputFragment : Fragment(R.layout.fragment_address_input) 
                 continueAction()
                 binding.inputWrapper.isErrorEnabled = false
                 binding.errorText.isVisible = false
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
-                log.error("problem processing $input", ex)
+                // The class only: a parser's message can quote what was entered.
+                log.warn("could not use the entered address: {}", ex.javaClass.simpleName)
                 // Reset to the address-format error: continueAction() (a subclass) may have replaced
                 // errorText with a swap-specific message on a previous, valid-format attempt, so an
                 // unparseable address must restore the correct "not a valid address" copy.

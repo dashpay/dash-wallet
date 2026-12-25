@@ -25,6 +25,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
+import de.schildbach.wallet.Constants
 import de.schildbach.wallet_test.R
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
@@ -43,6 +44,7 @@ import de.schildbach.wallet.ui.compose_views.ApproveConnectionDialog
 import de.schildbach.wallet.ui.compose_views.ConnectionDetailsDialog
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.main.MainViewModel
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,14 +64,14 @@ class ConnectionsFragment : Fragment() {
     private val mainViewModel: MainViewModel by activityViewModels()
     // A list row's Disconnect confirmation; one at a time, and dropped on lock like the details sheet's.
     private var rowDisconnect: Job? = null
-    private val identityMismatch = MutableStateFlow<ConnectionsViewModel.ScanOutcome.IdentityMismatch?>(null)
+    private val scanDialog = MutableStateFlow<ConnectionsViewModel.ScanOutcome?>(null)
 
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)?.let { qrContent ->
-                viewModel.onQrScanned(qrContent)
+                if (!findNavController().openSignRequest(qrContent)) viewModel.onQrScanned(qrContent)
             }
         }
     }
@@ -97,8 +99,19 @@ class ConnectionsFragment : Fragment() {
                             mainViewModel.joinDashPay()
                         }
                     )
-                    val mismatch by identityMismatch.collectAsState()
-                    mismatch?.let { shown -> IdentityMismatchDialog(shown) { viewModel.resetScanOutcome(shown) } }
+                    val dialog by scanDialog.collectAsState()
+                    when (val shown = dialog) {
+                        is ConnectionsViewModel.ScanOutcome.IdentityMismatch ->
+                            IdentityMismatchDialog(shown) { viewModel.resetScanOutcome(shown) }
+                        is ConnectionsViewModel.ScanOutcome.NeedsNewerWallet -> UpdateAppDialog(
+                            onOpenStore = {
+                                viewModel.resetScanOutcome(shown)
+                                openStore()
+                            },
+                            onDismiss = { viewModel.resetScanOutcome(shown) }
+                        )
+                        else -> Unit
+                    }
                 }
             }
         }
@@ -146,6 +159,7 @@ class ConnectionsFragment : Fragment() {
                             viewModel.resetScanOutcome()
                         }
                         is ConnectionsViewModel.ScanOutcome.IdentityMismatch,
+                        is ConnectionsViewModel.ScanOutcome.NeedsNewerWallet,
                         is ConnectionsViewModel.ScanOutcome.Idle -> Unit
                     }
                 }
@@ -153,11 +167,15 @@ class ConnectionsFragment : Fragment() {
         }
         if (host != null) {
             viewLifecycleOwner.lifecycleScope.launch {
-                identityMismatchToShow(viewModel.scanOutcome, host.lifecycle, viewLifecycleOwner.lifecycle,
-                    host.walletLocked) { viewModel.isWalletUnlocked }
-                    .collect { identityMismatch.value = it }
+                scanDialogToShow(
+                    viewModel.scanOutcome,
+                    host.lifecycle,
+                    viewLifecycleOwner.lifecycle,
+                    host.walletLocked
+                ) { viewModel.isWalletUnlocked }
+                    .collect { scanDialog.value = it }
             }
-        } else if (viewModel.scanOutcome.value is ConnectionsViewModel.ScanOutcome.IdentityMismatch) {
+        } else if (viewModel.scanOutcome.value.isDialog) {
             viewModel.resetScanOutcome()
         }
         viewLifecycleOwner.lifecycleScope.launch {
@@ -221,6 +239,18 @@ class ConnectionsFragment : Fragment() {
         rowDisconnect = launchConnectionDisconnect(viewModel, connection)
     }
 
+    private fun openStore() {
+        val opened = listOf(Constants.MARKET_APP_URL, Constants.WEBMARKET_APP_URL).any { url ->
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url.format(requireContext().packageName))))
+                true
+            } catch (e: android.content.ActivityNotFoundException) {
+                false
+            }
+        }
+        if (!opened) Toast.makeText(requireContext(), R.string.dash_connect_update_no_store, Toast.LENGTH_LONG).show()
+    }
+
     internal fun launchScanner() {
         if (!viewModel.isWalletUnlocked || !viewModel.canUseConnections) return
         scanLauncher.launch(ScanActivity.getIntent(requireActivity()))
@@ -233,7 +263,7 @@ class ConnectionsFragment : Fragment() {
     }
 
     override fun onDestroyView() {
-        identityMismatch.value = null
+        scanDialog.value = null
         viewModel.bindWalletUnlockCheck { false }
         super.onDestroyView()
     }

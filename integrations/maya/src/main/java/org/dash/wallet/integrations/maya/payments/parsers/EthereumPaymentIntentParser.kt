@@ -45,7 +45,7 @@ class EthereumPaymentIntentParser(
                 val hexAddress = input.substring(uriPrefix.length + 1)
                 return@withContext createPaymentIntent(hexAddress)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got an invalid uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -59,7 +59,7 @@ class EthereumPaymentIntentParser(
                 val hexAddress = input.substring(currency.length + 1)
                 return@withContext createPaymentIntent(hexAddress)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got an invalid uri: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(
@@ -83,9 +83,9 @@ class EthereumPaymentIntentParser(
             }
         }
 
-        log.info("cannot classify: '{}'", input)
+        log.info("cannot classify input of {} characters", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("Unrecognized input"),
             ResourceString(
                 R.string.error,
                 listOf(input)

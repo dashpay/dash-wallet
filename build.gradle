@@ -21,10 +21,14 @@ buildscript {
         // Identities.fetchPublicKeysWithBlockTime (#5715), SystemQueries.currentEpoch
         // (#4453), DocumentTransactions.deleteByValues (#5419) and
         // PlatformWalletManager.withAdditionalSigningKeys.
-        // Its dash-sdk.db moves to Room schema 22 (MIGRATION_21_22 adds per-key repair
-        // columns to public_keys). The upgrade is one-way: an int04 build cannot open
-        // a database that int05 has upgraded.
-        dashSdkVersion = '5.2.0-int05-20261214.014846-1'
+        // int09, published by HashEngineering, adds PlatformWalletManager.appTransitions
+        // (platform#7346): the calls that review, sign and submit a state transition an
+        // app built, which dashpay://sign needs.
+        // Its dash-sdk.db moves to Room schema 24 (int05 was 22). MIGRATION_22_23 adds
+        // asset_locks.identityRecipientId, MIGRATION_23_24 the platform_p2pqkh_addresses
+        // table. The upgrade is one-way: an int05 build cannot open a database that int09
+        // has upgraded.
+        dashSdkVersion = '5.2.0-int09-20261222.203254-1'
         // Legacy dashj-platform SDK (org.dashj.platform). The 5.1.0 release on
         // Maven Central, for Platform 5.1; it replaces the 5.1.0-dev.3 snapshot.
         // It keeps the 5.0.1 client calls DashConnect needs (getProtocolVersion,

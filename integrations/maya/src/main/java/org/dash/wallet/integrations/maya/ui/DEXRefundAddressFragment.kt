@@ -31,12 +31,14 @@ import androidx.fragment.app.Fragment
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import dagger.hilt.android.AndroidEntryPoint
+import org.dash.wallet.common.services.DashConnectLinks
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.scan.ScanActivity
 import org.dash.wallet.common.util.safeNavigate
 import org.dash.wallet.integrations.maya.payments.MayaCurrencyList
 import org.slf4j.LoggerFactory
 import java.math.RoundingMode
+import javax.inject.Inject
 
 /**
  * DashDEX buy "Enter refund address" screen (Figma node 35199-9405).
@@ -59,12 +61,17 @@ class DEXRefundAddressFragment : Fragment() {
     private val enterAmountViewModel by mayaViewModels<DEXEnterAmountViewModel>()
     private val args by navArgs<DEXRefundAddressFragmentArgs>()
 
+    @Inject
+    lateinit var dashConnectLinks: DashConnectLinks
+
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             result.data?.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT)?.let { scanned ->
-                viewModel.onAddressChanged(viewModel.normalizeCase(scanned.trim()))
+                if (!dashConnectLinks.open(requireContext(), scanned)) {
+                    viewModel.onAddressChanged(viewModel.normalizeCase(scanned.trim()))
+                }
             }
         }
     }
@@ -115,12 +122,14 @@ class DEXRefundAddressFragment : Fragment() {
         val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val pasted = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
             ?.getItemAt(0)?.coerceToText(requireContext())?.toString()
-        if (!pasted.isNullOrBlank()) {
+        if (!pasted.isNullOrBlank() && !dashConnectLinks.open(requireContext(), pasted)) {
             viewModel.onAddressChanged(viewModel.normalizeCase(pasted.trim()))
         }
     }
 
     private fun onContinue() {
+        if (dashConnectLinks.open(requireContext(), viewModel.uiState.value.address)) return
+
         // The entered amount is shared via the nav-graph-scoped DEXEnterAmountViewModel; convert it to
         // the human-unit crypto sell amount and hand it to the ViewModel, which validates the address
         // and creates the buy order with SwapKit. Navigation happens via onOrderCreated on success.

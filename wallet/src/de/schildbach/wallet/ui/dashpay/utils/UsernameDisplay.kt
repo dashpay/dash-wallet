@@ -134,3 +134,16 @@ internal fun ownedRecordPrimary(
         null
     }
 }
+
+/**
+ * The first of the [known] names that the identity holds, as it was registered, or null when it holds
+ * none of them: a contested name during its vote, for instance. [registered] are the labels Platform
+ * has for the identity.
+ */
+internal fun registeredLabel(
+    known: List<String>,
+    registered: List<String>,
+    normalize: (String) -> String
+): String? = known.firstNotNullOfOrNull { name ->
+    registered.firstOrNull { normalize(it) == normalize(name) }
+}

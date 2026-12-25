@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dashpay_sign_title">Sign a request</string>
+    <string name="dashpay_sign_subtitle">Approve only if you started this yourself.</string>
+    <string name="dashpay_sign_origin_link_host">It came as a link and wants to return to %1$s.</string>
+    <string name="dashpay_sign_origin_link">It came as a link that names no website.</string>
+    <string name="dashpay_sign_origin_scan_host">It came as a code and names the website %1$s.</string>
+    <string name="dashpay_sign_origin_scan">It came as a code that names no website.</string>
+    <string name="dashpay_sign_checking">Checking the request…</string>
+    <string name="dashpay_sign_resuming">Checking what happened to this request…</string>
+    <string name="dashpay_sign_changed">What would sign this request changed while it was on screen. Check it and approve again.</string>
+    <string name="dash_connect_another_request">Another DashConnect request arrived. Finish this one first, then try again.</string>
+
+    <!-- What the request does -->
+    <string name="dashpay_sign_do_transfer">Send %1$s DASH from your identity balance</string>
+    <string name="dashpay_sign_do_withdrawal">Withdraw %1$s DASH from your identity balance</string>
+    <string name="dashpay_sign_do_to_address">Send %1$s DASH from your identity balance to a Platform address</string>
+    <string name="dashpay_sign_do_shield">Move %1$s DASH to a shielded address</string>
+    <string name="dashpay_sign_do_key_limits">Change the limits of key %1$d</string>
+    <string name="dashpay_sign_do_change_keys">Change your identity’s keys</string>
+    <string name="dashpay_sign_do_add_key">Add key %1$d</string>
+    <string name="dashpay_sign_do_disable_key">Turn off key %1$d</string>
+    <string name="dashpay_sign_do_create_contract">Create a data contract</string>
+    <string name="dashpay_sign_do_update_contract">Change a data contract</string>
+    <string name="dashpay_sign_do_vote">Cast a masternode vote</string>
+    <string name="dashpay_sign_do_moderate">Moderate a user of a data contract</string>
+    <string name="dashpay_sign_do_claim_fees">Collect the fees of a data contract</string>
+    <string name="dashpay_sign_do_other">This wallet has no description for this kind of request. Read its decoded fields before you approve.</string>
+    <string name="dashpay_sign_do_document_create">Create a “%1$s” document</string>
+    <string name="dashpay_sign_do_document_replace">Change a “%1$s” document</string>
+    <string name="dashpay_sign_do_document_delete">Delete a “%1$s” document</string>
+    <string name="dashpay_sign_do_document_transfer">Give away a “%1$s” document</string>
+    <string name="dashpay_sign_do_document_purchase">Buy a “%1$s” document</string>
+    <string name="dashpay_sign_do_document_price">Set the price of a “%1$s” document</string>
+    <string name="dashpay_sign_do_document_other">%1$s a “%2$s” document</string>
+    <string name="dashpay_sign_do_token_transfer">Send tokens</string>
+    <string name="dashpay_sign_do_token_mint">Create new tokens</string>
+    <string name="dashpay_sign_do_token_burn">Destroy your tokens</string>
+    <string name="dashpay_sign_do_token_freeze">Freeze an identity’s tokens</string>
+    <string name="dashpay_sign_do_token_unfreeze">Unfreeze an identity’s tokens</string>
+    <string name="dashpay_sign_do_token_destroy">Destroy an identity’s frozen tokens</string>
+    <string name="dashpay_sign_do_token_claim">Claim tokens</string>
+    <string name="dashpay_sign_do_token_emergency">Pause or resume a token</string>
+    <string name="dashpay_sign_do_token_config">Change a token’s settings</string>
+    <string name="dashpay_sign_do_token_purchase">Buy tokens</string>
+    <string name="dashpay_sign_do_token_set_price">Set a token’s price</string>
+    <string name="dashpay_sign_do_token_other">Token action %1$s</string>
+
+    <!-- Its details -->
+    <string name="dashpay_sign_dash">%1$s DASH</string>
+    <string name="dashpay_sign_credits">%1$s credits</string>
+    <string name="dashpay_sign_show_credits">Show in credits</string>
+    <string name="dashpay_sign_show_dash">Show in DASH</string>
+    <string name="dashpay_sign_show_full">Show in full</string>
+    <string name="dashpay_sign_show_short">Shorten</string>
+    <string name="dashpay_sign_copy">Copy</string>
+    <string name="dashpay_sign_copied">Copied</string>
+    <string name="dashpay_sign_amount">Amount</string>
+    <string name="dashpay_sign_token_units">%1$s of the token’s smallest units</string>
+    <string name="dashpay_sign_price">Price</string>
+    <string name="dashpay_sign_total_price">Total price</string>
+    <string name="dashpay_sign_voting_balance">Set aside for the vote on the name</string>
+    <string name="dashpay_sign_to">To</string>
+    <string name="dashpay_sign_to_unknown_script">A Core script this wallet cannot show as an address. See the decoded fields.</string>
+    <string name="dashpay_sign_to_registered_address">The payout address registered for this identity</string>
+    <string name="dashpay_sign_to_shielded">A shielded address the wallet cannot see</string>
+    <string name="dashpay_sign_new_owner">New owner</string>
+    <string name="dashpay_sign_affected_identity">Affected identity</string>
+    <string name="dashpay_sign_contact">Contact</string>
+    <string name="dashpay_sign_contract">Contract</string>
+    <string name="dashpay_sign_document">Document</string>
+    <string name="dashpay_sign_token">Token</string>
+    <string name="dashpay_sign_document_types">Document types</string>
+    <string name="dashpay_sign_kind">Kind</string>
+    <string name="dashpay_sign_unchanged">Stays as it is</string>
+
+    <string name="dashpay_sign_key_value">Key %1$d, %2$s, %3$s</string>
+    <string name="dashpay_sign_key_use">Key use</string>
+    <string name="dashpay_sign_key_level">Security level</string>
+    <string name="dashpay_sign_key_type">Key type</string>
+    <string name="dashpay_sign_key_data">Public key</string>
+    <string name="dashpay_sign_key_bounds">Works for</string>
+    <string name="dashpay_sign_key_budget">Spending limit</string>
+    <string name="dashpay_sign_no_limit">No limit</string>
+    <string name="dashpay_sign_key_expires">Expires</string>
+    <string name="dashpay_sign_never">Never</string>
+    <string name="dashpay_sign_key_read_only">Read-only</string>
+    <string name="dashpay_sign_key_read_only_value">Yes. It can never be turned off.</string>
+    <string name="dashpay_sign_bounds_none">Everything your identity can do at this level</string>
+    <string name="dashpay_sign_bounds_contract">The contract %1$s</string>
+    <string name="dashpay_sign_bounds_document">“%1$s” documents of the contract %2$s</string>
+    <string name="dashpay_sign_bounds_group">Every contract in the group %1$s, also ones added later</string>
+    <string name="dashpay_sign_purpose_authentication">Authentication</string>
+    <string name="dashpay_sign_purpose_encryption">Encryption</string>
+    <string name="dashpay_sign_purpose_decryption">Decryption</string>
+    <string name="dashpay_sign_purpose_transfer">Transfer of credits</string>
+    <string name="dashpay_sign_purpose_system">System</string>
+    <string name="dashpay_sign_purpose_voting">Voting</string>
+    <string name="dashpay_sign_purpose_owner">Masternode owner</string>
+    <string name="dashpay_sign_level_master">Master</string>
+    <string name="dashpay_sign_level_critical">Critical</string>
+    <string name="dashpay_sign_level_high">High</string>
+    <string name="dashpay_sign_level_medium">Medium</string>
+
+    <string name="dashpay_sign_fields_title">Decoded fields</string>
+    <string name="dashpay_sign_fields_message">The exact content of the request, as your wallet reads it.</string>
+    <string name="dashpay_sign_read_request">Scroll down to see all of it before you approve.</string>
+
+    <!-- Warnings -->
+    <string name="dashpay_sign_risk_critical">Critical risk</string>
+    <string name="dashpay_sign_risk_high">High risk</string>
+    <string name="dashpay_sign_risk_pin">Approving this always needs your PIN.</string>
+    <string name="dashpay_sign_master_title">This changes who controls your identity.</string>
+    <string name="dashpay_sign_master_message">Whoever holds a master key can take over your identity.</string>
+    <string name="dashpay_sign_risk_adds_master">It adds a master key. Whoever holds it can lock you out of your identity for good.</string>
+    <string name="dashpay_sign_risk_adds_unlimited">It adds a key with no limits. Whoever holds it can spend your identity’s credits or tokens and act as you.</string>
+    <string name="dashpay_sign_risk_disables_master">It turns off a master key. Without another one that you hold, nobody can change your identity’s keys again.</string>
+    <string name="dashpay_sign_risk_shield">It moves credits to a shielded address that the wallet cannot see. If the address is not yours, you cannot get them back.</string>
+    <string name="dashpay_sign_risk_gives_away">It gives away something you own, such as a username. You cannot take it back.</string>
+    <string name="dashpay_sign_risk_for_sale">It puts something you own up for sale, such as a username. Anyone can buy it at this price.</string>
+    <string name="dashpay_sign_risk_token">It uses your rights over a token, such as to create, destroy, freeze or price it. This can affect everyone who holds the token.</string>
+    <string name="dashpay_sign_risk_contract">It changes a data contract. Every app that uses the contract is affected.</string>
+    <string name="dashpay_sign_risk_unknown">The wallet does not know what this action can do. Read the decoded fields before you approve.</string>
+    <string name="dashpay_sign_fee_title">The app raised the network fee</string>
+    <string name="dashpay_sign_fee_message">You pay %1$d%% more than the usual processing fee.</string>
+
+    <!-- Who asks, who signs -->
+    <string name="dashpay_sign_sender_title">Who is asking</string>
+    <string name="dashpay_sign_sender_message">This is what the request says. The wallet cannot check it.</string>
+    <string name="dashpay_sign_claimed_app">App ID, as the request claims</string>
+    <string name="dashpay_sign_returns_to">Return link</string>
+    <string name="dashpay_sign_came_as">Received as</string>
+    <string name="dashpay_sign_came_as_link">A link</string>
+    <string name="dashpay_sign_came_as_scan">A scanned or pasted code</string>
+    <string name="dashpay_sign_acts_on">Data contracts it acts on</string>
+    <string name="dashpay_sign_signs_as">Signs as</string>
+    <string name="dashpay_sign_key">Signing key</string>
+    <string name="dashpay_sign_fee_estimate">Estimated fee</string>
+    <string name="dashpay_sign_valid_until">Request expires</string>
+    <plurals name="dashpay_sign_valid_for">
+        <item quantity="one">Valid for %1$d more minute</item>
+        <item quantity="other">Valid for %1$d more minutes</item>
+    </plurals>
+
+    <!-- Top-up -->
+    <string name="dashpay_sign_shortfall">Your identity needs %1$s DASH more</string>
+    <string name="dashpay_sign_top_up_message">The wallet tops it up first, then signs the request. One approval covers both. It adds %1$s DASH.</string>
+    <string name="dashpay_sign_pay_from">Pay from</string>
+    <string name="dashpay_sign_available">%1$s DASH available</string>
+    <string name="dashpay_sign_no_source">Your identity’s balance cannot pay for this request, and none of your balances can pay the whole top-up.</string>
+    <string name="dashpay_sign_top_up_send">Top up and send again</string>
+    <string name="dashpay_sign_top_up_may_repeat">An earlier top-up may still arrive. Check your balances before you approve another one.</string>
+    <string name="dashpay_sign_topping_up">Topping up your identity first. This can take a minute.</string>
+    <string name="dashpay_sign_top_up_not_sent">The top-up did not go through, so nothing was spent or signed. Try again or pay from another balance.</string>
+    <string name="dashpay_sign_topped_up">The top-up went through, and its credits stay on your identity.</string>
+
+    <!-- Progress and results -->
+    <string name="dashpay_sign_signing">Signing…</string>
+    <string name="dashpay_sign_sending">Waiting for Dash Platform…</string>
+    <string name="dashpay_sign_sending_message">This usually takes a few seconds, sometimes about a minute. You can close this. Open the request again to see the result.</string>
+    <string name="dashpay_sign_confirmed_title">Done</string>
+    <string name="dashpay_sign_confirmed_message">The request was signed and confirmed on Dash Platform.</string>
+    <string name="dashpay_sign_already_done_title">Already done</string>
+    <string name="dashpay_sign_already_done_message">You approved this request before, and it was confirmed on Dash Platform. Nothing was signed again.</string>
+    <string name="dashpay_sign_pending_title">Waiting for Dash Platform</string>
+    <string name="dashpay_sign_pending_message">The request was signed and sent, but the wallet does not know the result yet. It may still go through. Checking again never does it twice.</string>
+    <string name="dashpay_sign_check_again">Check again</string>
+    <string name="dashpay_sign_not_sent_title">Not sent yet</string>
+    <string name="dashpay_sign_not_sent_message">You approved this request, but it did not reach Dash Platform. Nothing was done, and it is safe to try again.</string>
+    <string name="dashpay_sign_try_again">Try again</string>
+    <string name="dashpay_sign_stale_title">This request is out of date</string>
+    <string name="dashpay_sign_stale_message">Something else changed your identity in the meantime. Go back to the app and try again.</string>
+    <string name="dashpay_sign_credits_title">Identity balance too low</string>
+    <string name="dashpay_sign_credits_message">Your identity’s balance cannot pay for this request. Nothing was done.</string>
+    <string name="dashpay_sign_top_up_unknown_title">The top-up has not arrived yet</string>
+    <string name="dashpay_sign_top_up_unknown_message">A top-up for this request may still arrive, and nothing was signed. Check your balances before you approve another one.</string>
+    <string name="dashpay_sign_rejected_title">Dash Platform refused this request</string>
+    <string name="dashpay_sign_rejected_message">Nothing was done. If the app cannot fix it, this is the reason to give its support.\n\n%1$s</string>
+    <string name="dashpay_sign_refused_title">This request cannot be signed</string>
+    <string name="dashpay_sign_expired_message">This request has expired. Go back to the app and try again.</string>
+    <string name="dashpay_sign_clock_message">This request is valid for longer than the wallet allows. Check this device’s date and time, then ask the app for a new one.</string>
+    <string name="dashpay_sign_network_message">This request is for %1$s, but your wallet is on %2$s.</string>
+    <string name="dashpay_sign_mainnet">Mainnet</string>
+    <string name="dashpay_sign_testnet">Testnet</string>
+    <string name="dashpay_sign_devnet">Devnet</string>
+    <string name="dashpay_sign_invalid_message">The wallet cannot read this request. Ask the app for a new one. If that does not help, update the wallet.</string>
+    <string name="dashpay_sign_unsupported_message">This wallet cannot sign this kind of request. A newer version of the wallet may be able to.</string>
+    <string name="dashpay_sign_no_key_message">This wallet holds no key of your identity that may sign this request.</string>
+    <string name="dashpay_sign_signing_failed_message">The wallet could not sign this request. Try again.</string>
+    <string name="dashpay_sign_unavailable_title">Could not check this request</string>
+    <string name="dashpay_sign_unavailable_message">The wallet could not reach Dash Platform to check this request. Try again.</string>
+    <string name="dashpay_sign_records_message">This wallet may have signed this request before and cannot read what came of it. Check in the app whether it went through.</string>
+
+    <!-- Another identity -->
+    <string name="dashpay_sign_identity_title">This request is for another identity</string>
+    <string name="dashpay_sign_identity_message">%1$s requested a signature from %2$s, but this wallet uses %3$s. Sign in to %1$s as %3$s and try again.</string>
+    <string name="dashpay_sign_identity_scanned_message">The app requested a signature from %1$s, but this wallet uses %2$s. Sign in to the app as %2$s and try again.</string>
+    <string name="dashpay_sign_other_identity_title">This request is for %1$s</string>
+    <string name="dashpay_sign_other_identity_message">Your wallet signs requests as another identity. Switch to %1$s to continue. Your wallet then signs requests as %1$s until you switch back.</string>
+    <string name="dashpay_sign_switch_to">Switch to %1$s</string>
+    <string name="dashpay_sign_not_held_title">This request is for the identity %1$s, which is not in this wallet.</string>
+    <string name="dashpay_sign_not_held_message">Open this request in the wallet that holds this identity.</string>
+    <string name="dashpay_sign_stay_in_wallet">Stay in wallet</string>
+    <string name="dashpay_sign_return_to">Return to %1$s</string>
+</resources>

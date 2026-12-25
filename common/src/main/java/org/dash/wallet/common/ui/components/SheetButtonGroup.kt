@@ -51,6 +51,7 @@ data class SheetButton(
  * @param horizontalPadding Horizontal padding for the button group
  * @param verticalPadding Vertical padding for the button group
  * @param spacing Space between buttons
+ * @param growsWithText Passed on to every [DashButton]
  */
 @Composable
 fun SheetButtonGroup(
@@ -60,7 +61,8 @@ fun SheetButtonGroup(
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 40.dp,
     verticalPadding: Dp = 20.dp,
-    spacing: Dp = 10.dp
+    spacing: Dp = 10.dp,
+    growsWithText: Boolean = false
 ) {
     when (orientation) {
         ButtonGroupOrientation.Vertical -> {
@@ -79,6 +81,7 @@ fun SheetButtonGroup(
                     size = Size.Large,
                     isEnabled = primaryButton.isEnabled,
                     isLoading = primaryButton.isLoading,
+                    growsWithText = growsWithText,
                     onClick = primaryButton.onClick
                 )
 
@@ -92,6 +95,7 @@ fun SheetButtonGroup(
                         size = Size.Large,
                         isEnabled = button.isEnabled,
                         isLoading = button.isLoading,
+                        growsWithText = growsWithText,
                         onClick = button.onClick
                     )
                 }
@@ -114,6 +118,7 @@ fun SheetButtonGroup(
                         size = Size.Large,
                         isEnabled = button.isEnabled,
                         isLoading = button.isLoading,
+                        growsWithText = growsWithText,
                         onClick = button.onClick,
                         modifier = Modifier.weight(1f)
                     )
@@ -128,6 +133,7 @@ fun SheetButtonGroup(
                     size = Size.Large,
                     isEnabled = primaryButton.isEnabled,
                     isLoading = primaryButton.isLoading,
+                    growsWithText = growsWithText,
                     onClick = primaryButton.onClick,
                     modifier = if (secondaryButton != null) Modifier.weight(1f) else Modifier.fillMaxWidth()
                 )

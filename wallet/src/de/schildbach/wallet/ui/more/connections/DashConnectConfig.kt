@@ -102,6 +102,8 @@ open class DashConnectConfig @Inject constructor(
          * only by [observeRetainedRecords], so a restore of the same seed still counts them.
          */
         private val PURCHASES = stringPreferencesKey("dash_st_purchases")
+        /** Identities whose keys a signed request changed, so what a grant recorded may no longer hold. */
+        private val CHANGED_IDENTITIES = stringPreferencesKey("identity_key_changes")
         private val DISMISSED_PROFILE_KEYS = stringPreferencesKey("dismissed_shared_profile_keys")
     }
 
@@ -133,6 +135,24 @@ open class DashConnectConfig @Inject constructor(
             connections.length() > 0
         )
     }
+
+    suspend fun recordKeyChange(identityId: String) {
+        configContext.dataStore.edit { preferences ->
+            val changes = decodeChanges(preferences[CHANGED_IDENTITIES])
+            preferences[CHANGED_IDENTITIES] =
+                JSONObject(changes + (identityId to (changes[identityId] ?: 0) + 1)).toString()
+        }
+    }
+
+    /**
+     * How often each identity's keys changed. The recorded grants of one that is listed have to be checked
+     * against Platform before they are shown as active, and again after every further change.
+     */
+    fun observeChangedIdentities(): Flow<Map<String, Int>> =
+        configContext.dataStore.data.map { decodeChanges(it[CHANGED_IDENTITIES]) }
+
+    private fun decodeChanges(raw: String?): Map<String, Int> =
+        JSONObject(raw ?: "{}").let { changes -> changes.keys().asSequence().associateWith(changes::getInt) }
 
     fun observeGrants(): Flow<List<JSONObject>> = configContext.dataStore.data.map { preferences ->
         decodeGrants(preferences[GRANTS])

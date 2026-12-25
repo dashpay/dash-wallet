@@ -25,6 +25,7 @@ import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.hasInitializedIdentityScope
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.more.connections.protocol.DashKeyRequest
+import de.schildbach.wallet.ui.more.connections.protocol.withCallbackStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -125,6 +126,9 @@ class ConnectionsViewModel @Inject constructor(
         /** A `dash-key:` or `dash-st:` code: refused by its scheme alone, for a scan and a link alike. */
         object LegacyCodeRefused : ScanOutcome()
 
+        /** A `dashpay://` link this version does not know: the user is asked to update the app. */
+        object NeedsNewerWallet : ScanOutcome()
+
         data class IdentityMismatch(
             val requestedIdentityId: String,
             val walletIdentityId: String,
@@ -213,6 +217,8 @@ class ConnectionsViewModel @Inject constructor(
         refreshConnections()
     }
 
+    override fun onCleared() = ConnectRequestGate.close(this)
+
     fun retryConnections() {
         if (_uiState.value.featureUnavailable || identityRetryJob?.isActive == true) return
         val initialized = identityRepository.initializationResult.value
@@ -294,12 +300,21 @@ class ConnectionsViewModel @Inject constructor(
     fun onUrlOpened(uri: String) = prepareRequest(uri, openedFromUrl = true)
 
     private fun prepareRequest(qrContent: String, openedFromUrl: Boolean) {
-        // Before any parse, username or busy check: these codes are never answered (iOS ADR-0080).
+        // Before any parse, username or busy check: these codes are never answered (iOS ADR-0080), and
+        // neither is a link only a newer version knows.
         if (DashConnectUri.isLegacyUri(qrContent.trim())) {
             _scanOutcome.value = ScanOutcome.LegacyCodeRefused
             return
         }
-        if (operationInProgress || pendingLoginRequest != null) return
+        if (DashConnectUri.needsNewerWallet(qrContent.trim())) {
+            _scanOutcome.value = ScanOutcome.NeedsNewerWallet
+            return
+        }
+        if (operationInProgress || pendingLoginRequest != null) {
+            ConnectRequestGate.refuse()
+            return
+        }
+        if (!ConnectRequestGate.openIfAdmitted(this)) return
         operationInProgress = true
         _uiState.update { it.copy(isLoading = true, error = null) }
         viewModelScope.launch {
@@ -355,6 +370,7 @@ class ConnectionsViewModel @Inject constructor(
                 _uiState.update { it.copy(error = ex.message) }
             } finally {
                 operationInProgress = false
+                if (_uiState.value.pendingRequest == null) ConnectRequestGate.close(this@ConnectionsViewModel)
                 _uiState.update { it.copy(isLoading = false) }
             }
         }
@@ -478,6 +494,7 @@ class ConnectionsViewModel @Inject constructor(
                 pendingOpenedFromUrl = false
                 pendingApprovalFailed = false
                 _uiState.update { it.copy(pendingRequest = null, requiresRevocation = false) }
+                ConnectRequestGate.close(this@ConnectionsViewModel)
                 _approveResult.value = ApproveResult.Success(connection)
                 offerCallback(request, "ok", openedFromUrl)
             } catch (ex: Exception) {
@@ -546,6 +563,7 @@ class ConnectionsViewModel @Inject constructor(
         pendingApprovalFailed = false
         pendingApprovalRefreshFailed = false
         _uiState.update { it.copy(pendingRequest = null, requiresRevocation = false) }
+        ConnectRequestGate.close(this)
         _approveResult.value = ApproveResult.Idle
     }
 
@@ -561,12 +579,7 @@ class ConnectionsViewModel @Inject constructor(
     private fun offerCallback(request: DashKeyRequest, status: String, openedFromUrl: Boolean) {
         if (!openedFromUrl) return
         request.appConnect?.callback?.let {
-            val uri = android.net.Uri.parse(it.toASCIIString())
-            val builder = uri.buildUpon().clearQuery()
-            uri.queryParameterNames.filter { name -> name != "ac" }.forEach { name ->
-                uri.getQueryParameters(name).forEach { value -> builder.appendQueryParameter(name, value) }
-            }
-            _callbackOffer.value = builder.appendQueryParameter("ac", status).build().toString()
+            _callbackOffer.value = withCallbackStatus(it.toASCIIString(), status)
         }
     }
 

@@ -40,6 +40,7 @@ import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import org.dash.wallet.common.payments.parsers.PaymentIntentParserException
 import de.schildbach.wallet.ui.send.SendCoinsActivity
 import de.schildbach.wallet_test.R
@@ -166,7 +167,9 @@ class PaymentsPayFragment : Fragment(R.layout.fragment_payments_pay), OnContactI
             // DashConnect QR, handled by the Connections screen. Where the feature is off
             // these URIs fall through to the normal unrecognised-QR error rather than opening a
             // screen that only reports the feature is unavailable.
-            safeNavigate(PaymentsFragmentDirections.paymentsToConnections(input))
+            if (!findNavController().openSignRequest(input)) {
+                safeNavigate(PaymentsFragmentDirections.paymentsToConnections(input))
+            }
             return
         }
         lifecycleScope.launch {
