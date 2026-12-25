@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
@@ -39,6 +41,7 @@ import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.days
@@ -68,11 +71,17 @@ class CardsRelayRefundChecker @Inject constructor(
         internal val SAVE_RETRY_PERIOD = 1.minutes
     }
 
-    private enum class Result { DONE, REFUND_TO_COME, NOT_SAVED }
-
     /** Orders with nothing left to ask, by the transaction that paid them. */
     private val done = ConcurrentHashMap.newKeySet<TxId>()
+
+    /** Refunds that could not be saved, by payment: saved later without asking again, however old the order is. */
+    private val unsaved = ConcurrentHashMap<TxId, TxId>()
     private val saveFailed = Channel<Unit>(Channel.CONFLATED)
+
+    // The open details and the check can ask for the same order at once. The answer to the later question wins
+    private val recording = Mutex()
+    private val questions = AtomicLong()
+    private val lastRecorded = HashMap<TxId, Long>()
     private var job: Job? = null
     private val repository get() = lazyRepository.get()
 
@@ -93,27 +102,70 @@ class CardsRelayRefundChecker @Inject constructor(
                     // a wallet reset clears the recorded refunds with the orders
                     done.retainAll(orders.mapTo(HashSet()) { it.txId })
                     while (true) {
-                        val period = if (checkOrders(orders)) CHECK_PERIOD else SAVE_RETRY_PERIOD
+                        saveUnsaved()
+                        checkOrders(orders)
+                        val period = if (unsaved.isEmpty()) CHECK_PERIOD else SAVE_RETRY_PERIOD
                         withTimeoutOrNull(period) { saveFailed.receive() }
                     }
                 }
         }
     }
 
-    /** Keeps the refund [order] names, as the open details of the order do. One that can't be saved is retried. */
-    suspend fun record(txId: TxId, order: GiftCardInfo) {
-        if (save(txId, order) == Result.NOT_SAVED) saveFailed.trySend(Unit)
+    /** Take it before asking CardsRelay for an order, for [record]. */
+    fun nextQuestion(): Long = questions.incrementAndGet()
+
+    /**
+     * Keeps the refund [order] names, CardsRelay's answer to [question] about the order paid by [txId]. One
+     * that can't be saved is retried.
+     */
+    suspend fun record(txId: TxId, order: GiftCardInfo, question: Long) {
+        val failed = recording.withLock {
+            if (question < (lastRecorded[txId] ?: 0L)) {
+                // asked before the answer already recorded: neither is known to be the newer, so ask again
+                done.remove(txId)
+                return
+            }
+            lastRecorded[txId] = question
+            val refundTxId = order.namedRefund()
+            if (refundTxId != null) {
+                !save(txId, refundTxId)
+            } else {
+                if (order.canStillBeRefunded()) done.remove(txId) else done.add(txId)
+                false
+            }
+        }
+        if (failed) saveFailed.trySend(Unit)
     }
 
-    /** @return false when a refund could not be saved */
-    private suspend fun checkOrders(orders: List<PaidGiftCardOrder>): Boolean {
+    /** @return whether it was saved; if not, it is kept in [unsaved] */
+    private suspend fun save(txId: TxId, refundTxId: TxId): Boolean = try {
+        giftCardDao.recordRefund(txId, refundTxId)
+        unsaved.remove(txId)
+        done.add(txId)
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("could not record the refund of the order paid by {}", txId, e)
+        unsaved[txId] = refundTxId
+        // nothing to ask: the refund is known
+        done.add(txId)
+        false
+    }
+
+    private suspend fun saveUnsaved() {
+        for (txId in unsaved.keys.toList()) {
+            recording.withLock { unsaved[txId]?.let { save(txId, it) } }
+        }
+    }
+
+    private suspend fun checkOrders(orders: List<PaidGiftCardOrder>) {
         val open = orders.filter { it.txId !in done }
-        var saved = true
         try {
-            if (open.isEmpty() || !repository.isUserSignedIn()) return true
+            if (open.isEmpty() || !repository.isUserSignedIn()) return
             for (order in open) {
-                val answer = lookUp(order) ?: continue
-                saved = save(order.txId, answer) != Result.NOT_SAVED && saved
+                val question = nextQuestion()
+                lookUp(order)?.let { record(order.txId, it, question) }
             }
         } catch (e: CancellationException) {
             throw e
@@ -121,7 +173,6 @@ class CardsRelayRefundChecker @Inject constructor(
             // no connection, a session that ended, too many requests: the next check asks again
             log.warn("CardsRelay refund check stopped: {}", e.message)
         }
-        return saved
     }
 
     /**
@@ -143,25 +194,6 @@ class CardsRelayRefundChecker @Inject constructor(
     } catch (e: Exception) {
         log.warn("CardsRelay's answer for the order paid by {} could not be read", order.txId, e)
         null
-    }
-
-    private suspend fun save(txId: TxId, order: GiftCardInfo): Result {
-        val refundTxId = order.namedRefund()
-        val result = when {
-            refundTxId != null -> try {
-                giftCardDao.recordRefund(txId, refundTxId)
-                Result.DONE
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log.warn("could not record the refund of the order paid by {}", txId, e)
-                Result.NOT_SAVED
-            }
-            order.canStillBeRefunded() -> Result.REFUND_TO_COME
-            else -> Result.DONE
-        }
-        if (result == Result.DONE) done.add(txId) else done.remove(txId)
-        return result
     }
 
     /** For an order that names no refund yet. */

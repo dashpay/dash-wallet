@@ -93,6 +93,8 @@ class TokenAuthenticator(
      *   [retryUnconfirmedRefresh], a failure that may have spent the token is retried once first.
      */
     suspend fun refreshAccessToken(staleAccessToken: String? = null): String? = tokenMutex.withLock {
+        // read first: tokens that arrive after this session ended (a wallet reset) must not bring it back
+        val session = config.session
         val currentAccessToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)
 
         if (staleAccessToken != null && !currentAccessToken.isNullOrBlank() && currentAccessToken != staleAccessToken) {
@@ -119,7 +121,10 @@ class TokenAuthenticator(
                 val accessToken = tokenResponse?.accessToken?.takeIf { it.isNotBlank() }
                     ?: return@withContext null
 
-                config.saveTokenState(accessToken, tokenResponse.refreshToken)
+                if (!config.saveTokenState(accessToken, tokenResponse.refreshToken, ofSession = session)) {
+                    log.info("the session ended during its token refresh: tokens dropped")
+                    return@withContext null
+                }
                 accessToken
             }
         } catch (e: Exception) {
@@ -128,7 +133,7 @@ class TokenAuthenticator(
             // passthrough surfaces as an HttpException; any other failure is treated as
             // transient and the tokens are kept so the user stays signed in.
             if (e.isRefreshTokenRejected()) {
-                config.clearTokenState()
+                config.clearTokenState(ofSession = session)
             }
             null
         }

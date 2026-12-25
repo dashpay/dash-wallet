@@ -114,6 +114,28 @@ class CardsRelayTokenRefreshTest {
     private suspend fun storedRefreshToken() = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN)
 
     @Test
+    fun `tokens that arrive after a wallet reset are dropped`() = runTest {
+        val api = ScriptedTokenApi(fresh, duringFirstCall = { config.clearAll() })
+        assertNull(authenticator(api).refreshAccessToken())
+        assertNull(storedRefreshToken())
+        assertNull(config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN))
+    }
+
+    @Test
+    fun `the refresh of an ended session leaves the next sign-in alone`() = runTest {
+        val rejected = HttpException(Response.error<Unit>(401, "".toResponseBody()))
+        for (outcome in listOf(fresh, rejected)) {
+            config.saveTokenState("old-access", "old-refresh")
+            val api = ScriptedTokenApi(outcome, duringFirstCall = {
+                config.clearAll()
+                config.saveTokenState("other-access", "other-refresh")
+            })
+            assertNull(authenticator(api).refreshAccessToken())
+            assertEquals("other-refresh", storedRefreshToken())
+        }
+    }
+
+    @Test
     fun `the retry resends the token of the failed attempt, not a newer one`() = runTest {
         val api = ScriptedTokenApi(
             cardsRelay(503),

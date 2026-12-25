@@ -21,6 +21,8 @@ import android.content.Context
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.BaseConfig
@@ -58,24 +60,58 @@ open class CTXSpendConfig protected constructor(
         val PREFS_LAST_PURCHASE_START = longPreferencesKey("last_purchase_start")
     }
 
+    // Serializes the token writes with what ends a session: a write that passed its check is done before the clear
+    private val sessionMutex = Mutex()
+
+    /** Identifies the signed-in session: another one after a sign-in, a sign-out or a wallet reset. */
+    @Volatile
+    var session: Int = 0
+        private set
+
+    /**
+     * Saves the tokens of a sign-in or, with [ofSession] (the [session] read before asking), of a refresh.
+     *
+     * @return false, with nothing saved, when [ofSession] has ended meanwhile: the tokens would sign the user,
+     *   or the wallet that replaced theirs, in to the old account
+     */
     suspend fun saveTokenState(
         accessToken: String,
         refreshToken: String? = null,
-        now: Long = System.currentTimeMillis()
-    ) = withContext(NonCancellable) {
-        setSecuredData(PREFS_KEY_ACCESS_TOKEN, accessToken)
-        set(PREFS_KEY_ACCESS_TOKEN_TIME, now)
+        now: Long = System.currentTimeMillis(),
+        ofSession: Int? = null
+    ): Boolean = withContext(NonCancellable) {
+        sessionMutex.withLock {
+            if (ofSession == null) {
+                session++
+            } else if (ofSession != session) {
+                return@withContext false
+            }
+            setSecuredData(PREFS_KEY_ACCESS_TOKEN, accessToken)
+            set(PREFS_KEY_ACCESS_TOKEN_TIME, now)
 
-        if (!refreshToken.isNullOrBlank()) {
-            setSecuredData(PREFS_KEY_REFRESH_TOKEN, refreshToken)
-            set(PREFS_KEY_REFRESH_TOKEN_TIME, now)
+            if (!refreshToken.isNullOrBlank()) {
+                setSecuredData(PREFS_KEY_REFRESH_TOKEN, refreshToken)
+                set(PREFS_KEY_REFRESH_TOKEN_TIME, now)
+            }
+            true
         }
     }
 
-    suspend fun clearTokenState() = withContext(NonCancellable) {
-        setSecuredData(PREFS_KEY_ACCESS_TOKEN, "")
-        setSecuredData(PREFS_KEY_REFRESH_TOKEN, "")
-        set(PREFS_KEY_ACCESS_TOKEN_TIME, 0L)
-        set(PREFS_KEY_REFRESH_TOKEN_TIME, 0L)
+    /** Signs out; with [ofSession], only if that session has not ended meanwhile. */
+    suspend fun clearTokenState(ofSession: Int? = null) = withContext(NonCancellable) {
+        sessionMutex.withLock {
+            if (ofSession != null && ofSession != session) return@withContext
+            session++
+            setSecuredData(PREFS_KEY_ACCESS_TOKEN, "")
+            setSecuredData(PREFS_KEY_REFRESH_TOKEN, "")
+            set(PREFS_KEY_ACCESS_TOKEN_TIME, 0L)
+            set(PREFS_KEY_REFRESH_TOKEN_TIME, 0L)
+        }
+    }
+
+    /** Also what a wallet reset calls. */
+    override suspend fun clearAll() = sessionMutex.withLock {
+        session++
+        super.clearAll()
     }
 }

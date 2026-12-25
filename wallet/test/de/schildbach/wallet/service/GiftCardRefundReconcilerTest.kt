@@ -77,6 +77,9 @@ class GiftCardRefundReconcilerTest {
 
     private suspend fun order() {
         db.giftCardDao().insertGiftCard(GiftCard(payment, merchantName = "Acme", price = 25.0))
+        db.transactionMetadataDao().insert(
+            TransactionMetadata(payment, 1L, Coin.COIN, TransactionCategory.Sent, service = ServiceName.CardsRelay)
+        )
         row(payment, -10_000_000L, "Gift card")
     }
 
@@ -163,7 +166,10 @@ class GiftCardRefundReconcilerTest {
     }
 
     @Test
-    fun `a refund of an order the wallet no longer has is not recorded`() = runBlocking {
+    fun `a refund named after a wallet reset is not recorded`() = runBlocking {
+        order()
+        // the reset keeps the gift cards
+        db.transactionMetadataDao().clear()
         db.giftCardDao().recordRefund(payment, incoming)
         assertTrue(db.giftCardDao().getRefunds().isEmpty())
     }

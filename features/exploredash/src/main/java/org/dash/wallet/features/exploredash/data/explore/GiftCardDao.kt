@@ -80,13 +80,17 @@ interface GiftCardDao {
     )
     fun observePaidOrders(service: String, since: Long): Flow<List<PaidGiftCardOrder>>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM transaction_metadata WHERE txId = :txId)")
+    suspend fun hasMetadata(txId: TxId): Boolean
+
     /**
-     * Records the refund the provider names, over another it named before. Not for an order the wallet no
-     * longer has: an answer can arrive after a wallet reset.
+     * Records the refund the provider names, over another it named before. Not for a payment the wallet no
+     * longer has, as an answer can arrive after a wallet reset. The reset clears the metadata of the payments
+     * before the refunds, and keeps the gift cards.
      */
     @Transaction
     suspend fun recordRefund(paymentTxId: TxId, refundTxId: TxId) {
-        if (getCardCountForTransaction(paymentTxId.bytes) == 0) return
+        if (!hasMetadata(paymentTxId)) return
         if (insertRefund(GiftCardRefund(paymentTxId, refundTxId)) == -1L) updateRefund(paymentTxId, refundTxId)
     }
 

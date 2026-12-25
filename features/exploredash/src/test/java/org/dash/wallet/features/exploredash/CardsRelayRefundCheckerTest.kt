@@ -21,6 +21,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
@@ -108,22 +109,67 @@ class CardsRelayRefundCheckerTest {
         checker.start()
         runCurrent()
 
-        checker.record(payment, refunded())
+        checker.record(payment, refunded(), checker.nextQuestion())
         runCurrent()
         coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
     }
 
     @Test
-    fun aRefundTheCheckCouldNotSave_isRetriedSoon() = runTest {
-        answer(refunded())
+    fun aRefundOfAnOlderOrder_isRetriedToo_withoutAsking() = runTest {
+        orders.value = emptyList()
+        coEvery { repository.isUserSignedIn() } returns false
         coEvery { dao.recordRefund(any(), any()) } throws IllegalStateException("database locked") andThen Unit
+        val checker = checker()
+        checker.start()
+        runCurrent()
+
+        checker.record(payment, refunded(), checker.nextQuestion())
+        runCurrent()
+        coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
+        coVerify(exactly = 0) { repository.getGiftCard(any()) }
+    }
+
+    @Test
+    fun anAnswerOvertakenByALaterOne_doesNotReplaceItsRefund_andTheOrderIsAskedForAgain() = runTest {
+        val corrected = TxId.wrap("b2".repeat(32))
+        val slow = CompletableDeferred<Unit>()
+        var asked = 0
+        coEvery { repository.getGiftCard("order-1") } coAnswers {
+            if (++asked == 1) {
+                slow.await()
+                listOf(refunded())
+            } else {
+                listOf(refunded().copy(refundTxId = "$corrected"))
+            }
+        }
+        val checker = checker()
+        checker.start()
+        runCurrent()
+
+        checker.record(payment, refunded().copy(refundTxId = "$corrected"), checker.nextQuestion())
+        slow.complete(Unit)
+        runCurrent()
+        coVerify(exactly = 0) { dao.recordRefund(payment, refund) }
+
+        nextCheck()
+        coVerify(exactly = 2) { dao.recordRefund(payment, corrected) }
+    }
+
+    @Test
+    fun aRefundTheCheckCouldNotSave_isRetriedAtOnce_thenSoon() = runTest {
+        val locked = IllegalStateException("database locked")
+        answer(refunded())
+        coEvery { dao.recordRefund(any(), any()) } throws locked andThenThrows locked andThen Unit
         checker().start()
         runCurrent()
-        coVerify(exactly = 1) { dao.recordRefund(payment, refund) }
+        coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
 
         advanceTimeBy(CardsRelayRefundChecker.SAVE_RETRY_PERIOD)
         runCurrent()
-        coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
+        coVerify(exactly = 3) { dao.recordRefund(payment, refund) }
+
+        nextCheck()
+        coVerify(exactly = 3) { dao.recordRefund(payment, refund) }
     }
 
     @Test
