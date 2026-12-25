@@ -28,11 +28,9 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.money.Dash
 import org.junit.Assert.assertEquals
@@ -225,14 +223,14 @@ class SignTopUpTest {
     @Test
     fun `a top-up is marked before it is sent, and never sent without the mark`() = runTest {
         sending(ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS)) {
-            assertEquals("the wallet can be closed from here on", needed, awaited.credits[OWNER])
+            assertEquals("it can be closed from here on", listOf(OWNER to needed), awaited.marks.values.toList())
         }
         assertEquals(TopUpResult.NOT_SENT, pay())
-        assertTrue(awaited.credits.isEmpty())
+        assertTrue(awaited.marks.isEmpty())
 
         sending(ExternalSendResult.Sent(null)) { wallet.balance = needed }
         assertEquals(TopUpResult.ARRIVED, pay())
-        assertTrue(awaited.credits.isEmpty())
+        assertTrue(awaited.marks.isEmpty())
 
         wallet.balance = balance
         awaited.error = java.io.IOException("disk full")
@@ -251,34 +249,39 @@ class SignTopUpTest {
         sending(ExternalSendResult.Sent(null))
         try {
             pay {
-                assertEquals(needed, awaited.credits[OWNER])
+                assertEquals(listOf(OWNER to needed), awaited.marks.values.toList())
                 throw IllegalStateException("expired")
             }
             fail("must not be paid")
         } catch (e: IllegalStateException) {
-            assertTrue(awaited.credits.isEmpty())
+            assertTrue(awaited.marks.isEmpty())
         }
         coVerify(exactly = 0) { sends.send(any(), any(), any(), any(), any()) }
     }
 
     @Test
-    fun `a second top-up meanwhile is not sent and leaves the mark of the first`() = runTest {
-        val sent = CompletableDeferred<ExternalSendResult>()
-        coEvery { sends.send(any(), any(), any(), any(), any()) } coAnswers { sent.await() }
-        val first = async { pay() }
-        runCurrent()
+    fun `a refused top-up takes back its own mark only, whatever another one did meanwhile`() = runTest {
+        sending(ExternalSendResult.NotSent(NotSentReason.IN_PROGRESS)) {
+            runBlocking { awaited.await("another", OWNER, needed) }
+        }
         assertEquals(TopUpResult.NOT_SENT, pay())
-        assertEquals(needed, awaited.credits[OWNER])
-        sent.complete(ExternalSendResult.Sent(null))
-        assertEquals(TopUpResult.UNKNOWN, first.await())
+        assertEquals(setOf("another"), awaited.marks.keys)
         assertTrue(topUp.offer(OWNER, cost, balance)!!.mayRepeat)
     }
 
     @Test
+    fun `a top-up that arrived leaves the mark of a smaller one that has not`() = runTest {
+        awaited.await("another", OWNER, needed - BigInteger.ONE)
+        sending(ExternalSendResult.Sent(null)) { wallet.balance = needed }
+        assertEquals(TopUpResult.ARRIVED, pay())
+        assertEquals(setOf("another"), awaited.marks.keys)
+    }
+
+    @Test
     fun `a top-up that has not arrived is marked, also when another one settled the mark meanwhile`() = runTest {
-        sending(ExternalSendResult.Sent(null)) { awaited.credits.clear() }
+        sending(ExternalSendResult.Sent(null)) { awaited.marks.clear() }
         assertEquals(TopUpResult.UNKNOWN, pay())
-        assertEquals(needed, awaited.credits[OWNER])
+        assertEquals(listOf(OWNER to needed), awaited.marks.values.toList())
     }
 
     @Test

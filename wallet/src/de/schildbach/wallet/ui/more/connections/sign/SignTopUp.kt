@@ -30,11 +30,11 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.money.Dash
 import org.slf4j.LoggerFactory
 import java.math.BigInteger
+import java.util.UUID
 import javax.inject.Inject
 
 /** What the identity lacks for a request, and which balances can pay it in. */
@@ -88,15 +88,21 @@ interface SignTopUp {
 }
 
 /**
- * Top-ups that were sent and not seen to arrive: the credits their identity holds once they have. Kept on
- * disk, because the wallet can be closed while one is on its way.
+ * Top-ups that were sent and not seen to arrive. Kept on disk, because the wallet can be closed while one is
+ * on its way. Each payment has its own mark, so that no payment can take away the mark of another one.
  */
 interface AwaitedTopUps {
-    /** Null also when the last one was sent more than a day ago: it does not arrive any more. */
-    suspend fun awaited(identityId: String): BigInteger?
+    /** False when the last one was sent more than a day ago: it does not arrive any more. */
+    suspend fun isAnyAwaited(identityId: String): Boolean
 
-    /** Null when nothing is awaited any more. */
-    suspend fun setAwaited(identityId: String, credits: BigInteger?)
+    /** [credits] is what the identity holds once [payment] has arrived. */
+    suspend fun await(payment: String, identityId: String, credits: BigInteger)
+
+    /** [payment] was not sent. */
+    suspend fun forget(payment: String)
+
+    /** The identity holds [balance], which settles every payment up to it. */
+    suspend fun settle(identityId: String, balance: BigInteger)
 }
 
 /** What Platform keeps of a top-up, and room for a fee above the estimate. */
@@ -131,18 +137,15 @@ class WalletSignTopUp @Inject constructor(
         const val BALANCE_TIMEOUT_MS = 5_000L
         const val ARRIVAL_POLLS = 20
         const val ARRIVAL_POLL_MS = 2_000L
-
-        /** Shared, because each sheet has its own instance. */
-        val sending = Mutex()
     }
 
     override suspend fun offer(identityId: String, cost: SignCost, balance: BigInteger): TopUpOffer? {
-        stopAwaiting(identityId, balance)
+        settle(identityId, balance)
         val (shortfall, amount) = topUpAmounts(cost, balance) ?: return null
         val sources = coroutineScope {
             SOURCES.map { async { sourceOrNull(it, amount) } }.awaitAll().filterNotNull()
         }
-        return TopUpOffer(shortfall, amount, sources, mayRepeat = awaitedTopUps.awaited(identityId) != null)
+        return TopUpOffer(shortfall, amount, sources, mayRepeat = awaitedTopUps.isAnyAwaited(identityId))
     }
 
     /** A balance or fee that is not known is not offered: the user could not count on it. */
@@ -165,34 +168,36 @@ class WalletSignTopUp @Inject constructor(
         needed: BigInteger,
         checkBeforePaying: suspend () -> Unit
     ): TopUpResult {
+        val payment = Payment(walletId, identityId, source, amount, needed)
         val before = wallet.balance(identityId)
         if (before != null && before >= needed) {
-            stopAwaiting(identityId, before)
+            settle(identityId, before)
             return TopUpResult.NOT_NEEDED
         }
-        var result = send(walletId, identityId, source, amount, needed, checkBeforePaying)
+        var result = send(payment, checkBeforePaying)
         if (result == ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)) {
             // An earlier top-up was finished instead of this one. Whether it is enough shows only once its
             // credits are there; until then another one could pay twice.
             val now = before?.let { awaitBalance(identityId) { it > before } }
             if (now == null) {
-                await(identityId, needed)
+                await(payment)
                 return TopUpResult.UNKNOWN
             }
             if (now >= needed) {
-                stopAwaiting(identityId, now)
+                settle(identityId, now)
                 return TopUpResult.NOT_NEEDED
             }
-            result = send(walletId, identityId, source, amount, needed, checkBeforePaying)
+            result = send(payment, checkBeforePaying)
         }
         log.info("dashpay sign: top-up from {} ended as {}", source, result.javaClass.simpleName)
         if (result is ExternalSendResult.NotSent) return TopUpResult.NOT_SENT
         val hasArrived = awaitBalance(identityId) { it >= needed } != null
         if (hasArrived) {
-            stopAwaiting(identityId, needed)
+            // Not every mark up to this balance: another payment can still be on its way.
+            forget(payment)
         } else {
-            // Again: the credits of another request can have settled the mark meanwhile.
-            bestEffort("mark a top-up") { await(identityId, needed) }
+            // Again: the credits of another request can have settled it meanwhile.
+            bestEffort("mark a top-up") { await(payment) }
         }
         if (source == SendBalance.PLATFORM && (hasArrived || result is ExternalSendResult.Sent)) {
             addToHistory(walletId, amount)
@@ -200,16 +205,22 @@ class WalletSignTopUp @Inject constructor(
         return if (hasArrived) TopUpResult.ARRIVED else TopUpResult.UNKNOWN
     }
 
-    private suspend fun await(identityId: String, credits: BigInteger) {
-        awaitedTopUps.setAwaited(identityId, maxOf(credits, awaitedTopUps.awaited(identityId) ?: credits))
+    private class Payment(
+        val walletId: String,
+        val identityId: String,
+        val source: SendBalance,
+        val amount: Dash,
+        val needed: BigInteger
+    ) {
+        val id = UUID.randomUUID().toString()
     }
 
+    private suspend fun await(payment: Payment) =
+        awaitedTopUps.await(payment.id, payment.identityId, payment.needed)
+
     /** [balance] is what the identity has now, at least. A mark that stays only warns once too often. */
-    private suspend fun stopAwaiting(identityId: String, balance: BigInteger) = bestEffort("settle a top-up") {
-        if (awaitedTopUps.awaited(identityId)?.let { it <= balance } == true) {
-            awaitedTopUps.setAwaited(identityId, null)
-        }
-    }
+    private suspend fun settle(identityId: String, balance: BigInteger) =
+        bestEffort("settle a top-up") { awaitedTopUps.settle(identityId, balance) }
 
     /** The money has moved already, so a row that cannot be written must not end the request. */
     private suspend fun addToHistory(walletId: String, amount: Dash) =
@@ -223,39 +234,28 @@ class WalletSignTopUp @Inject constructor(
         log.warn("dashpay sign: could not {}: {}", what, e.javaClass.simpleName)
     }
 
-    /**
-     * Marked before it is sent, so that a wallet closed meanwhile still knows of it. One at a time, because
-     * two requests of an identity share its mark; the service refuses a second send as well.
-     */
-    private suspend fun send(
-        walletId: String,
-        identityId: String,
-        source: SendBalance,
-        amount: Dash,
-        needed: BigInteger,
-        checkBeforePaying: suspend () -> Unit
-    ): ExternalSendResult {
-        if (!sending.tryLock()) return ExternalSendResult.NotSent(NotSentReason.IN_PROGRESS)
+    /** Marked before it is sent, so that a wallet closed meanwhile still knows of it. */
+    private suspend fun send(payment: Payment, checkBeforePaying: suspend () -> Unit): ExternalSendResult {
+        await(payment)
         try {
-            val earlier = awaitedTopUps.awaited(identityId)
-            await(identityId, needed)
-            try {
-                checkBeforePaying()
-            } catch (e: Exception) {
-                unmark(identityId, earlier)
-                throw e
-            }
-            val destination = SendDestination.Identity(identityId)
-            val result = sends.send(source, destination, amount, isMax = false, expectedWalletIdHex = walletId)
-            if (result is ExternalSendResult.NotSent) unmark(identityId, earlier)
-            return result
-        } finally {
-            sending.unlock()
+            checkBeforePaying()
+        } catch (e: Exception) {
+            forget(payment)
+            throw e
         }
+        val result = sends.send(
+            payment.source,
+            SendDestination.Identity(payment.identityId),
+            payment.amount,
+            isMax = false,
+            expectedWalletIdHex = payment.walletId
+        )
+        if (result is ExternalSendResult.NotSent) forget(payment)
+        return result
     }
 
-    private suspend fun unmark(identityId: String, earlier: BigInteger?) =
-        bestEffort("unmark a top-up") { awaitedTopUps.setAwaited(identityId, earlier) }
+    private suspend fun forget(payment: Payment) =
+        bestEffort("unmark a top-up") { awaitedTopUps.forget(payment.id) }
 
     /** The first balance that is [enough]. The node that answers can be a block behind the one that took the top-up. */
     private suspend fun awaitBalance(identityId: String, enough: (BigInteger) -> Boolean): BigInteger? {

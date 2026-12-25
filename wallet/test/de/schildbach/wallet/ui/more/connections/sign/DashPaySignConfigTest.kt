@@ -197,21 +197,26 @@ class DashPaySignConfigTest {
     }
 
     @Test
-    fun `awaited top-ups are kept per identity until settled or the wallet is reset`() = runBlocking {
+    fun `awaited top-ups are kept per payment until settled or the wallet is reset`() = runBlocking {
         val store = store()
         val credits = BigInteger.TWO.pow(64)
-        store.setAwaited(OWNER, credits)
-        store.setAwaited(OTHER_IDENTITY, BigInteger.ONE)
-        assertEquals(credits, store.awaited(OWNER))
+        store.await("a", OWNER, credits)
+        store.await("b", OWNER, BigInteger.ONE)
+        store.await("c", OTHER_IDENTITY, BigInteger.ONE)
+        store.forget("b")
+        assertTrue("the other payment is still on its way", store.isAnyAwaited(OWNER))
+        store.settle(OWNER, credits - BigInteger.ONE)
+        assertTrue(store.isAnyAwaited(OWNER))
+        store.settle(OWNER, credits)
+        assertFalse(store.isAnyAwaited(OWNER))
+        assertTrue(store.isAnyAwaited(OTHER_IDENTITY))
+
         val now = System.currentTimeMillis()
         store.clock = { now + 25 * 60 * 60 * 1000 }
-        assertNull("after a day it does not arrive any more", store.awaited(OWNER))
+        assertFalse("after a day it does not arrive any more", store.isAnyAwaited(OTHER_IDENTITY))
         store.clock = { now }
-        store.setAwaited(OWNER, null)
-        assertNull(store.awaited(OWNER))
-        assertEquals(BigInteger.ONE, store.awaited(OTHER_IDENTITY))
         store.onWalletWiped()
-        assertNull(store.awaited(OTHER_IDENTITY))
+        assertFalse(store.isAnyAwaited(OTHER_IDENTITY))
     }
 
     @Test

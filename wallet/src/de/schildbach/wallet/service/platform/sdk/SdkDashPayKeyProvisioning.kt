@@ -457,6 +457,9 @@ class SdkDashPayKeyProvisioning internal constructor(
     private val outcomes = HashMap<String, Memo>()
     private val inFlight = HashSet<String>()
 
+    /** How often [forget] was called for an identity. What was read before the last call is not remembered. */
+    private val keyChanges = HashMap<String, Int>()
+
     /**
      * Whether [identityId] (32 bytes) can act as a DashPay ECDH root.
      * Cheap: a per-process memo hit, otherwise ONE local SDK Room read (no
@@ -465,7 +468,8 @@ class SdkDashPayKeyProvisioning internal constructor(
      */
     suspend fun state(walletIdHex: String, identityId: ByteArray): DashPayKeyState {
         val key = identityKey(identityId)
-        when (lock.withLock { outcomes[key] }) {
+        val (memo, changes) = lock.withLock { outcomes[key] to keyChanges[key] }
+        when (memo) {
             is Memo.Satisfied -> return DashPayKeyState.PRESENT
             is Memo.Blocked -> return DashPayKeyState.UNKNOWN
             else -> Unit
@@ -478,7 +482,7 @@ class SdkDashPayKeyProvisioning internal constructor(
             return DashPayKeyState.UNKNOWN
         }
         if (classified == DashPayKeyState.PRESENT) {
-            lock.withLock { outcomes[key] = Memo.Satisfied }
+            lock.withLock { if (keyChanges[key] == changes) outcomes[key] = Memo.Satisfied }
         }
         return classified
     }
@@ -522,7 +526,7 @@ class SdkDashPayKeyProvisioning internal constructor(
             run = { addMissingKeys(identityId) },
             record = { key, result ->
                 // A failure that sent nothing is tried again on the next sync.
-                if (result !is SdkWriteResult.NotBroadcast) lock.withLock { completeKeys += key }
+                if (result !is SdkWriteResult.NotBroadcast) completeKeys += key
                 if (result is SdkWriteResult.Ambiguous) recordOutcome(key, result)
             }
         )
@@ -531,6 +535,7 @@ class SdkDashPayKeyProvisioning internal constructor(
     /** What is remembered about [identityId]'s keys no longer holds: something else changed them on Platform. */
     suspend fun forget(identityId: ByteArray) = lock.withLock {
         val key = identityKey(identityId)
+        keyChanges[key] = (keyChanges[key] ?: 0) + 1
         completeKeys -= key
         if (outcomes[key] is Memo.Satisfied) outcomes -= key
         Unit
@@ -600,17 +605,20 @@ class SdkDashPayKeyProvisioning internal constructor(
         return publicKey.contentEquals(expected)
     }
 
-    /** Runs [run] for [identityId] on the application scope, one run of any kind at a time for each identity. */
+    /**
+     * Runs [run] for [identityId] on the application scope, one run of any kind at a time for each identity.
+     * [record] is called under [lock], but not for a success whose keys were changed meanwhile.
+     */
     private suspend fun launchOnce(
         identityId: ByteArray,
         isDone: (key: String) -> Boolean,
         run: suspend () -> SdkWriteResult<Int>,
-        record: suspend (key: String, SdkWriteResult<Int>) -> Unit
+        record: (key: String, SdkWriteResult<Int>) -> Unit
     ): Boolean {
         val scope = executorScope ?: return false
         if (secretWriteFence.isRaised) return false
         val key = identityKey(identityId)
-        val start = lock.withLock { !isDone(key) && inFlight.add(key) }
+        val (start, changes) = lock.withLock { (!isDone(key) && inFlight.add(key)) to keyChanges[key] }
         if (!start) return false
         // LAZY + tracked before start: the run can never execute unfenced.
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -623,7 +631,9 @@ class SdkDashPayKeyProvisioning internal constructor(
                     // came before it — count it, never crash the app scope.
                     SdkWriteResult.NotBroadcast("provisioning run failed", t)
                 }
-                record(key, result)
+                lock.withLock {
+                    if (result !is SdkWriteResult.Broadcast || keyChanges[key] == changes) record(key, result)
+                }
             } finally {
                 // NonCancellable: a cancelled scope must still release the
                 // single-flight slot, or the identity is wedged for the process.
@@ -642,19 +652,17 @@ class SdkDashPayKeyProvisioning internal constructor(
         return true
     }
 
-    private suspend fun recordOutcome(key: String, result: SdkWriteResult<Int>) {
-        lock.withLock {
-            outcomes[key] = when (result) {
-                is SdkWriteResult.Broadcast -> Memo.Satisfied
-                is SdkWriteResult.Ambiguous ->
-                    Memo.Blocked("outcome unconfirmed — never re-submitted this process", mayHaveLanded = true)
-                is SdkWriteResult.NotBroadcast -> {
-                    val attempts = ((outcomes[key] as? Memo.Retryable)?.count ?: 0) + 1
-                    if (attempts >= MAX_ATTEMPTS) {
-                        Memo.Blocked("gave up after $attempts attempt(s): ${result.reason}")
-                    } else {
-                        Memo.Retryable(attempts)
-                    }
+    private fun recordOutcome(key: String, result: SdkWriteResult<Int>) {
+        outcomes[key] = when (result) {
+            is SdkWriteResult.Broadcast -> Memo.Satisfied
+            is SdkWriteResult.Ambiguous ->
+                Memo.Blocked("outcome unconfirmed — never re-submitted this process", mayHaveLanded = true)
+            is SdkWriteResult.NotBroadcast -> {
+                val attempts = ((outcomes[key] as? Memo.Retryable)?.count ?: 0) + 1
+                if (attempts >= MAX_ATTEMPTS) {
+                    Memo.Blocked("gave up after $attempts attempt(s): ${result.reason}")
+                } else {
+                    Memo.Retryable(attempts)
                 }
             }
         }

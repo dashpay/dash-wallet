@@ -199,6 +199,18 @@ class ConnectionExpiryTest {
         awaitStatus(ConnectionStatus.APPROVED) { connections.single().status }
     }
 
+    @Test fun `a signed request that shortens the expiry of the keys expires the connection`() = runTest {
+        records.value = listOf(recordedGrant(9_000))
+        platformKeys(key(1_000))
+        changes.value = mapOf(Base58.encode(id32(7)) to 1)
+        assertEquals(ConnectionStatus.EXPIRED, repository.observeConnections { 2_000L }.first().single().status)
+        platform.identityError = IllegalStateException("unavailable")
+        assertEquals(
+            "the saved expiry is all there is",
+            ConnectionStatus.ACTIVE, repository.observeConnections { 2_000L }.first().single().status
+        )
+    }
+
     @Test fun `a device clock ahead of Platform does not expire a key Platform still honours`() = runTest {
         records.value = listOf(recordedGrant(1_000))
         platformKeys(key(5_000))

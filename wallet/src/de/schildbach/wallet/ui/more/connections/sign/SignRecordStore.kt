@@ -131,7 +131,7 @@ class DashPaySignConfig @Inject constructor(
         const val PREFERENCES_NAME = "dashpay_sign"
         private val RECORDS = stringPreferencesKey("wallet_records")
         private val ACTIVE_SIGNERS = stringPreferencesKey("active_signers")
-        private val AWAITED_TOP_UPS = stringPreferencesKey("awaited_top_ups")
+        private val AWAITED_TOP_UPS = stringPreferencesKey("awaited_top_up_payments")
         private val OWN_WITHDRAWALS = stringPreferencesKey("own_withdrawal_payouts")
 
         /** Confirmed records only answer "already done", so the oldest can go. Others are never dropped. */
@@ -157,16 +157,30 @@ class DashPaySignConfig @Inject constructor(
 
     private val SignScope.key: String get() = "$chain/$walletId"
 
-    override suspend fun awaited(identityId: String): BigInteger? =
-        JSONObject(getPreservingErrors(AWAITED_TOP_UPS) ?: "{}").optJSONObject(identityId)
-            ?.takeIf { clock() - it.getLong("since") < MAX_AWAITED_MS }
-            ?.let { BigInteger(it.getString("credits")) }
+    override suspend fun isAnyAwaited(identityId: String): Boolean =
+        awaited(getPreservingErrors(AWAITED_TOP_UPS)).any { it.getString("identity") == identityId }
 
-    override suspend fun setAwaited(identityId: String, credits: BigInteger?) = editPreferences { preferences ->
-        val entry = credits?.let { JSONObject().put("credits", it.toString()).put("since", clock()) }
-        // A null entry removes the old one.
-        preferences[AWAITED_TOP_UPS] =
-            JSONObject(preferences[AWAITED_TOP_UPS] ?: "{}").put(identityId, entry).toString()
+    override suspend fun await(payment: String, identityId: String, credits: BigInteger) = editAwaited { all ->
+        val mark = JSONObject().put("payment", payment).put("identity", identityId)
+            .put("credits", credits.toString()).put("since", clock())
+        all.filterNot { it.getString("payment") == payment } + mark
+    }
+
+    override suspend fun forget(payment: String) = editAwaited { all ->
+        all.filterNot { it.getString("payment") == payment }
+    }
+
+    override suspend fun settle(identityId: String, balance: BigInteger) = editAwaited { all ->
+        all.filterNot { it.getString("identity") == identityId && BigInteger(it.getString("credits")) <= balance }
+    }
+
+    private suspend fun editAwaited(change: (List<JSONObject>) -> List<JSONObject>) = editPreferences { preferences ->
+        preferences[AWAITED_TOP_UPS] = JSONArray(change(awaited(preferences[AWAITED_TOP_UPS]))).toString()
+    }
+
+    private fun awaited(raw: String?): List<JSONObject> = JSONArray(raw ?: "[]").let { array ->
+        (0 until array.length()).map { array.getJSONObject(it) }
+            .filter { clock() - it.getLong("since") < MAX_AWAITED_MS }
     }
 
     override suspend fun add(withdrawal: OwnWithdrawal) = editPreferences { preferences ->

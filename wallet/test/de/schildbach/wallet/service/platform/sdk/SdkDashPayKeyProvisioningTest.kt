@@ -303,6 +303,32 @@ class SdkDashPayKeyProvisioningTest {
     }
 
     @Test
+    fun `keys that change during a run are looked at again`() = runTest {
+        val completeLayout =
+            legacyLayout + persisted(4, purpose = KeyPurpose.ENCRYPTION, securityLevel = SecurityLevel.MEDIUM)
+        val source = source(completeLayout)
+        val keys = SdkDashPayKeyProvisioning(source, backgroundScope)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        coEvery { source.identityKeySnapshot(identityId) } coAnswers {
+            keys.forget(identityId)
+            snapshot(completeLayout)
+        } andThen snapshot(completeLayout)
+        repeat(3) {
+            keys.requestAll()
+            runCurrent()
+        }
+        coVerify(exactly = 2) { source.refreshIdentity(any(), any()) }
+
+        coEvery { source.identityKeySnapshot(identityId) } coAnswers {
+            keys.forget(identityId)
+            snapshot(completeLayout)
+        } andThen snapshot(legacyLayout)
+        keys.forget(identityId)
+        assertEquals(DashPayKeyState.PRESENT, keys.state(walletIdHex, identityId))
+        assertEquals(DashPayKeyState.MISSING, keys.state(walletIdHex, identityId))
+    }
+
+    @Test
     fun `an update that may have landed stops both ways of adding keys`() = runTest {
         val source = source(legacyLayout)
         coEvery { source.addIdentityKeys(any(), any(), any()) } throws IllegalStateException("lost")

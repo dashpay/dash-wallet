@@ -96,8 +96,12 @@ class PlatformDashConnectRepository internal constructor(
                 val authenticationExpiries = savedExpiries(grants)
                 val verified = verifiedExpiries[app]
                 val isDisabled = keysChanged && verified != null && verified.isEmpty()
-                val active = !isDisabled && (authenticationExpiries.any { it > currentTime } ||
-                    (platform != null && verified.orEmpty().any { it > platform.time }))
+                // What Platform says of the keys counts for more than what was saved.
+                val active = if (platform != null && verified != null) {
+                    verified.any { it > platform.time }
+                } else {
+                    authenticationExpiries.any { it > currentTime }
+                }
                 val lastExpiry = authenticationExpiries.maxOrNull()
                 val updatedAt = if (!active && lastExpiry != null && lastExpiry <= currentTime) {
                     maxOf(latest.optLong("updatedAt"), lastExpiry)
@@ -110,10 +114,9 @@ class PlatformDashConnectRepository internal constructor(
                         active -> ConnectionStatus.ACTIVE
                         // Platform has none of the app's keys enabled, recorded or not.
                         isDisabled && isSettled(grants) -> ConnectionStatus.DISCONNECTED
+                        verified != null && isSettled(grants) -> ConnectionStatus.EXPIRED
                         // Unverified (Platform unreadable): neither live nor expired is established.
-                        expiredCandidate(grants) && verified == null -> ConnectionStatus.APPROVED
-                        expiredCandidate(grants) -> ConnectionStatus.EXPIRED
-                        // Revoked request keys do not prove that the app has no surviving access.
+                        // Revoked request keys do not prove that the app has no surviving access either.
                         grants.any { it.optString("state") != "disabled" || !it.optBoolean("permanentRevocationConfirmed") ||
                             !it.optBoolean("appRevocationConfirmed") } -> ConnectionStatus.APPROVED
                         else -> ConnectionStatus.DISCONNECTED
