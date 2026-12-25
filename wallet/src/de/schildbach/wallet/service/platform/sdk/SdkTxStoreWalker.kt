@@ -64,7 +64,12 @@ internal fun txoIsForeignSql(alias: String): String =
  * `transactions` row aliased `tx`: its `transaction_accounting` row's when it has one
  * (platform#7456), else the shared column, which holds whatever wallet wrote last. Chosen per
  * row, not per column: a NULL fee in the wallet's row means unknown and is never filled from
- * the shared fee. Needs [WALLET_ACCOUNTING_JOIN_SQL] in the same query.
+ * the shared fee. The fallback is right because this app keeps ONE wallet in the store, so
+ * the shared figures are that wallet's too. (A reset wallet's rows can stay behind for a
+ * while, but matter only for a transaction both wallets took part in.) Without it, history
+ * would lose its amounts from the upgrade until Rust's backfill ends, and for good where Rust
+ * cannot account a transaction.
+ * Needs [WALLET_ACCOUNTING_JOIN_SQL] in the same query.
  */
 internal fun walletFigureSql(column: String): String =
     "CASE WHEN acc.walletId IS NULL THEN tx.$column ELSE acc.$column END"
@@ -494,8 +499,12 @@ internal class SdkTxStoreWalker(
      *
      * [accountingCount]/[accountingMaxRowid] track this wallet's
      * `transaction_accounting` rows, which can land with no other change (Rust's
-     * backfill at the first load after the upgrade). A drain they trigger
-     * re-reads the recent tail; older rows are re-read by the periodic full walk.
+     * backfill at the first load after the upgrade). [accountingTailStamps] adds
+     * the SDK's in-place updates of the newest [FINGERPRINT_CONTEXT_TAIL] of them:
+     * the sum of `lastUpdated`, which every SDK write stamps, so no two changed
+     * figures can cancel out. The walker's own corrections leave that column alone,
+     * so they never trigger another drain. A drain only re-reads the recent tail;
+     * older rows are re-read by the periodic full walk.
      */
     internal data class Fingerprint(
         val txoCount: Long,
@@ -508,7 +517,8 @@ internal class SdkTxStoreWalker(
         val pendingCount: Long,
         val pendingMaxRowid: Long,
         val accountingCount: Long,
-        val accountingMaxRowid: Long
+        val accountingMaxRowid: Long,
+        val accountingTailStamps: Long
     )
 
     private var txoWatermark = 0L
@@ -528,11 +538,12 @@ internal class SdkTxStoreWalker(
     // ── Fingerprint ───────────────────────────────────────────────────
 
     /**
-     * Six queries, no row materialization: five index-only aggregates
+     * Seven queries, no row materialization: five index-only aggregates
      * (`index_txos_walletId`, `index_txos_spendingTxid`, the smallest
      * `transactions` index for COUNT, `index_pending_inputs_walletId` and
-     * the `transaction_accounting` primary key) plus one bounded scan of the newest [FINGERPRINT_CONTEXT_TAIL]
-     * `transactions` rows for the context sum.
+     * the `transaction_accounting` primary key) plus two bounded scans of the
+     * newest [FINGERPRINT_CONTEXT_TAIL] rows, of `transactions` for the context
+     * sum and of `transaction_accounting` for its write stamps.
      */
     internal fun fingerprint(): Fingerprint {
         val (txoCount, txoMaxRowid) = twoLongs(
@@ -560,9 +571,16 @@ internal class SdkTxStoreWalker(
             "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM transaction_accounting WHERE walletId = ?",
             arrayOf(walletId)
         )
+        // The wallet filter sits outside the LIMIT: inside, SQLite would read all of
+        // the wallet's rows through the primary key and sort them.
+        val accountingTailStamps = rawQuery(
+            "SELECT COALESCE(SUM(lastUpdated), 0) FROM (SELECT walletId, lastUpdated FROM " +
+                "transaction_accounting ORDER BY rowid DESC LIMIT $FINGERPRINT_CONTEXT_TAIL) WHERE walletId = ?",
+            arrayOf(walletId)
+        ) { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
         return Fingerprint(
             txoCount, txoMaxRowid, spendCount, spendMaxRowid, txCount, txMaxRowid, tailContextSum,
-            pendingCount, pendingMaxRowid, accountingCount, accountingMaxRowid
+            pendingCount, pendingMaxRowid, accountingCount, accountingMaxRowid, accountingTailStamps
         )
     }
 
@@ -1783,7 +1801,7 @@ internal class SdkTxStoreWalker(
         /** Recent-tail txids re-read per incremental pass (per side, funded + spenders). */
         const val RECENT_TAIL_ROWS = 256
 
-        /** Newest `transactions` rows covered by the fingerprint's context sum. */
+        /** Newest rows covered by each of the fingerprint's two tail sums. */
         const val FINGERPRINT_CONTEXT_TAIL = 512
 
         /** Suspension between pages — keeps a full walk from saturating a core. */

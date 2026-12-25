@@ -240,15 +240,15 @@ class SdkTxStoreWalkerTest {
         // First drain establishes the fingerprint (and emits the bounded tail).
         assertTrue(w.drainChanges { })
 
-        // UNCHANGED store: the drain must confirm and skip with the six
+        // UNCHANGED store: the drain must confirm and skip with the seven
         // fingerprint queries — no row queries, no pages, no records.
         queryLog.clear()
         var pages = 0
         val drained = w.drainChanges { pages++ }
         assertFalse(drained)
         assertEquals(0, pages)
-        assertEquals("expected exactly the 6 fingerprint queries", 6, queryLog.size)
-        assertTrue(queryLog.all { it.startsWith("SELECT COUNT(*)") || it.startsWith("SELECT COALESCE(SUM(context)") })
+        assertEquals("expected exactly the 7 fingerprint queries", 7, queryLog.size)
+        assertTrue(queryLog.all { it.startsWith("SELECT COUNT(*)") || it.startsWith("SELECT COALESCE(SUM(") })
     }
 
     // ── incremental drain: new rows + bounded tail, never the table ───
@@ -1323,6 +1323,78 @@ class SdkTxStoreWalkerTest {
         assertFalse(w.drainChanges { })
     }
 
+    private suspend fun upsertAccountingAsSdk(id: ByteArray, netAmount: Long, direction: Int, fee: Long?, at: Long) =
+        db.transactionDao().upsertAccounting(
+            listOf(
+                org.dashfoundation.dashsdk.persistence.entities.TransactionAccountingEntity(
+                    walletId = walletId, txid = id, netAmount = netAmount, direction = direction, fee = fee,
+                    lastUpdated = java.util.Date(at)
+                )
+            )
+        )
+
+    @Test
+    fun accounting_updatedInPlaceByTheSdk_isNoticedAndServed() = runBlocking {
+        seedWalletTxs(3)
+        // Two rows, so that figures which merely swap between them are covered too.
+        upsertAccountingAsSdk(txid(1), netAmount = 1_000, direction = 0, fee = null, at = 1_000)
+        upsertAccountingAsSdk(txid(2), netAmount = 2_000, direction = 0, fee = null, at = 1_000)
+        val w = walker()
+        w.primeWatermarks()
+        assertTrue(w.drainChanges { })
+        assertFalse("unchanged store", w.drainChanges { })
+
+        suspend fun drained(): Map<String, L1TxUiRecord> {
+            val out = HashMap<String, L1TxUiRecord>()
+            assertTrue("the update was missed", w.drainChanges { page -> page.forEach { out[it.txidHex] = it } })
+            assertFalse("one update, one drain", w.drainChanges { })
+            return out
+        }
+
+        upsertAccountingAsSdk(txid(1), netAmount = 2_000, direction = 0, fee = null, at = 2_000)
+        upsertAccountingAsSdk(txid(2), netAmount = 1_000, direction = 0, fee = null, at = 2_000)
+        drained().let {
+            assertEquals(2_000L, it[displayHex(1)]?.netAmountDuffs)
+            assertEquals(1_000L, it[displayHex(2)]?.netAmountDuffs)
+        }
+        // Direction alone, then fee alone.
+        upsertAccountingAsSdk(txid(1), netAmount = 2_000, direction = 1, fee = null, at = 3_000)
+        assertEquals(L1TxUiDirection.OUTGOING, drained()[displayHex(1)]?.direction)
+        upsertAccountingAsSdk(txid(1), netAmount = 2_000, direction = 1, fee = 226, at = 4_000)
+        assertEquals(226L, drained()[displayHex(1)]?.feeDuffs)
+    }
+
+    @Test
+    fun accounting_drainThatPersistsACorrection_settles() = runBlocking {
+        val ids = seedS22Shape()
+        upsertAccountingAsSdk(ids.drain, netAmount = 49_999_138, direction = 0, fee = null, at = 1_000)
+        val w = walker(payloadFacts = markerPayloadFacts)
+        w.primeWatermarks()
+
+        // The SDK writes the wrong shape again: each write costs one drain, which corrects it.
+        for (at in listOf(1_000L, 2_000L)) {
+            upsertAccountingAsSdk(ids.drain, netAmount = 49_999_138, direction = 0, fee = null, at = at)
+            queryLog.clear()
+            assertTrue(w.drainChanges { })
+            assertTrue(queryLog.any { it.startsWith("UPDATE transaction_accounting") })
+            assertEquals(Triple(1, -49_999_774L, 636L), accountingShape(ids.drain))
+            queryLog.clear()
+            assertFalse("our own write is not a change", w.drainChanges { })
+            assertTrue(queryLog.none { it.startsWith("UPDATE") })
+        }
+    }
+
+    @Test
+    fun fingerprint_accountingTail_readsBackwardsByRowid_withoutSorting() {
+        walker().fingerprint()
+        val sql = queryLog.single { "SUM(lastUpdated)" in it }
+        val plan = db.openHelper.readableDatabase.query(
+            androidx.sqlite.db.SimpleSQLiteQuery("EXPLAIN QUERY PLAN $sql", arrayOf<Any?>(walletId))
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getString(c.getColumnIndexOrThrow("detail"))) } }
+        assertTrue("$plan", plan.any { it.startsWith("SCAN") && "transaction_accounting" in it && "INDEX" !in it })
+        assertTrue("$plan", plan.none { "TEMP B-TREE" in it })
+    }
+
     @Test
     fun accounting_landingAlone_wakesTheHistoryFeed() = runBlocking {
         seedWalletTxs(1)
@@ -1341,14 +1413,7 @@ class SdkTxStoreWalkerTest {
                 // The first emission and the first drain.
                 assertEquals(1_000L, nets.receive())
                 assertEquals(1_000L, nets.receive())
-                db.transactionDao().upsertAccounting(
-                    listOf(
-                        org.dashfoundation.dashsdk.persistence.entities.TransactionAccountingEntity(
-                            walletId = walletId, txid = txid(0), netAmount = 1_234, direction = 0, fee = null,
-                            lastUpdated = java.util.Date(0)
-                        )
-                    )
-                )
+                upsertAccountingAsSdk(txid(0), netAmount = 1_234, direction = 0, fee = null, at = 0)
                 assertEquals(1_234L, nets.receive())
             }
         } finally {
