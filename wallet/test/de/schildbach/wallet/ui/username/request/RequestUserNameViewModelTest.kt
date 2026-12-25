@@ -58,6 +58,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
+import io.mockk.verifyOrder
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -67,8 +68,19 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import de.schildbach.wallet.data.CreditBalanceInfo
+import de.schildbach.wallet.data.InvitationLinkData
+import de.schildbach.wallet.ui.username.CreateUsernameArgs
+import org.bitcoinj.core.ECKey
+import org.bitcoinj.core.TransactionOutput
+import org.bitcoinj.evolution.AssetLockTransaction
+import org.bitcoinj.script.ScriptBuilder
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -117,6 +129,7 @@ class RequestUserNameViewModelTest {
         // A readable state: the routing's strict read agrees with whatever a test stubs above.
         coEvery { cutoverStateOrUnknown() } coAnswers { (self as SdkTransparentUsernameCreation).isCutoverCommitted() }
         every { acknowledge() } just Runs
+        every { saveVerificationLink(any(), any()) } returns CompletableDeferred(true)
     }
 
     private val walletApplication = mockk<WalletApplication>(relaxed = true)
@@ -203,7 +216,8 @@ class RequestUserNameViewModelTest {
 
     private fun viewModel(
         platformRepo: PlatformRepo = mockk<PlatformRepo>(relaxed = true),
-        transparentCreation: SdkTransparentUsernameCreation = transparentUsernameCreation
+        transparentCreation: SdkTransparentUsernameCreation = transparentUsernameCreation,
+        topUpRepository: TopUpRepository = mockk<TopUpRepository>(relaxed = true)
     ) = RequestUserNameViewModel(
         walletApplication = walletApplication,
         identityConfig = identityConfig,
@@ -211,7 +225,7 @@ class RequestUserNameViewModelTest {
         platformRepo = platformRepo,
         usernameRequestDao = mockk<UsernameRequestDao>(relaxed = true),
         analytics = mockk<AnalyticsService>(relaxed = true),
-        topUpRepository = mockk<TopUpRepository>(relaxed = true),
+        topUpRepository = topUpRepository,
         shieldedUsernameCreation = shieldedUsernameCreation,
         transparentUsernameCreation = transparentCreation,
         shieldedBalanceService = shieldedBalanceService,
@@ -404,7 +418,7 @@ class RequestUserNameViewModelTest {
         // An SDK-created identity whose contested primary lost while its instant secondary
         // registered: the replacement is registered for THIS identity, never funded again.
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
-        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } returns true
         val viewModel = viewModel()
         viewModel.requestedUserName = "alice3"
         viewModel.identity = BlockchainIdentityData(
@@ -423,11 +437,90 @@ class RequestUserNameViewModelTest {
             transparentUsernameCreation.retryNameForExistingIdentity(
                 "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr",
                 "alice3",
-                null
+                null,
+                any()
             )
         }
         verify(exactly = 0) { walletApplication.startService(any()) }
         verify(exactly = 0) { transparentUsernameCreation.submit(any(), any()) }
+    }
+
+    @Test
+    fun submit_nameOnlyRetryAfterVerifyThenSkip_passesNoLinkToTheRetry() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } returns true
+        val viewModel = viewModel()
+        viewModel.requestedUserName = "alice3"
+        viewModel.identity = BlockchainIdentityData(
+            IdentityCreationState.VOTING,
+            null,
+            "alice2",
+            null,
+            "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr",
+            false,
+            usernameRequested = UsernameRequestStatus.LOST_VOTE
+        )
+        viewModel.setRequestedUserNameLink("https://x.com/alice2")
+        viewModel.skipVerification()
+
+        viewModel.submit()
+
+        coVerify(exactly = 1, timeout = 5_000) {
+            transparentUsernameCreation.retryNameForExistingIdentity(any(), "alice3", null, "")
+        }
+    }
+
+    @Test
+    fun verifyAndSkip_saveTheLinkChoiceThroughTheWipeFencedWriter() = runVmTest {
+        val viewModel = viewModel()
+        viewModel.requestedUserName = "alice3"
+        viewModel.setRequestedUserNameLink("https://x.com/alice3")
+        viewModel.verify()
+        viewModel.skipVerification()
+
+        verifyOrder {
+            transparentUsernameCreation.saveVerificationLink("https://x.com/alice3", any())
+            transparentUsernameCreation.saveVerificationLink("", any())
+        }
+        assertNull(viewModel.requestedUserNameLink.value)
+        coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, any()) }
+    }
+
+    @Test
+    fun skipVerification_reportsAClearThatWasNotSaved() = runVmTest {
+        val viewModel = viewModel()
+        every { transparentUsernameCreation.saveVerificationLink("", any()) } returns CompletableDeferred(false)
+        assertFalse(viewModel.skipVerification())
+
+        every { transparentUsernameCreation.saveVerificationLink("", any()) } returns null
+        assertFalse(viewModel.skipVerification())
+
+        every { transparentUsernameCreation.saveVerificationLink("", any()) } returns CompletableDeferred(true)
+        assertTrue(viewModel.skipVerification())
+    }
+
+    @Test
+    fun submit_nameOnlyRetryWithAVerifiedLink_passesTheLinkToTheRetry() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } returns true
+        val viewModel = viewModel()
+        viewModel.requestedUserName = "alice3"
+        viewModel.identity = BlockchainIdentityData(
+            IdentityCreationState.VOTING,
+            null,
+            "alice2",
+            null,
+            "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr",
+            false,
+            usernameRequested = UsernameRequestStatus.LOST_VOTE
+        )
+        viewModel.setRequestedUserNameLink("https://x.com/alice3")
+
+        viewModel.submit()
+
+        coVerify(exactly = 1, timeout = 5_000) {
+            transparentUsernameCreation.retryNameForExistingIdentity(any(), "alice3", null, "https://x.com/alice3")
+        }
     }
 
     @Test
@@ -453,7 +546,7 @@ class RequestUserNameViewModelTest {
 
         awaitReal("the error state") { viewModel.uiState.value.usernameSubmittedError }
         verify(exactly = 0) { walletApplication.startService(any()) }
-        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) }
+        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) }
         verify(exactly = 0) { transparentUsernameCreation.submit(any(), any()) }
         assertEquals("nothing reset", registered, viewModel.identity)
         coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.USERNAME, any()) }
@@ -478,7 +571,7 @@ class RequestUserNameViewModelTest {
     fun submit_aRefusedNameOnlyRetry_leavesTheRequestedNameUnchanged() = runVmTest {
         // a refusal (wipe, no scope, an unreadable ownership read) changes nothing
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
-        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } returns false
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } returns false
         val viewModel = viewModel()
         viewModel.requestedUserName = "alice3"
         viewModel.identity = BlockchainIdentityData(
@@ -494,6 +587,7 @@ class RequestUserNameViewModelTest {
 
         awaitReal("the error state") { viewModel.uiState.value.usernameSubmittedError }
         coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.USERNAME, any()) }
+        coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.REQUESTED_USERNAME_LINK, any()) }
         verify(exactly = 0) { walletApplication.startService(any()) }
     }
 
@@ -520,7 +614,7 @@ class RequestUserNameViewModelTest {
         awaitReal("the error state") { viewModel.uiState.value.usernameSubmittedError }
         assertEquals(false, viewModel.uiState.value.usernameRequestSubmitting)
         verify(exactly = 0) { walletApplication.startService(any()) }
-        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) }
+        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) }
         verify(exactly = 0) { transparentUsernameCreation.submit(any(), any()) }
         coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.USERNAME, any()) }
         assertEquals("nothing reset", locked, viewModel.identity)
@@ -531,7 +625,7 @@ class RequestUserNameViewModelTest {
         // The retry already runs on the application scope; a failed config write must not leave
         // the screen without the submitting state that closes it.
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
-        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } returns true
         coEvery { identityConfig.set(BlockchainIdentityConfig.USERNAME, any()) } throws
             java.io.IOException("datastore write failed")
         val viewModel = viewModel()
@@ -560,7 +654,7 @@ class RequestUserNameViewModelTest {
         // the mutable field changes before acceptance.
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
         val preflight = kotlinx.coroutines.CompletableDeferred<Boolean>()
-        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } coAnswers {
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } coAnswers {
             preflight.await()
         }
         val viewModel = viewModel()
@@ -585,7 +679,7 @@ class RequestUserNameViewModelTest {
 
         awaitReal("the submitting state") { viewModel.uiState.value.usernameRequestSubmitting }
         coVerify(exactly = 1) {
-            transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any())
+            transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any())
         }
         coVerify(exactly = 1, timeout = 5_000) { identityConfig.set(BlockchainIdentityConfig.USERNAME, "alice3") }
         coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.USERNAME, "bob99") }
@@ -610,7 +704,7 @@ class RequestUserNameViewModelTest {
         viewModel.submit()
 
         awaitReal("the error state") { viewModel.uiState.value.usernameSubmittedError }
-        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) }
+        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) }
         coVerify(exactly = 0) { identityConfig.set(BlockchainIdentityConfig.USERNAME, any()) }
         verify(exactly = 0) { walletApplication.startService(any()) }
     }
@@ -637,7 +731,7 @@ class RequestUserNameViewModelTest {
             verify(exactly = 1, timeout = 5_000) { walletApplication.startService(any()) }
             verify(exactly = 1) { CreateIdentityService.createIntentForNewUsername(any(), "alice3", any()) }
             verify(exactly = 0) { CreateIdentityService.createIntent(any(), any(), any()) }
-            coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) }
+            coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) }
         } finally {
             unmockkObject(CreateIdentityService.Companion)
         }
@@ -646,7 +740,7 @@ class RequestUserNameViewModelTest {
     @Test
     fun submit_afterTheCutover_nameRejectedAfterRegistration_retriesOnlyTheName() = runVmTest {
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
-        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } returns true
         val viewModel = viewModel()
         viewModel.requestedUserName = "alice3"
         viewModel.identity = BlockchainIdentityData(
@@ -661,7 +755,7 @@ class RequestUserNameViewModelTest {
         viewModel.submit()
 
         coVerify(exactly = 1, timeout = 5_000) {
-            transparentUsernameCreation.retryNameForExistingIdentity("6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr", "alice3", null)
+            transparentUsernameCreation.retryNameForExistingIdentity("6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr", "alice3", null, any())
         }
         verify(exactly = 0) { walletApplication.startService(any()) }
     }
@@ -673,7 +767,7 @@ class RequestUserNameViewModelTest {
         // The state check alone is not relied on for it.
         coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
         coEvery { transparentUsernameCreation.cutoverStateOrUnknown() } returns true
-        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) } returns true
+        coEvery { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) } returns true
         val viewModel = viewModel()
         viewModel.requestedUserName = "alice4"
         viewModel.identity = BlockchainIdentityData(
@@ -688,7 +782,7 @@ class RequestUserNameViewModelTest {
         viewModel.submit()
 
         coVerify(exactly = 1, timeout = 5_000) {
-            transparentUsernameCreation.retryNameForExistingIdentity("6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr", "alice4", null)
+            transparentUsernameCreation.retryNameForExistingIdentity("6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr", "alice4", null, any())
         }
         verify(exactly = 0) { walletApplication.startService(any()) }
         verify(exactly = 0) { transparentUsernameCreation.submit(any(), any()) }
@@ -712,7 +806,7 @@ class RequestUserNameViewModelTest {
         viewModel.submit()
 
         awaitReal("the error state") { viewModel.uiState.value.usernameSubmittedError }
-        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) }
+        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) }
         verify(exactly = 0) { walletApplication.startService(any()) }
         verify(exactly = 0) { transparentUsernameCreation.submit(any(), any()) }
     }
@@ -734,7 +828,7 @@ class RequestUserNameViewModelTest {
         viewModel.submit()
 
         verify(exactly = 1, timeout = 5_000) { walletApplication.startService(any()) }
-        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any()) }
+        coVerify(exactly = 0) { transparentUsernameCreation.retryNameForExistingIdentity(any(), any(), any(), any()) }
     }
 
     @Test
@@ -929,6 +1023,169 @@ class RequestUserNameViewModelTest {
         viewModel.checkUsernameValid("alice2", de.schildbach.wallet.ui.username.UsernameType.Primary)
 
         assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
+    // ── small L1 invites and name-only retries ──────────────────────────────
+
+    @Test
+    fun checkUsernameValid_l1InviteAboveTheInviteMinimum_allowsANonContestedName() = runVmTest {
+        val viewModel = viewModelWithL1Invite(500_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        val state = viewModel.uiState.value
+        assertTrue(state.enoughBalance)
+        assertEquals("0.003", state.requiredAmount)
+    }
+
+    @Test
+    fun checkUsernameValid_l1InviteBelowTheInviteMinimum_isRefused() = runVmTest {
+        val viewModel = viewModelWithL1Invite(200_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_passesOnIdentityCreditsWithAnEmptyWallet() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val viewModel = viewModelWithRejectedIdentity(90_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertTrue(viewModel.uiState.value.enoughBalance)
+        assertFalse(viewModel.uiState.value.fundsSettling)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_doesNotCountTheWalletTowardsTheCredits() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        classifiedEvidence(99_400_000L)
+        walletBalanceFlow.value = org.bitcoinj.core.Coin.valueOf(99_400_000L)
+        val viewModel = viewModelWithRejectedIdentity(50_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertFalse(viewModel.uiState.value.enoughBalance)
+        assertEquals("0.0008", viewModel.uiState.value.requiredAmount)
+    }
+
+    @Test
+    fun checkUsernameValid_beforeTheCutover_rejectedIdentityKeepsTheWalletRule() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns false
+        classifiedEvidence(99_400_000L)
+        walletBalanceFlow.value = org.bitcoinj.core.Coin.valueOf(99_400_000L)
+        val viewModel = viewModelWithRejectedIdentity(50_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertTrue(viewModel.uiState.value.enoughBalance)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_contestedNameAlsoNeedsTheNameFees() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val contestedNameCredits = ContestedUsernameFees.LEGACY.contestedName.value * 1000
+        val viewModel = viewModelWithRejectedIdentity(contestedNameCredits + 50_000_000L)
+
+        viewModel.checkUsernameValid("alice", UsernameType.Primary)
+
+        assertTrue(viewModel.uiState.value.usernameContestable)
+        assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
+    @Test
+    fun canAffordContestedUsername_agreesWithTheFormGateForANameOnlyRetry() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val contestedNameCredits = ContestedUsernameFees.LEGACY.contestedName.value * 1000
+        val short = viewModelWithRejectedIdentity(contestedNameCredits + 50_000_000L)
+        short.checkUsernameValid("alice", UsernameType.Primary)
+        assertFalse(short.uiState.value.enoughBalance)
+        assertFalse(short.canAffordContestedUsername())
+
+        val enough = viewModelWithRejectedIdentity(contestedNameCredits + 90_000_000L)
+        enough.checkUsernameValid("alice", UsernameType.Primary)
+        assertTrue(enough.uiState.value.enoughBalance)
+        assertTrue(enough.canAffordContestedUsername())
+    }
+
+    @Test
+    fun canAffordNonContestedUsername_agreesWithTheFormGateForANameOnlyRetry() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val enough = viewModelWithRejectedIdentity(100_000_000L)
+        enough.checkUsernameValid("alice2x7", UsernameType.Primary)
+        assertTrue(enough.uiState.value.enoughBalance)
+        assertTrue(enough.canAffordNonContestedUsername())
+
+        val short = viewModelWithRejectedIdentity(50_000_000L)
+        short.checkUsernameValid("alice2x7", UsernameType.Primary)
+        assertFalse(short.uiState.value.enoughBalance)
+        assertFalse(short.canAffordNonContestedUsername())
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetry_secondaryScreenNeedsCreditsForBothNames() = runVmTest {
+        coEvery { transparentUsernameCreation.isCutoverCommitted() } returns true
+        val viewModel = viewModelWithRejectedIdentity(120_000_000L)
+        viewModel.requestedUserName = "alice5"
+
+        viewModel.checkUsernameValid("alice2x7", UsernameType.Primary)
+        assertTrue(viewModel.uiState.value.enoughBalance)
+
+        viewModel.checkUsernameValid("alice2x7", UsernameType.Secondary)
+        assertFalse(viewModel.uiState.value.enoughBalance)
+        assertEquals("0.0016", viewModel.uiState.value.requiredAmount)
+    }
+
+    @Test
+    fun checkUsernameValid_nameOnlyRetryWithTheCutoverUnknown_isRefused() = runVmTest {
+        coEvery { transparentUsernameCreation.cutoverStateOrUnknown() } returns null
+        classifiedEvidence(99_400_000L)
+        walletBalanceFlow.value = org.bitcoinj.core.Coin.valueOf(99_400_000L)
+        val viewModel = viewModelWithRejectedIdentity(500_000_000L)
+
+        viewModel.checkUsernameValid("alice2", UsernameType.Primary)
+
+        assertFalse(viewModel.uiState.value.enoughBalance)
+    }
+
+    private suspend fun viewModelWithL1Invite(valueDuffs: Long): RequestUserNameViewModel {
+        val key = ECKey()
+        val output = mockk<TransactionOutput> {
+            every { scriptPubKey } returns ScriptBuilder.createP2PKHOutputScript(key)
+            every { value } returns org.bitcoinj.core.Coin.valueOf(valueDuffs)
+        }
+        val assetLock = mockk<AssetLockTransaction> {
+            every { assetLockPayload.creditOutputs } returns listOf(output)
+            every { assetLockPublicKey } returns key
+        }
+        val invite = mockk<InvitationLinkData> { every { isShielded } returns false }
+        val topUpRepository = mockk<TopUpRepository>(relaxed = true) {
+            coEvery { getAssetLockTransaction(invite) } returns assetLock
+        }
+        val viewModel = viewModel(topUpRepository = topUpRepository)
+        viewModel.setCreateUsernameArgs(CreateUsernameArgs(invite = invite))
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) { viewModel.inviteBalance.first { it.value == valueDuffs } }
+        }
+        return viewModel
+    }
+
+    private suspend fun viewModelWithRejectedIdentity(credits: Long): RequestUserNameViewModel {
+        val identityId = "6XqBkTZTUnDMcgGvKzs5NRotZbAMBjKhJ4bQzKzXcCwr"
+        val rejected = identity(IdentityCreationState.IDENTITY_REGISTERED, "DuplicatedDocumentException: taken")
+        every { identityConfig.observe(BlockchainIdentityConfig.IDENTITY_ID) } returns flowOf(identityId)
+        coEvery { identityConfig.load() } returns rejected
+        val platformRepo = mockk<PlatformRepo>(relaxed = true) {
+            coEvery { getIdentityBalance(any()) } returns CreditBalanceInfo(credits)
+        }
+        val viewModel = viewModel(platformRepo)
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) { viewModel.identityBalance.first { it == credits } }
+        }
+        viewModel.identity = rejected
+        return viewModel
     }
 
     // ── asset-lock funding preflight (the S22 settling-funds gate) ──────────

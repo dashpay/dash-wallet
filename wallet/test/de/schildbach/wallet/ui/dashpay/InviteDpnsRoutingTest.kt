@@ -271,6 +271,28 @@ class InviteDpnsRoutingTest {
     }
 
     @Test
+    fun claimedRecordRepair_dropsTheSaltOfAReplacedName() {
+        val record = dualRecord(primary = "fhjf-2", secondary = null)
+        record.preorderSalt = byteArrayOf(1, 2, 3)
+        record.preorderSaltSecondary = byteArrayOf(4, 5, 6)
+
+        repairClaimedInviteRecordNames(record, newPrimary = "fhjf", newSecondary = "fhjf-3")
+
+        assertNull(record.preorderSalt)
+        assertNull(record.preorderSaltSecondary)
+    }
+
+    @Test
+    fun claimedRecordRepair_keepsTheSaltOfAnUnchangedName() {
+        val record = dualRecord(primary = "fhjf", secondary = null)
+        record.preorderSalt = byteArrayOf(1, 2, 3)
+
+        repairClaimedInviteRecordNames(record, newPrimary = "fhjf", newSecondary = null)
+
+        assertTrue(byteArrayOf(1, 2, 3).contentEquals(record.preorderSalt))
+    }
+
+    @Test
     fun claimedRecordRepair_neverOverwritesAnExistingSecondary() {
         val record = dualRecord(primary = "fhjf-2", secondary = "fhjf-2")
         repairClaimedInviteRecordNames(record, newPrimary = "fhjf", newSecondary = "other9")
