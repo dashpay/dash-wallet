@@ -32,6 +32,7 @@ import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.payments.send.localContactOf
 import de.schildbach.wallet.ui.payments.username.DEFAULT_USERNAME_PAY_SOURCE
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecution
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -129,7 +130,9 @@ internal fun shieldedPrecheck(profile: OwnProfileRead?): ShieldedAvailability? {
 
 /**
  * The tip review's answer: payable unless an earlier payment is unresolved. A null review (the
- * shielded runtime is not ready) is unknown.
+ * shielded runtime is not ready) is unknown. `unresolved` reports only a payment the SDK has
+ * already saved, right before it dispatches it (after the ~30 s proof): one still being prepared
+ * is known from the app's own execution ([usernamePaymentTo]).
  */
 internal fun shieldedAvailabilityOf(
     review: ContactTipReview?,
@@ -201,6 +204,22 @@ internal fun nonContactNameCheck(resolved: ResolvedUsername?, userId: String): S
 internal fun reviewMatchesRecipient(review: ContactTipReview, resolvedIdentityId: String): Boolean {
     val resolved = decodeIdentityId(resolvedIdentityId) ?: return false
     return review.review.recipient.identityId.contentEquals(resolved)
+}
+
+/**
+ * [execution] when it is the app's own private payment to the identity [userId], being sent or
+ * finished and not yet acknowledged: equal only for the same payment (its request is compared by
+ * reference) in the same state. Null for a payment to anyone else, for none, and for one a
+ * previous process left ([UsernamePayExecution.InterruptedByRestart]), which names nobody.
+ */
+internal fun usernamePaymentTo(userId: String, execution: UsernamePayExecution): UsernamePayExecution? {
+    val request = when (execution) {
+        is UsernamePayExecution.Sending -> execution.request
+        is UsernamePayExecution.Finished -> execution.request
+        UsernamePayExecution.Restoring, UsernamePayExecution.Idle,
+        UsernamePayExecution.InterruptedByRestart, UsernamePayExecution.Acknowledging -> return null
+    }
+    return execution.takeIf { reviewMatchesRecipient(request.review, userId) }
 }
 
 /**

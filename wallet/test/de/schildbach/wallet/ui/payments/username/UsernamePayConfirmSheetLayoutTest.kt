@@ -46,14 +46,18 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.view.children
+import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.FIXTURE_WALLET_ID_HEX
 import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.plannedForTest
+import de.schildbach.wallet.ui.shielded.toFiatAt
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipient
 import org.dashfoundation.dashsdk.wallet.ShieldedTipRecipientChange
@@ -114,13 +118,18 @@ class UsernamePayConfirmSheetLayoutTest {
         )
     )
 
-    private fun confirm(review: UsernamePayReview, username: String = "bob") = UsernamePayConfirm(
+    private fun confirm(
+        review: UsernamePayReview,
+        username: String = "bob",
+        recipientCredits: Long = 1_000_000_000,
+        rate: Fiat? = null
+    ) = UsernamePayConfirm(
         generation = 1,
         recipient = ShieldedPayRecipient(username, "id", "Bob Lee", null),
         source = ShieldedPaySource.SHIELDED,
-        plan = plannedForTest(1_000_000, 1_000_000_000, 1_001_000_000),
-        rate = null,
-        fiatCode = null,
+        plan = plannedForTest(1_000_000, recipientCredits, recipientCredits + 1_000_000),
+        rate = rate,
+        fiatCode = rate?.currencyCode,
         review = review
     )
 
@@ -315,6 +324,39 @@ class UsernamePayConfirmSheetLayoutTest {
         assertFalse("from the top, above the warning", textNode(changedText)!!.isWhollyVisible())
         scrollWarning(changedText, 10_000f)
         assertTrue(confirmEnabled)
+    }
+
+    @Test
+    fun theFiatAmount_isTheAmountScreens_andTheDashAmountStaysWhole() {
+        val usd = Fiat.parseFiat("USD", "28.52")
+        val eur = Fiat.parseFiat("EUR", "26.31")
+        for ((dash, rate, fiat) in listOf(
+            Triple("0.00512345", usd, "0.15"),
+            Triple("0.00512345", eur, "0.13"),
+            Triple("1.23456789", eur, "32.48"),
+            Triple("12.5", usd, "356.50"),
+            // Half a cent and just under it.
+            Triple("0.005", Fiat.parseFiat("USD", "25"), "0.13"),
+            Triple("0.00499999", Fiat.parseFiat("USD", "25"), "0.12"),
+            // Under half a cent.
+            Triple("0.0001", usd, "0.00"),
+            Triple("0.00000001", usd, "0.00")
+        )) {
+            val what = "$dash at $rate"
+            val amount = Dash.parse(dash)
+            val typed = UsernamePayAmountUIState(amountText = dash, fiatCode = rate.currencyCode, rate = rate)
+            assertEquals("$what: the amount screen", fiat, typed.secondaryAmountText)
+            // The format of the success screen and History.
+            assertEquals(what, fiat, Constants.LOCAL_FORMAT.format(amount.toFiatAt(rate)).toString())
+            confirm = confirm(ready(ShieldedTipRecipientChange.New), recipientCredits = amount.duffs * 1_000, rate = rate)
+            show(360, 640, 1f)
+            val texts = nodes(merged = false).flatMap { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            }
+            assertTrue("$what: $texts", texts.any { it.filter { c -> c.isDigit() || c == '.' } == fiat })
+            assertTrue("$what in full: $texts", texts.any { it.contains(if (dash == "12.5") "12.50" else dash) })
+            activity.close()
+        }
     }
 
     @Test

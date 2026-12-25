@@ -64,6 +64,7 @@ import de.schildbach.wallet.service.platform.sdk.FeeEstimate
 import de.schildbach.wallet.service.platform.sdk.NotSentReason
 import de.schildbach.wallet.ui.shielded.toDisplayString
 import de.schildbach.wallet.ui.shielded.toFiatAt
+import de.schildbach.wallet.ui.shielded.toKeypadStringTwoDecimals
 import de.schildbach.wallet_test.R
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.money.Fiat
@@ -301,7 +302,8 @@ private fun approximate(value: String, estimate: Boolean): String =
 
 /**
  * The confirm sheet's amount block (Figma "amount" 380x97): the same bar as the amount page,
- * read-only. A null [amount] (not known yet) shows [unknown], as the fee and total rows do.
+ * read-only, its fiat value in that page's two decimals ([toKeypadStringTwoDecimals]). A null
+ * [amount] (not known yet) shows [unknown], as the fee and total rows do.
  */
 @Composable
 private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown: String) {
@@ -309,7 +311,7 @@ private fun ConfirmAmount(amount: Dash?, rate: Fiat?, fiatCode: String?, unknown
     val fiat = amount?.toFiatAt(rate)
     EnterAmount(
         primaryAmount = amount?.let { localizeAmountForDisplay(it.toDisplayString(), separator) } ?: unknown,
-        secondaryAmount = fiat?.let { localizeAmountForDisplay(it.toPlainString(), separator) } ?: "0",
+        secondaryAmount = fiat?.let { localizeAmountForDisplay(it.toKeypadStringTwoDecimals(), separator) } ?: "0",
         currencyCodes = remember(fiatCode) { currencyCodesFor(fiatCode) },
         selectedCurrencyIndex = 0,
         showMaxButton = false,

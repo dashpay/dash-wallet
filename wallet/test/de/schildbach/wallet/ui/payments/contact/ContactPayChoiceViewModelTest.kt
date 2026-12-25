@@ -24,6 +24,12 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedPaySource
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipNotSentReason
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendRequest
+import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendResult
+import de.schildbach.wallet.service.platform.sdk.plannedForTest
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecution
+import de.schildbach.wallet.ui.payments.username.UsernamePayExecutor
 import de.schildbach.wallet.util.viewModels.MainCoroutineRule
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -32,7 +38,10 @@ import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -96,7 +105,241 @@ class ContactPayChoiceViewModelTest {
         coEvery { repository.reviewShieldedTip("bob", null) } returns tip
     }
 
-    private fun viewModel() = ContactPayChoiceViewModel(repository)
+    private val execution = MutableStateFlow<UsernamePayExecution>(UsernamePayExecution.Idle)
+    private val executor = mockk<UsernamePayExecutor> { every { state } returns execution }
+
+    private fun viewModel() = ContactPayChoiceViewModel(repository, executor)
+
+    /** The app's payment to the identity made of 32 bytes of [id] ([contactId]'s are 2). */
+    private fun paymentTo(id: Byte, username: String = "bob") = ShieldedTipSendRequest(
+        ShieldedPaySource.SHIELDED,
+        username,
+        null,
+        ContactTipReview(
+            "ab".repeat(32),
+            ShieldedTipReview(
+                ShieldedTipRecipient(ByteArray(32) { id }, ByteArray(43) { 4 }),
+                ShieldedTipRecipientChange.New,
+                false
+            ),
+            ShieldedPaySource.SHIELDED
+        ),
+        plannedForTest(feeCredits = 1_000, recipientCredits = 5_000_000)
+    )
+
+    private val pending = ShieldedAvailability.Unavailable(ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING)
+
+    @Test
+    fun aRunningPaymentToTheSameIdentity_isPending_thoughTheSdkSaysResolved_andCoreStays() = runTest(mainRule.testDispatcher) {
+        givenReads(tip = review(unresolved = false))
+        // Another of the identity's usernames: the identity is what is compared.
+        execution.value = UsernamePayExecution.Sending(paymentTo(2, username = "bobby"))
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+
+        assertEquals(pending, vm.uiState.value.shielded)
+        assertEquals(CoreAvailability.Available, vm.uiState.value.core)
+        vm.recheck()
+        advanceUntilIdle()
+        assertEquals(pending, vm.uiState.value.shielded)
+    }
+
+    @Test
+    fun aRunningPaymentToSomeoneElse_doesNotBlockThisRecipient() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        // The same name shown, another identity.
+        execution.value = UsernamePayExecution.Sending(paymentTo(7))
+        val vm = viewModel()
+
+        vm.open(cached)
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+    }
+
+    @Test
+    fun aPaymentStartingWhileTheChoiceIsOpen_blocksIt_andItsEndReadsAgain() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val vm = viewModel()
+        vm.open(cached)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+
+        val request = paymentTo(2)
+        execution.value = UsernamePayExecution.Sending(request)
+        advanceUntilIdle()
+        assertEquals(pending, vm.uiState.value.shielded)
+
+        // Its outcome is unknown: the SDK's own record, read again, still blocks the recipient.
+        givenReads(tip = review(unresolved = true))
+        execution.value = UsernamePayExecution.Finished(request, ShieldedTipSendResult.MayHaveGoneThrough)
+        advanceUntilIdle()
+        assertEquals(pending, vm.uiState.value.shielded)
+        coVerify(exactly = 2) { repository.reviewShieldedTip("bob", contactId) }
+    }
+
+    @Test
+    fun aPaymentThatEnds_isOfferedAgainOnlyFromAFreshReview() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val request = paymentTo(2)
+        execution.value = UsernamePayExecution.Sending(request)
+        val vm = viewModel()
+        vm.open(cached)
+        advanceUntilIdle()
+        coVerify(exactly = 0) { repository.reviewShieldedTip(any(), any()) }
+
+        execution.value = UsernamePayExecution.Finished(request, ShieldedTipSendResult.Sent)
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+        coVerify(exactly = 1) { repository.reviewShieldedTip("bob", contactId) }
+    }
+
+    @Test
+    fun aReviewStartedBeforeThePayment_neverWinsOverIt() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val answer = CompletableDeferred<ContactTipReview?>()
+        coEvery { repository.reviewShieldedTip("bob", contactId) } coAnswers { answer.await() }
+        val vm = viewModel()
+        vm.open(cached)
+        runCurrent()
+        assertEquals(ShieldedAvailability.Checking, vm.uiState.value.shielded)
+        val shown = mutableListOf<ShieldedAvailability>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect { shown += it.shielded } }
+
+        // The review's answer is queued first, the payment's start right behind it.
+        answer.complete(review(unresolved = false))
+        execution.value = UsernamePayExecution.Sending(paymentTo(2))
+        advanceUntilIdle()
+
+        assertEquals(pending, vm.uiState.value.shielded)
+        assertTrue("$shown", shown.none { it is ShieldedAvailability.Available })
+    }
+
+    @Test
+    fun aPaymentThatStartsAndEndsUnseen_isReadAgain_andItsUnresolvedRecordBlocks() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val vm = viewModel()
+        vm.open(cached)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+
+        givenReads(tip = review(unresolved = true))
+        val request = paymentTo(2)
+        // No yield between them: the collector sees only the last.
+        execution.value = UsernamePayExecution.Sending(request)
+        execution.value = UsernamePayExecution.Finished(request, ShieldedTipSendResult.MayHaveGoneThrough)
+        advanceUntilIdle()
+
+        assertEquals(pending, vm.uiState.value.shielded)
+        coVerify(exactly = 2) { repository.reviewShieldedTip("bob", contactId) }
+    }
+
+    @Test
+    fun aReviewReadBeforeAPaymentThatStartedAndEndedUnseen_isNotShown() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val before = CompletableDeferred<ContactTipReview?>()
+        val reviews = ArrayDeque<suspend () -> ContactTipReview?>(listOf({ before.await() }))
+        coEvery { repository.reviewShieldedTip("bob", contactId) } coAnswers {
+            reviews.removeFirstOrNull()?.invoke() ?: review(unresolved = true)
+        }
+        val vm = viewModel()
+        vm.open(cached)
+        runCurrent()
+        val shown = mutableListOf<ShieldedAvailability>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect { shown += it.shielded } }
+
+        // The old answer is queued first, the payment right behind it.
+        before.complete(review(unresolved = false))
+        val request = paymentTo(2)
+        execution.value = UsernamePayExecution.Sending(request)
+        execution.value = UsernamePayExecution.Finished(request, ShieldedTipSendResult.MayHaveGoneThrough)
+        advanceUntilIdle()
+
+        assertEquals(pending, vm.uiState.value.shielded)
+        assertTrue("$shown", shown.none { it is ShieldedAvailability.Available })
+    }
+
+    @Test
+    fun aPaymentThatFailsRightAfterItWasSeenByAReview_doesNotStayPending() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val request = paymentTo(2)
+        val notSent = UsernamePayExecution.Finished(
+            request,
+            ShieldedTipSendResult.NotSent(ShieldedTipNotSentReason.GENERIC)
+        )
+        val vm = viewModel()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            // It ends in the very turn the choice shows it, before the choice's own collector runs.
+            vm.uiState.collect { if (it.shielded == pending) execution.value = notSent }
+        }
+        coEvery { repository.reviewShieldedTip("bob", contactId) } coAnswers {
+            if (execution.value == UsernamePayExecution.Idle) execution.value = UsernamePayExecution.Sending(request)
+            review(unresolved = false)
+        }
+        vm.open(cached)
+        advanceUntilIdle()
+
+        assertEquals(notSent, execution.value)
+        assertTrue("${vm.uiState.value.shielded}", vm.uiState.value.shielded is ShieldedAvailability.Available)
+    }
+
+    @Test
+    fun acknowledgingAFinishedPayment_readsAtMostOnceMore_andAnotherRecipientsNever() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        val request = paymentTo(2)
+        execution.value = UsernamePayExecution.Finished(request, ShieldedTipSendResult.Sent)
+        val vm = viewModel()
+        vm.open(cached)
+        advanceUntilIdle()
+
+        execution.value = UsernamePayExecution.Acknowledging
+        advanceUntilIdle()
+        execution.value = UsernamePayExecution.Idle
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+        coVerify(atMost = 2) { repository.reviewShieldedTip("bob", contactId) }
+
+        val other = paymentTo(7)
+        execution.value = UsernamePayExecution.Sending(other)
+        advanceUntilIdle()
+        execution.value = UsernamePayExecution.Finished(other, ShieldedTipSendResult.Sent)
+        advanceUntilIdle()
+        execution.value = UsernamePayExecution.Idle
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.shielded is ShieldedAvailability.Available)
+        coVerify(atMost = 2) { repository.reviewShieldedTip("bob", contactId) }
+    }
+
+    @Test
+    fun aSecondIdenticalPaymentToTheRecipient_isAnotherPayment() = runTest(mainRule.testDispatcher) {
+        givenReads()
+        execution.value = UsernamePayExecution.Finished(paymentTo(2), ShieldedTipSendResult.Sent)
+        val vm = viewModel()
+        vm.open(cached)
+        advanceUntilIdle()
+
+        givenReads(tip = review(unresolved = true))
+        execution.value = UsernamePayExecution.Finished(paymentTo(2), ShieldedTipSendResult.Sent)
+        advanceUntilIdle()
+        assertEquals(pending, vm.uiState.value.shielded)
+    }
+
+    @Test
+    fun aPreviousProcessesPayment_orOneNotRestored_leavesTheSdksAnswer() = runTest(mainRule.testDispatcher) {
+        for (state in listOf(UsernamePayExecution.Restoring, UsernamePayExecution.InterruptedByRestart)) {
+            execution.value = state
+            for (unresolved in listOf(true, false)) {
+                givenReads(tip = review(unresolved))
+                val vm = viewModel()
+                vm.open(cached)
+                advanceUntilIdle()
+                assertEquals("$state $unresolved", unresolved, vm.uiState.value.shielded == pending)
+            }
+        }
+    }
 
     @Test
     fun payable_establishedContact_withAPublishedAddress_offersBoth_andKeepsTheReviewWithTheContact() = runTest(mainRule.testDispatcher) {
