@@ -29,19 +29,14 @@ import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.database.entity.UsernameVote
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.CastVoteResult
+import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
+import de.schildbach.wallet.service.platform.sdk.isSubmissionOutcomeUnconfirmed
 import de.schildbach.wallet.service.work.BaseWorker
+import kotlinx.coroutines.CancellationException
 import org.bitcoinj.core.DumpedPrivateKey
-import org.bitcoinj.crypto.KeyCrypterException
-import org.bouncycastle.crypto.params.KeyParameter
-import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
-import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
-import org.dashj.platform.dpp.voting.ResourceVote
-import org.dashj.platform.dpp.voting.ResourceVoteChoice
-import org.dashj.platform.dpp.voting.TowardsIdentity
-import org.dashj.platform.dpp.voting.Vote
 import org.slf4j.LoggerFactory
 
 @HiltWorker
@@ -51,14 +46,12 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
     private val analytics: AnalyticsService,
     private val platformBroadcastService: PlatformBroadcastService,
     private val platformSyncService: PlatformSyncService,
-    private val walletDataProvider: WalletData,
     private val usernameRequestDao: UsernameRequestDao,
     private val usernameVoteDao: UsernameVoteDao
 ) : BaseWorker(context, parameters) {
     companion object {
         private val log = LoggerFactory.getLogger(BroadcastUsernameVotesWorker::class.java)
 
-        const val KEY_PASSWORD = "BroadcastUsernameVotesWorker.PASSWORD"
         const val KEY_NORMALIZED_LABELS = "BroadcastUsernameVotesWorker.NORMALIZED_LABELS"
         const val KEY_LABELS = "BroadcastUsernameVotesWorker.LABELS"
         const val KEY_VOTE_CHOICES = "BroadcastUsernameVotesWorker.VOTE_CHOICES"
@@ -67,8 +60,6 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
     }
 
     override suspend fun doWorkWithBaseProgress(): Result {
-        val password = inputData.getString(KEY_PASSWORD)
-                ?: return Result.failure(workDataOf(KEY_ERROR_MESSAGE to "missing KEY_PASSWORD parameter"))
         val normalizedLabels = inputData.getStringArray(KEY_NORMALIZED_LABELS)
                 ?: return Result.failure(workDataOf(KEY_ERROR_MESSAGE to "missing KEY_USERNAMES parameter"))
         val labels = inputData.getStringArray(KEY_LABELS)
@@ -79,51 +70,20 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             ?: return Result.failure(workDataOf(KEY_ERROR_MESSAGE to "missing KEY_MASTERNODE_KEYS parameter"))
         val isQuickVoting = inputData.getBoolean(KEY_QUICK_VOTING, false)
 
-        // TODO: add decryption later?
-        val encryptionKey: KeyParameter
-        try {
-            encryptionKey = walletDataProvider.wallet!!.keyCrypter!!.deriveKey(password)
-        } catch (ex: KeyCrypterException) {
-            analytics.logError(ex, "Broadcast Username Vote: failed to derive encryption key")
-            val msg = formatExceptionMessage("derive encryption key", ex)
-            return Result.failure(workDataOf(KEY_ERROR_MESSAGE to msg))
-        }
-
         return try {
             val labelMap = hashMapOf<String, String>()
             normalizedLabels.forEachIndexed { i, normalizedLabel ->  labelMap[normalizedLabel] = labels[i] }
             log.info("executing BroadcastUsernameVotesWorker({}, {})", normalizedLabels, voteChoices)
             log.info("voting BroadcastUsernameVotesWorker({}, {})", normalizedLabels, voteChoices)
 
-            // comment this out for now
+            // The voting key signs each vote inside the SDK; the wallet's own keys are not
+            // involved, so this work carries no wallet password.
             val votingResults = platformBroadcastService.broadcastUsernameVotes(
                 normalizedLabels.toList(),
-                voteChoices.map { ResourceVoteChoice.from(it) },
-                masternodeKeys.map { DumpedPrivateKey.fromBase58(Constants.NETWORK_PARAMETERS, it).key.privKeyBytes },
-                encryptionKey
+                voteChoices.map { UsernameVoteChoice.decode(it) },
+                masternodeKeys.map { DumpedPrivateKey.fromBase58(Constants.NETWORK_PARAMETERS, it).key.privKeyBytes }
             )
             log.info("voted BroadcastUsernameVotesWorker({}, {})", normalizedLabels, voteChoices)
-            // mock the voting results
-//            val votingResults = arrayListOf<Triple<ResourceVoteChoice, Vote?, Exception?>>()
-//            usernames.forEachIndexed { i, username ->
-//                votingResults.add(
-//                    Triple(
-//                        ResourceVoteChoice.from(voteChoices[i]),
-//                        Vote(
-//                            ResourceVote(
-//                                ResourceVoteChoice.from(voteChoices[i]),
-//                                ContestedDocumentResourceVotePoll(
-//                                    SystemIds.dpnsDataContractId,
-//                                    "domain",
-//                                    "parentDomainAndLabel",
-//                                    listOf("dash", username)
-//                                )
-//                            )
-//                        ),
-//                        null
-//                    )
-//                )
-//            }
             // this will update the DB and trigger observers
             // this is taking too long...
             //platformSyncService.updateUsernameRequestsWithVotes()
@@ -135,37 +95,24 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             // Now that an empty broadcast or a terminal error returns Result.failure,
             // firing it here would tell Firebase "success" for a vote the user was shown
             // an error for. Both events are emitted below, beside the Result they match.
-            // Results without a Vote still need their submitted name and position.
+            // Failed votes still need their submitted name and position.
             val arrayOfnames = normalizedLabels.copyOf()
             val votes = hashMapOf<String, UsernameVote>()
-            votingResults.forEach {
-                when (val votePoll = it.second?.resourceVote?.votePoll as? ContestedDocumentResourceVotePoll) {
-                    is ContestedDocumentResourceVotePoll -> {
-                        val normalizedLabel = votePoll.indexValues[1]
-                        val identity = when (it.first) {
-                            is TowardsIdentity -> {
-                                (it.first as TowardsIdentity).identifier
-                            }
-                            else -> null
-                        }
-                        votes[normalizedLabel] = UsernameVote(normalizedLabel, identity.toString(), it.first)
-                    }
-                }
-            }
+            votingResults.filter { it.accepted }.forEach { votes[it.normalizedLabel] = usernameVoteOf(it) }
             votes.forEach { (_, usernameVote) ->
                 updateUsernameVotes(usernameVote)
             }
             // A broadcast error is not automatically a lost vote: "vote is already
             // present" means this masternode ALREADY voted this poll, so the end state
             // the user asked for is already true. Only terminal verdicts count against
-            // the broadcast. See [classifyVoteFailure].
+            // the broadcast. See [voteFailureVerdict].
             val verdicts = votingResults.map { result ->
-                result.third?.let { classifyVoteFailure(voteFailureText(it)) }
+                result.error?.let { voteFailureVerdict(it) }
             }
             val errorCount = verdicts.count { it?.isTerminal == true }
-            val successCount = votingResults.count { it.second != null && it.third == null }
+            val successCount = votingResults.count { it.accepted }
             val terminalError = votingResults.withIndex()
-                .firstOrNull { verdicts[it.index]?.isTerminal == true }?.value?.third
+                .firstOrNull { verdicts[it.index]?.isTerminal == true }?.value?.error
             val alreadyCastCount = verdicts.count { it == VoteFailureVerdict.ALREADY_CAST }
             if (alreadyCastCount != 0) {
                 log.info(
@@ -175,11 +122,10 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
                 )
             }
             // `broadcastUsernameVotes` returns one entry per (masternode x name) it
-            // actually attempted, so it hands back an EMPTY list for a non-empty
-            // submission whenever no proTxHash matched the voting key, or its
-            // per-masternode catch swallowed an identity fetch before any entry was
-            // added. Nothing was broadcast and nothing was confirmed already cast, so
-            // that is a failure — not a silent success.
+            // attempted, so it hands back an EMPTY list for a non-empty submission
+            // whenever no proTxHash matched the voting key. Nothing was broadcast and
+            // nothing was confirmed already cast, so that is a failure — not a silent
+            // success.
             //
             // It only became user-visible with the label fix above: KEY_VOTE_CHOICES
             // used to be derived from votingResults and so came out empty, and
@@ -247,6 +193,8 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
                     )
                 )
             }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             analytics.logEvent(AnalyticsConstants.UsernameVoting.VOTE_ERROR, mapOf())
             analytics.logError(ex, "Username Voting: failed to broadcast votes")
@@ -275,35 +223,18 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
      * is an expected reconcile, not an error worth a stack trace.
      */
     private fun logVoteFailures(
-        votingResults: List<Triple<ResourceVoteChoice, Vote?, Exception?>>,
+        votingResults: List<CastVoteResult>,
         verdicts: List<VoteFailureVerdict?>
     ) {
         votingResults.forEachIndexed { i, result ->
-            result.third?.let { e ->
+            result.error?.let { e ->
                 if (verdicts[i] == VoteFailureVerdict.ALREADY_CAST) {
-                    log.info("vote already cast, nothing to do: {}: {}", result.first, e.message)
+                    log.info("vote already cast, nothing to do: {}: {}", result.choice, e.message)
                 } else {
-                    log.error("error with vote: {}", result.first, e)
+                    log.error("error with vote: {}", result.choice, e)
                 }
             }
         }
-    }
-
-    private suspend fun updateUsernameVotes(
-        normalizedLabel: String,
-        identity: Identifier?,
-        keyCount: Int,
-        voteType: ResourceVoteChoice
-    ) {
-        // usernameRequestDao.removeApproval(request.username)
-        // usernameRequestDao.update(request.copy(votes = request.votes + keyCount, isApproved = true))
-        usernameVoteDao.insert(
-            UsernameVote(
-                normalizedLabel,
-                identity?.toString() ?: "",
-                voteType
-            )
-        )
     }
 
     private suspend fun updateUsernameVotes(
@@ -314,6 +245,24 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
         usernameVoteDao.insert(vote)
     }
 }
+
+/**
+ * The local record of one accepted vote.
+ *
+ * `identity` is the contender voted for. For an abstain or a lock, which name no contender, it is
+ * the text "null": that is what the rows written before this type existed hold, and readers of
+ * the table see one value for it.
+ *
+ * Pure — host-testable.
+ */
+internal fun usernameVoteOf(result: CastVoteResult): UsernameVote = when (val choice = result.choice) {
+    is UsernameVoteChoice.TowardsIdentity -> UsernameVote(result.normalizedLabel, choice.identityId, UsernameVote.APPROVE)
+    UsernameVoteChoice.Abstain -> UsernameVote(result.normalizedLabel, NO_CONTENDER, UsernameVote.ABSTAIN)
+    UsernameVoteChoice.Lock -> UsernameVote(result.normalizedLabel, NO_CONTENDER, UsernameVote.LOCK)
+}
+
+/** What [UsernameVote.identity] holds for a vote that names no contender; see [usernameVoteOf]. */
+internal const val NO_CONTENDER = "null"
 
 /**
  * Display labels for [names], positionally aligned with them.
@@ -368,9 +317,32 @@ internal enum class VoteFailureVerdict(val isTerminal: Boolean) {
      */
     VOTE_LIMIT_REACHED(isTerminal = true),
 
+    /**
+     * The SDK reports that the vote may have been executed and that it could not confirm the
+     * result. Its message is a diagnostic and proves nothing, so neither "already cast" nor
+     * "limit reached" is read from it: see [voteFailureVerdict]. Reported as a failure. Casting
+     * the same vote again is safe: if it did land, Platform answers "already present".
+     */
+    OUTCOME_UNCONFIRMED(isTerminal = true),
+
     /** Anything else — treat as a real failure. */
     FAILED(isTerminal = true)
 }
+
+/**
+ * Verdict for one failed vote.
+ *
+ * The error's TYPE is read before its text. A typed "result unconfirmed" outcome
+ * ([isSubmissionOutcomeUnconfirmed]) carries whatever a node or the SDK said along the way, and a
+ * diagnostic that happens to contain "vote is already present" must not turn an unproven vote
+ * into a success. Every other failure is classified by its message ([classifyVoteFailure]).
+ */
+internal fun voteFailureVerdict(error: Throwable): VoteFailureVerdict =
+    if (isSubmissionOutcomeUnconfirmed(error)) {
+        VoteFailureVerdict.OUTCOME_UNCONFIRMED
+    } else {
+        classifyVoteFailure(voteFailureText(error))
+    }
 
 /**
  * Verdict for one failed vote, derived from the engine's message text.

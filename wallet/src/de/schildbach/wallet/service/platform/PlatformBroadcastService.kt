@@ -22,18 +22,20 @@ import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.DashSystemService
+import de.schildbach.wallet.service.platform.sdk.CastVoteResult
 import de.schildbach.wallet.service.platform.sdk.PublishedVerificationLink
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyWrites
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
+import de.schildbach.wallet.service.platform.sdk.SdkVoteCasting
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
+import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
 import de.schildbach.wallet.service.platform.sdk.WalletUnlock
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import org.bitcoinj.core.Context
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.KeyId
-import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.evolution.EvolutionContact
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
@@ -44,15 +46,10 @@ import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dashj.platform.dashpay.ContactRequest
 import org.dashj.platform.dashpay.RetryDelayType
-import org.dashj.platform.dashpay.callback.SimpleSignerCallback
 import org.dashj.platform.dashpay.callback.WalletSignerCallback
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.ResourceVoteChoice
-import org.dashj.platform.dpp.voting.Vote
-import org.dashj.platform.sdk.Purpose
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import java.io.ByteArrayOutputStream
 import javax.inject.Inject
 
 interface PlatformBroadcastService {
@@ -83,12 +80,18 @@ interface PlatformBroadcastService {
         url: String,
         encryptionKey: KeyParameter?
     ): SdkWriteResult<PublishedVerificationLink>
+
+    /**
+     * Casts one vote per masternode and name, through the Kotlin SDK only: `voteChoices[i]` on the
+     * poll for `normalizedLabels[i]`, for every masternode a key in [masternodeKeys] is the voting
+     * key of. One [CastVoteResult] per vote that was attempted, in that order; none for a key
+     * that controls no masternode. A failed vote is in its result, not thrown.
+     */
     suspend fun broadcastUsernameVotes(
-        usernames: List<String>,
-        resourceVoteChoices: List<ResourceVoteChoice>,
-        masternodeKeys: List<ByteArray>,
-        encryptionKey: KeyParameter?
-    ): List<Triple<ResourceVoteChoice, Vote?, Exception?>>
+        normalizedLabels: List<String>,
+        voteChoices: List<UsernameVoteChoice>,
+        masternodeKeys: List<ByteArray>
+    ): List<CastVoteResult>
 }
 
 class PlatformDocumentBroadcastService @Inject constructor(
@@ -102,7 +105,8 @@ class PlatformDocumentBroadcastService @Inject constructor(
     val sdkDashPayWrites: SdkDashPayWrites,
     val sdkIdentityVerifyWrites: SdkIdentityVerifyWrites,
     val sdkWalletBinder: SdkWalletBinder,
-    val sdkMasternodeQueries: SdkMasternodeQueries
+    val sdkMasternodeQueries: SdkMasternodeQueries,
+    val sdkVoteCasting: SdkVoteCasting
 ) : PlatformBroadcastService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformDocumentBroadcastService::class.java)
@@ -327,22 +331,18 @@ class PlatformDocumentBroadcastService @Inject constructor(
     }
 
     override suspend fun broadcastUsernameVotes(
-        usernames: List<String>,
-        resourceVoteChoices: List<ResourceVoteChoice>,
-        masternodeKeys: List<ByteArray>,
-        encryptionKey: KeyParameter?
-    ): List<Triple<ResourceVoteChoice, Vote?, Exception?>> {
-        Preconditions.checkArgument(usernames.size == resourceVoteChoices.size)
-        val votes = arrayListOf<Triple<ResourceVoteChoice, Vote?, Exception?>>()
+        normalizedLabels: List<String>,
+        voteChoices: List<UsernameVoteChoice>,
+        masternodeKeys: List<ByteArray>
+    ): List<CastVoteResult> {
+        Preconditions.checkArgument(normalizedLabels.size == voteChoices.size)
+        val votes = arrayListOf<CastVoteResult>()
         masternodeKeys.forEach { masternodeKeyBytes ->
-            // determine identity
             val masternodeKey = ECKey.fromPrivate(masternodeKeyBytes)
             val votingKeyId = KeyId.fromBytes(masternodeKey.pubKeyHash)
-            val boas = ByteArrayOutputStream(32 + 20)
             // dashj first (pre-cutover behavior unchanged); once dashj sync is
             // held its masternode list is empty, so fall back to the SDK's DML
-            // lookup. Only the proTxHash discovery is routed — the vote
-            // broadcast below stays on dashj-platform DAPI.
+            // lookup.
             val dashjMasternodes = try {
                 dashSystemService.system.masternodeListManager.masternodeList.getMasternodesByVotingKey(votingKeyId)
             } catch (e: Exception) {
@@ -355,33 +355,21 @@ class PlatformDocumentBroadcastService @Inject constructor(
                 sdkMasternodeQueries.proTxHashesByVotingKey(masternodeKey.pubKeyHash)
             }
             proTxHashes.forEach { proTxHash ->
-                try {
-                    boas.write(proTxHash.bytes)
-                    boas.write(masternodeKey.pubKeyHash)
-                    val idBytes = Sha256Hash.of(boas.toByteArray())
-                    val identity = platform.identities.get(Identifier.from(idBytes.bytes))
-                    val votingIdentityPublicKey = identity!!.publicKeys.first { it.purpose == Purpose.VOTING }
-
-                    usernames.forEachIndexed { index, username ->
-                        val resourceVoteChoice = resourceVoteChoices[index]
-                        try {
-                            val vote = platform.names.broadcastVote(
-                                resourceVoteChoice,
-                                username,
-                                proTxHash,
-                                votingIdentityPublicKey,
-                                SimpleSignerCallback(
-                                    mapOf(votingIdentityPublicKey to masternodeKey),
-                                    encryptionKey
-                                )
-                            )
-                            votes.add(Triple(resourceVoteChoice, vote, null))
-                        } catch (e: Exception) {
-                            votes.add(Triple(resourceVoteChoice, null, e))
-                        }
+                normalizedLabels.forEachIndexed { index, normalizedLabel ->
+                    val choice = voteChoices[index]
+                    // The SDK derives the voter identity and the signing key from the proTxHash
+                    // and the voting key, so a masternode with no voter identity on Platform is
+                    // a failed vote in the result like any other, not a skipped masternode.
+                    val error = try {
+                        sdkVoteCasting.castVote(normalizedLabel, choice, proTxHash, masternodeKey.privKeyBytes)
+                        null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log.info("vote {} on {} for masternode {} failed", choice, normalizedLabel, proTxHash, e)
+                        e
                     }
-                } catch (e: Exception) {
-                    log.info("broadcast username vote failed:", e)
+                    votes.add(CastVoteResult(normalizedLabel, choice, error))
                 }
             }
         }

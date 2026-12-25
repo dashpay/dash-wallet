@@ -16,6 +16,7 @@
  */
 package de.schildbach.wallet.ui.dashpay.work
 
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -136,5 +137,36 @@ class VoteFailureClassificationTest {
     fun `a null or message-less error yields no text and so stays a failure`() {
         assertEquals("", voteFailureText(null))
         assertEquals(VoteFailureVerdict.FAILED, classifyVoteFailure(voteFailureText(Exception())))
+    }
+
+    // ── The error's type is read before its text ─────────────────────────
+
+    @Test
+    fun `an unconfirmed outcome is never read as already cast, whatever its diagnostic says`() {
+        // The SDK could not confirm the vote. Its message embeds what a node said along the
+        // way, and that is not proof: promoted by its text, an unproven vote would be reported
+        // as a success and the screen would stop watching it.
+        val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed(FIELD_ALREADY_PRESENT)
+
+        assertEquals(VoteFailureVerdict.OUTCOME_UNCONFIRMED, voteFailureVerdict(unconfirmed))
+        assertEquals(
+            VoteFailureVerdict.OUTCOME_UNCONFIRMED,
+            voteFailureVerdict(RuntimeException("vote failed", unconfirmed))
+        )
+        assertTrue(VoteFailureVerdict.OUTCOME_UNCONFIRMED.isTerminal)
+    }
+
+    @Test
+    fun `an unconfirmed outcome is not read as a spent vote budget either`() {
+        val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed(DAPI_VOTE_LIMIT)
+
+        assertEquals(VoteFailureVerdict.OUTCOME_UNCONFIRMED, voteFailureVerdict(unconfirmed))
+    }
+
+    @Test
+    fun `any other failure is still classified by its message`() {
+        assertEquals(VoteFailureVerdict.ALREADY_CAST, voteFailureVerdict(Exception(FIELD_ALREADY_PRESENT)))
+        assertEquals(VoteFailureVerdict.VOTE_LIMIT_REACHED, voteFailureVerdict(Exception(DAPI_VOTE_LIMIT)))
+        assertEquals(VoteFailureVerdict.FAILED, voteFailureVerdict(Exception("Connection reset")))
     }
 }

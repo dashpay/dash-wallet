@@ -22,23 +22,19 @@ import androidx.work.ListenableWorker
 import androidx.work.WorkInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
-import de.schildbach.wallet.data.WalletData
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
+import de.schildbach.wallet.service.platform.sdk.CastVoteResult
+import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
 import de.schildbach.wallet.service.work.BaseWorker
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
-import org.bouncycastle.crypto.params.KeyParameter
-import org.dashj.platform.dpp.voting.AbstainVoteChoice
-import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
-import org.dashj.platform.dpp.voting.LockVoteChoice
-import org.dashj.platform.dpp.voting.ResourceVoteChoice
-import org.dashj.platform.dpp.voting.Vote
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -57,7 +53,7 @@ class VoteFailureOutputTest {
         assertArrayEquals(arrayOf("a1ice"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS))
         assertArrayEquals(arrayOf("Alice"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_LABELS))
         assertArrayEquals(
-            arrayOf(AbstainVoteChoice().toString()),
+            arrayOf("Abstain"),
             output.getStringArray(BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES)
         )
         assertTrue(output.getBoolean(BroadcastUsernameVotesWorker.KEY_QUICK_VOTING, false))
@@ -86,17 +82,17 @@ class VoteFailureOutputTest {
     @Test
     fun `fresh and already-cast votes preserve submitted names and choices in order`() {
         val result = runWorker(listOf(
-            Triple(AbstainVoteChoice(), null, Exception("vote is already present")),
-            Triple(LockVoteChoice(), successfulVote("bob"), null),
-            Triple(AbstainVoteChoice(), null, Exception("vote is already present")),
-            Triple(LockVoteChoice(), successfulVote("bob"), null)
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present")),
+            CastVoteResult("bob", UsernameVoteChoice.Lock, null),
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present")),
+            CastVoteResult("bob", UsernameVoteChoice.Lock, null)
         ), arrayOf("a1ice", "bob"), arrayOf("Alice", "Bob"),
-            arrayOf(AbstainVoteChoice().toString(), LockVoteChoice().toString()))
+            arrayOf("Abstain", "Lock"))
         assertTrue(result is ListenableWorker.Result.Success)
         val output = (result as ListenableWorker.Result.Success).outputData
         assertArrayEquals(arrayOf("a1ice", "bob"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS))
         assertArrayEquals(arrayOf("Alice", "Bob"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_LABELS))
-        assertArrayEquals(arrayOf(AbstainVoteChoice().toString(), LockVoteChoice().toString()),
+        assertArrayEquals(arrayOf("Abstain", "Lock"),
             output.getStringArray(BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES))
     }
 
@@ -104,8 +100,8 @@ class VoteFailureOutputTest {
     fun `already-cast and terminal failure reports terminal reason in either order`() {
         val reason = "Masternode can only vote 5 times"
         val results = listOf(
-            Triple(AbstainVoteChoice(), null, Exception("vote is already present")),
-            Triple(AbstainVoteChoice(), null, Exception(reason))
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present")),
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception(reason))
         )
         listOf(results, results.reversed()).forEach { batch ->
             val result = runWorker(batch)
@@ -132,9 +128,9 @@ class VoteFailureOutputTest {
         val reason = "Masternode with id: Cmb already voted 5 times and is trying to " +
             "vote again, they can only vote 5 times"
         val result = runWorker(listOf(
-            Triple(AbstainVoteChoice(), null, Exception("vote is already present")),
-            Triple(AbstainVoteChoice(), null, Exception(reason)),
-            Triple(AbstainVoteChoice(), successfulVote("a1ice"), null)
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present")),
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception(reason)),
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, null)
         ))
         assertTrue(result is ListenableWorker.Result.Failure)
         val output = (result as ListenableWorker.Result.Failure).outputData
@@ -154,7 +150,7 @@ class VoteFailureOutputTest {
         assertArrayEquals(arrayOf("a1ice"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS))
         assertArrayEquals(arrayOf("Alice"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_LABELS))
         assertArrayEquals(
-            arrayOf(AbstainVoteChoice().toString()),
+            arrayOf("Abstain"),
             output.getStringArray(BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES)
         )
     }
@@ -164,24 +160,34 @@ class VoteFailureOutputTest {
         // The complement of the test above: already-cast results are not terminal, so a
         // mix of landed and already-cast votes must NOT be downgraded to a failure.
         val result = runWorker(listOf(
-            Triple(AbstainVoteChoice(), null, Exception("vote is already present")),
-            Triple(AbstainVoteChoice(), successfulVote("a1ice"), null)
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present")),
+            CastVoteResult("a1ice", UsernameVoteChoice.Abstain, null)
         ))
         assertTrue(result is ListenableWorker.Result.Success)
     }
 
     @Test
+    fun `an unconfirmed vote is a failure even when its diagnostic says already present`() {
+        // The SDK could not confirm the vote and its message is only a diagnostic. Read by its
+        // text it would be "already cast": the work would succeed, the screen would show the
+        // vote as submitted and stop watching it.
+        val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed("Masternode vote is already present")
+        val result = runWorker(listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, unconfirmed)))
+
+        assertTrue(result is ListenableWorker.Result.Failure)
+    }
+
+    @Test
     fun `all already-cast votes still reconcile as success`() {
-        val result = runWorker(listOf(Triple(AbstainVoteChoice(), null, Exception("vote is already present"))))
+        val result = runWorker(listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present"))))
         assertTrue(result is ListenableWorker.Result.Success)
     }
 
     @Test
     fun `an empty broadcast result for a real submission is a failure, not a silent success`() {
-        // broadcastUsernameVotes builds its list inside the per-masternode loop, so it
-        // returns EMPTY for a non-empty submission when no proTxHash matched the voting
-        // key, or when its per-masternode catch swallowed an identity fetch before any
-        // entry was added. Nothing was broadcast and nothing was confirmed already cast.
+        // broadcastUsernameVotes returns one entry per vote it attempted, so it returns EMPTY
+        // for a non-empty submission when no proTxHash matched the voting key. Nothing was
+        // broadcast and nothing was confirmed already cast.
         //
         // This only became user-visible once KEY_VOTE_CHOICES started carrying the
         // SUBMITTED choices: it used to be derived from the (empty) results, and
@@ -224,7 +230,7 @@ class VoteFailureOutputTest {
         // The complement: moving the event must not cost a genuine success its telemetry.
         val analytics = mockk<AnalyticsService>(relaxed = true)
         val result = runWorker(
-            listOf(Triple(AbstainVoteChoice(), successfulVote("a1ice"), null)),
+            listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, null)),
             analytics = analytics
         )
 
@@ -247,7 +253,7 @@ class VoteFailureOutputTest {
         assertArrayEquals(arrayOf("Alice"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_LABELS))
         assertArrayEquals(arrayOf("a1ice"), output.getStringArray(BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS))
         assertArrayEquals(
-            arrayOf(AbstainVoteChoice().toString()),
+            arrayOf("Abstain"),
             output.getStringArray(BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES)
         )
 
@@ -258,30 +264,22 @@ class VoteFailureOutputTest {
         assertEquals(Status.ERROR, BroadcastUsernameVotesOperation.convertState(info).status)
     }
 
-    private fun successfulVote(name: String): Vote {
-        val poll = mockk<ContestedDocumentResourceVotePoll> {
-            every { indexValues } returns listOf("dash", name)
-        }
-        return mockk { every { resourceVote.votePoll } returns poll }
-    }
-
     private fun failedOutput(error: Exception): Data {
-        val result = runWorker(listOf(Triple(AbstainVoteChoice(), null, error)))
+        val result = runWorker(listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, error)))
         assertTrue(result is ListenableWorker.Result.Failure)
         val output = (result as ListenableWorker.Result.Failure).outputData
         return Data.fromByteArray(output.toByteArray())
     }
 
     private fun runWorker(
-        results: List<Triple<ResourceVoteChoice, Vote?, Exception?>>,
+        results: List<CastVoteResult>,
         names: Array<String> = arrayOf("a1ice"),
         labels: Array<String> = arrayOf("Alice"),
-        choices: Array<String> = arrayOf(AbstainVoteChoice().toString()),
+        choices: Array<String> = arrayOf("Abstain"),
         analytics: AnalyticsService = mockk(relaxed = true),
         thrown: Exception? = null
     ): ListenableWorker.Result = runBlocking {
         val input = workDataOf(
-            BroadcastUsernameVotesWorker.KEY_PASSWORD to "test-password",
             BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS to names,
             BroadcastUsernameVotesWorker.KEY_LABELS to labels,
             BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES to choices,
@@ -291,18 +289,16 @@ class VoteFailureOutputTest {
         val parameters = mockk<WorkerParameters>(relaxed = true) {
             every { inputData } returns input
         }
-        val walletData = mockk<WalletData>(relaxed = true)
-        every { walletData.wallet!!.keyCrypter!!.deriveKey("test-password") } returns KeyParameter(ByteArray(32))
         val broadcaster = mockk<PlatformBroadcastService>()
         if (thrown == null) {
-            coEvery { broadcaster.broadcastUsernameVotes(any(), any(), any(), any()) } returns
+            coEvery { broadcaster.broadcastUsernameVotes(any(), any(), any()) } returns
                 results
         } else {
-            coEvery { broadcaster.broadcastUsernameVotes(any(), any(), any(), any()) } throws thrown
+            coEvery { broadcaster.broadcastUsernameVotes(any(), any(), any()) } throws thrown
         }
         val worker = BroadcastUsernameVotesWorker(
             RuntimeEnvironment.getApplication(), parameters, analytics, broadcaster,
-            mockk(relaxed = true), walletData, mockk(relaxed = true), mockk(relaxed = true)
+            mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true)
         )
         worker.doWorkWithBaseProgress()
     }

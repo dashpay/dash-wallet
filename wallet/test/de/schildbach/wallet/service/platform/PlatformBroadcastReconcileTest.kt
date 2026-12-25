@@ -77,7 +77,8 @@ class PlatformBroadcastReconcileTest {
         sdkDashPayWrites = sdkDashPayWrites,
         sdkIdentityVerifyWrites = mockk(relaxed = true),
         sdkWalletBinder = mockk(relaxed = true),
-        sdkMasternodeQueries = mockk(relaxed = true)
+        sdkMasternodeQueries = mockk(relaxed = true),
+        sdkVoteCasting = mockk(relaxed = true)
     )
 
     @Test

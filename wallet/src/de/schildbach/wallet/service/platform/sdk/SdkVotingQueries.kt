@@ -630,12 +630,19 @@ class SdkVotingQueries internal constructor(
          * safe even for un-validated input).
          */
         internal fun indexValuesJson(normalizedLabel: String): String {
-            // The pinned FFI treats an unescaped 0x prefix as binary, even for DPNS labels.
-            val text = if (normalizedLabel.startsWith("0x") || normalizedLabel.startsWith("\\")) {
-                "\\$normalizedLabel"
-            } else normalizedLabel
+            val text = contestedIndexText(normalizedLabel)
             val escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
             return "[\"dash\",\"$escaped\"]"
         }
     }
 }
+
+/**
+ * A text index value as the SDK's contested-resource calls take it, for reading a poll and for
+ * voting on it alike. The pinned FFI reads a value that starts with `0x` as hex bytes, and one
+ * that starts with a backslash as text with that backslash removed. So a label that itself starts
+ * with `0x` (the name "oxford" normalizes to `0xf0rd`) or with a backslash gets one backslash in
+ * front. Without it the call would address another poll, or fail as invalid hex.
+ */
+internal fun contestedIndexText(value: String): String =
+    if (value.startsWith("0x") || value.startsWith("\\")) "\\$value" else value

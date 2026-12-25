@@ -31,6 +31,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.database.entity.UsernameVote
 import de.schildbach.wallet.livedata.Status
+import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
 import de.schildbach.wallet.ui.dashpay.work.BroadcastUsernameVotesWorker
 import de.schildbach.wallet.ui.username.adapters.UsernameRequestGroupAdapter
 import de.schildbach.wallet.ui.username.adapters.UsernameRequestGroupView
@@ -49,10 +50,6 @@ import org.dash.wallet.common.util.KeyboardUtil
 import org.dash.wallet.common.util.getStringArrayOrDefault
 import org.dash.wallet.common.util.observe
 import org.dash.wallet.common.util.safeNavigate
-import org.dashj.platform.dpp.voting.AbstainVoteChoice
-import org.dashj.platform.dpp.voting.LockVoteChoice
-import org.dashj.platform.dpp.voting.ResourceVoteChoice
-import org.dashj.platform.dpp.voting.TowardsIdentity
 import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.ZoneId
@@ -406,43 +403,40 @@ class UsernameRequestsFragment : Fragment(R.layout.fragment_username_requests) {
         if (votes.isEmpty() || usernames.isEmpty()) {
             return
         }
-        val resourceVoteChoice = ResourceVoteChoice.from(votes.first())
-        val isCancelled = resourceVoteChoice == AbstainVoteChoice()
+        val voteChoice = UsernameVoteChoice.decode(votes.first())
+        val isCancelled = voteChoice == UsernameVoteChoice.Abstain
         val username = if (usernames.size > 1) getString(R.string.quick_vote) else usernames.first()
         if (isQuickVoting) {
             // show dialog about 1 vote left if necessary
             showQuickVotingResults(usernames)
         }
         val toastText = when (status) {
-            Status.SUCCESS -> when (resourceVoteChoice) {
-                is AbstainVoteChoice -> getString(R.string.cancel_submitted, username)
-                is LockVoteChoice -> getString(R.string.block_submitted, username)
-                is TowardsIdentity -> {
+            Status.SUCCESS -> when (voteChoice) {
+                UsernameVoteChoice.Abstain -> getString(R.string.cancel_submitted, username)
+                UsernameVoteChoice.Lock -> getString(R.string.block_submitted, username)
+                is UsernameVoteChoice.TowardsIdentity -> {
                     if (isQuickVoting) {
                         getString(R.string.quick_vote_submitted)
                     } else {
                         getString(R.string.vote_submitted, username)
                     }
                 }
-                else -> error("invalid vote choice: $resourceVoteChoice")
             }
-            Status.LOADING -> when (resourceVoteChoice) {
-                is AbstainVoteChoice -> getString(R.string.cancel_submitting, username)
-                is LockVoteChoice -> getString(R.string.block_submitting, username)
-                is TowardsIdentity -> {
+            Status.LOADING -> when (voteChoice) {
+                UsernameVoteChoice.Abstain -> getString(R.string.cancel_submitting, username)
+                UsernameVoteChoice.Lock -> getString(R.string.block_submitting, username)
+                is UsernameVoteChoice.TowardsIdentity -> {
                     if (isQuickVoting) {
                         getString(R.string.vote_submitting, username)
                     } else {
                         getString(R.string.vote_submitting, username)
                     }
                 }
-                else -> error("invalid vote choice: $resourceVoteChoice")
             }
-            Status.ERROR -> when (resourceVoteChoice) {
-                is AbstainVoteChoice -> getString(R.string.cancel_submitted_error, username)
-                is LockVoteChoice -> getString(R.string.block_submitted_error, username)
-                is TowardsIdentity -> getString(R.string.vote_submitted_error, username)
-                else -> error("invalid vote choice: $resourceVoteChoice")
+            Status.ERROR -> when (voteChoice) {
+                UsernameVoteChoice.Abstain -> getString(R.string.cancel_submitted_error, username)
+                UsernameVoteChoice.Lock -> getString(R.string.block_submitted_error, username)
+                is UsernameVoteChoice.TowardsIdentity -> getString(R.string.vote_submitted_error, username)
             }
             Status.CANCELED -> return
         }
