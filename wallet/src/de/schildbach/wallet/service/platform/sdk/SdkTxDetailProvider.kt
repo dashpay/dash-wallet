@@ -31,6 +31,7 @@ import org.dash.wallet.common.transactions.TransactionCategory
 import org.dashfoundation.dashsdk.keywallet.DecodedTransaction
 import org.dashfoundation.dashsdk.keywallet.TransactionDecoder
 import org.dashfoundation.dashsdk.persistence.DashDatabase
+import org.dashfoundation.dashsdk.persistence.WalletTransaction
 import org.dashfoundation.dashsdk.persistence.entities.TransactionEntity
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -395,6 +396,56 @@ internal suspend fun boundWalletRecordsOrEmpty(
     emptyMap()
 }
 
+/**
+ * The bound SDK wallet's own view of the stored transactions [wireTxids]
+ * (platform#7456, `TransactionDao.getWalletTransactions`): each shared
+ * `transactions` row with THIS wallet's amount, direction and fee, which stay
+ * null until Rust writes the wallet's accounting row. Only the transactions the
+ * wallet has a part in come back.
+ *
+ * Empty when the manager is not up or not exactly one wallet is loaded (a
+ * post-restore orphan not pruned yet): no wallet's figures rather than a guess
+ * at which wallet's. Callers treat a missing row as unknown, never as zero.
+ */
+internal suspend fun boundWalletTransactions(
+    sdkService: DashSdkService,
+    db: DashDatabase,
+    wireTxids: List<ByteArray>
+): List<WalletTransaction> {
+    if (wireTxids.isEmpty()) return emptyList()
+    val walletId = sdkService.walletManagerOrNull()?.wallets?.value?.keys?.singleOrNull()
+        ?.let(::walletIdFromHex) ?: return emptyList()
+    return db.transactionDao().getWalletTransactions(walletId, wireTxids)
+}
+
+/**
+ * The neutral record of [tx] as its wallet sees it, or null while Rust has not
+ * written the wallet's accounting row (amount or direction unknown): unknown,
+ * never a 0 amount or a guessed direction. Its fee is the wallet's own, null for
+ * a payment it did not fund in full.
+ */
+internal fun walletStoreRecordOf(tx: WalletTransaction): L1TxUiRecord? {
+    val net = tx.netAmount ?: return null
+    val direction = tx.direction ?: return null
+    return l1TxUiRecord(
+        txidWireBytes = tx.record.txid,
+        netAmountDuffs = net,
+        feeDuffs = tx.fee,
+        contextCode = tx.record.context,
+        directionCode = direction,
+        firstSeenSec = tx.record.firstSeen,
+        blockTimestampSec = tx.record.blockTimestamp
+    )
+}
+
+/**
+ * Whether [entity] is the SDK's TXO-parent stub ([L1TxUiRecord.isStoreStub]): no
+ * timestamp at all, written when an output lands before its transaction. Read from
+ * the shared row, so it needs no wallet accounting.
+ */
+internal fun isStoreStubRow(entity: TransactionEntity): Boolean =
+    entity.firstSeen <= 0L && entity.blockTimestamp <= 0
+
 /** Display-order txid hex → 32 wire-order bytes, or null when malformed. */
 internal fun displayTxIdToWireBytes(txIdDisplayHex: String): ByteArray? {
     if (txIdDisplayHex.length != 64 || !txIdDisplayHex.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
@@ -482,6 +533,12 @@ class SdkTxDetailProvider internal constructor(
     // rewrote; production passes [L1ShadowSyncService.storedNetsRepaired].
     // Used only by the two defaults that build walkers.
     onStoredNetsRepaired: (Int) -> Unit = {},
+    // The bound wallet's own amount, direction and fee for stored txids
+    // ([boundWalletTransactions], platform#7456): the per-wallet accounting the
+    // shared `transactions` row no longer exposes. A seam so host tests can
+    // supply it without a Room store.
+    private val walletTransactionsFor: suspend (DashDatabase, List<ByteArray>) -> List<WalletTransaction> =
+        { db, wireTxids -> boundWalletTransactions(sdkService, db, wireTxids) },
     // Batch form of [walletRecordFor] for bulk metadata imports: one walker pass
     // for many txids ([SdkTxStoreWalker.recordsByHex]), keyed by lowercase display hex.
     private val walletRecordsFor: suspend (DashDatabase, Collection<String>) -> Map<String, L1TxUiRecord> =
@@ -534,7 +591,7 @@ class SdkTxDetailProvider internal constructor(
         val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
         // The SDK's TXO-parent stub is not the transaction yet ([L1TxUiRecord.isStoreStub]): no
         // detail rather than a fabricated "Received +0", as the history list skips it.
-        if (storeRecordOf(entity).isStoreStub) return null
+        if (isStoreStubRow(entity)) return null
 
         val decoded = try {
             TransactionDecoder.decode(
@@ -620,9 +677,14 @@ class SdkTxDetailProvider internal constructor(
         // The fee the history list used: the store's, or — while the store still has it
         // NULL — Σin−Σout from the wallet's input TXOs, which the walker also uses
         // (persisted, or in memory for a pending send). See [correctedRecord].
+        // The wallet's own figures (platform#7456): the walker's record, else the wallet's
+        // accounting row. With neither, the amount and direction are unknown: no detail
+        // rather than a zero or a guessed direction.
+        val walletRecord = walletRecordFor(db, txIdDisplayHex.lowercase())
+        val storeRecord = walletStoreRecordFor(db, wireTxid)
         val record = correctedRecord(
-            storeRecordOf(entity),
-            walletRecord = walletRecordFor(db, txIdDisplayHex.lowercase()),
+            storeRecord ?: walletRecord ?: return null,
+            walletRecord = walletRecord,
             cacheEntry = cacheEntryFor(txIdDisplayHex),
             derivedFee = derivedFeeDuffs(decoded, inputFeeValues)
         )
@@ -661,18 +723,19 @@ class SdkTxDetailProvider internal constructor(
     }
 
     /**
-     * The neutral record of the SDK store row [entity], without its serialized
-     * transaction. Its fee is the stored one, which may be null.
+     * The bound wallet's record of the stored transaction [wireTxid] from its
+     * accounting row ([walletStoreRecordOf]), or null when no wallet is bound, the
+     * wallet has no part in it, Rust has not written the row yet, or the read fails.
+     * Null is unknown: the caller falls back to the walker's record or shows nothing.
      */
-    private fun storeRecordOf(entity: TransactionEntity): L1TxUiRecord = l1TxUiRecord(
-        txidWireBytes = entity.txid,
-        netAmountDuffs = entity.netAmount,
-        feeDuffs = entity.fee,
-        contextCode = entity.context,
-        directionCode = entity.direction,
-        firstSeenSec = entity.firstSeen,
-        blockTimestampSec = entity.blockTimestamp
-    )
+    private suspend fun walletStoreRecordFor(db: DashDatabase, wireTxid: ByteArray): L1TxUiRecord? = try {
+        walletTransactionsFor(db, listOf(wireTxid)).firstOrNull()?.let(::walletStoreRecordOf)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("wallet accounting read failed ({}); amount left unknown", e.javaClass.simpleName)
+        null
+    }
 
     /** The tx_display_cache row for [txIdDisplayHex], keyed by lowercase display hex. */
     private suspend fun cacheEntryFor(txIdDisplayHex: String): TxDisplayCacheEntry? =
@@ -680,7 +743,8 @@ class SdkTxDetailProvider internal constructor(
 
     /**
      * The record the history list was built from: the bound wallet's [walletRecord]
-     * when there is one, else [storeRecord] (the store row, see [storeRecordOf]),
+     * when there is one, else [storeRecord] (the wallet's accounting row, see
+     * [walletStoreRecordOf]),
      * with the tx_display_cache [cacheEntry] correction applied. [derivedFee] is the
      * Σin−Σout fee when the caller decoded the transaction, else null. Pure: the
      * caller fetches the inputs, one at a time for the detail sheet or once per
@@ -766,10 +830,13 @@ class SdkTxDetailProvider internal constructor(
             val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
             // A TXO-parent stub is not the transaction yet: a caller's own fallback row (or none)
             // rather than a row dated 1970 with a zero value.
-            val storeRecord = storeRecordOf(entity).takeUnless { it.isStoreStub } ?: return null
+            if (isStoreStubRow(entity)) return null
+            // No amount and direction for the wallet yet (no walker record, no accounting row):
+            // the caller's fallback row rather than a zero value.
+            val walletRecord = walletRecordFor(db, txIdDisplayHex)
             correctedRecord(
-                storeRecord,
-                walletRecord = walletRecordFor(db, txIdDisplayHex),
+                walletStoreRecordFor(db, wireTxid) ?: walletRecord ?: return null,
+                walletRecord = walletRecord,
                 cacheEntry = cacheEntryFor(txIdDisplayHex),
                 derivedFee = null
             ).toDefaultMetadata()
@@ -793,7 +860,11 @@ class SdkTxDetailProvider internal constructor(
         return try {
             val db = sdkService.databaseOrNull() ?: return null
             val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
-            val record = storeRecordOf(entity).takeUnless { it.isStoreStub } ?: return null
+            if (isStoreStubRow(entity)) return null
+            // Whether to read the inputs follows the wallet's direction; while its accounting
+            // row is unwritten that is unknown, so no addresses rather than a received
+            // payment's sender inputs counted as ours.
+            val record = walletStoreRecordFor(db, wireTxid) ?: return null
             val decoded = TransactionDecoder.decode(
                 entity.transactionData,
                 toSdkNetwork(Constants.NETWORK_PARAMETERS)
@@ -842,16 +913,28 @@ class SdkTxDetailProvider internal constructor(
         if (txIds.isEmpty()) return emptyMap()
         return try {
             val db = sdkService.databaseOrNull() ?: return emptyMap()
-            val txDao = db.transactionDao()
-            // Only the payload-free record is kept per txid: an entity carries the
-            // serialized transaction, and a restore's re-merge can batch thousands.
-            val storeRecords = LinkedHashMap<String, Pair<TxId, L1TxUiRecord>>()
+            val txIdByHex = LinkedHashMap<String, Pair<TxId, ByteArray>>()
             for (txId in txIds) {
                 val hex = txId.toString().lowercase()
                 val wire = displayTxIdToWireBytes(hex) ?: continue
-                // A TXO-parent stub is not the transaction yet: no metadata from it.
-                txDao.getByTxid(wire)?.let(::storeRecordOf)?.takeUnless { it.isStoreStub }
-                    ?.let { storeRecords[hex] = txId to it }
+                txIdByHex[hex] = txId to wire
+            }
+            // The wallet's own rows (platform#7456), one chunk at a time. Only the
+            // payload-free record is kept per txid: a row carries the serialized
+            // transaction, and a restore's re-merge can batch thousands. A TXO-parent
+            // stub is not the transaction yet: no metadata from it. A null record is a
+            // transaction whose accounting row Rust has not written yet.
+            val heldRecords = HashMap<String, L1TxUiRecord?>()
+            for (chunk in txIdByHex.values.map { it.second }.chunked(CACHE_READ_CHUNK)) {
+                for (tx in walletTransactionsFor(db, chunk)) {
+                    if (isStoreStubRow(tx.record)) continue
+                    heldRecords[displayHexOf(tx.record.txid)] = walletStoreRecordOf(tx)
+                }
+            }
+            // In the caller's order, not the history order the read returns.
+            val storeRecords = LinkedHashMap<String, L1TxUiRecord?>()
+            for (hex in txIdByHex.keys) {
+                if (hex in heldRecords) storeRecords[hex] = heldRecords[hex]
             }
             if (storeRecords.isEmpty()) return emptyMap()
 
@@ -859,15 +942,19 @@ class SdkTxDetailProvider internal constructor(
             val cacheEntries = storeRecords.keys.chunked(CACHE_READ_CHUNK)
                 .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
                 .associateBy { it.rowId.lowercase() }
-            storeRecords.entries.associate { (hex, txIdAndRecord) ->
-                val (txId, storeRecord) = txIdAndRecord
+            // No amount and direction for the wallet yet (no walker record, no accounting
+            // row): left out, so the caller keeps its own fallback row.
+            storeRecords.entries.mapNotNull { (hex, storeRecord) ->
+                val txId = txIdByHex[hex]?.first ?: return@mapNotNull null
+                val walletRecord = walletRecords[hex]
+                val base = storeRecord ?: walletRecord ?: return@mapNotNull null
                 txId to correctedRecord(
-                    storeRecord,
-                    walletRecord = walletRecords[hex],
+                    base,
+                    walletRecord = walletRecord,
                     cacheEntry = cacheEntries[hex],
                     derivedFee = null
                 ).toDefaultMetadata()
-            }
+            }.toMap()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
