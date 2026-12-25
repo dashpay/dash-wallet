@@ -28,8 +28,11 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.money.Dash
 import org.junit.Assert.assertEquals
@@ -241,6 +244,41 @@ class SignTopUpTest {
         } catch (e: java.io.IOException) {
             assertFalse(sent)
         }
+    }
+
+    @Test
+    fun `the last check comes after the mark, and a refusal takes the mark back`() = runTest {
+        sending(ExternalSendResult.Sent(null))
+        try {
+            pay {
+                assertEquals(needed, awaited.credits[OWNER])
+                throw IllegalStateException("expired")
+            }
+            fail("must not be paid")
+        } catch (e: IllegalStateException) {
+            assertTrue(awaited.credits.isEmpty())
+        }
+        coVerify(exactly = 0) { sends.send(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `a second top-up meanwhile is not sent and leaves the mark of the first`() = runTest {
+        val sent = CompletableDeferred<ExternalSendResult>()
+        coEvery { sends.send(any(), any(), any(), any(), any()) } coAnswers { sent.await() }
+        val first = async { pay() }
+        runCurrent()
+        assertEquals(TopUpResult.NOT_SENT, pay())
+        assertEquals(needed, awaited.credits[OWNER])
+        sent.complete(ExternalSendResult.Sent(null))
+        assertEquals(TopUpResult.UNKNOWN, first.await())
+        assertTrue(topUp.offer(OWNER, cost, balance)!!.mayRepeat)
+    }
+
+    @Test
+    fun `a top-up that has not arrived is marked, also when another one settled the mark meanwhile`() = runTest {
+        sending(ExternalSendResult.Sent(null)) { awaited.credits.clear() }
+        assertEquals(TopUpResult.UNKNOWN, pay())
+        assertEquals(needed, awaited.credits[OWNER])
     }
 
     @Test
