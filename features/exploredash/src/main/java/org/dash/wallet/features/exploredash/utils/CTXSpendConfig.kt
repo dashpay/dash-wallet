@@ -64,12 +64,18 @@ open class CTXSpendConfig protected constructor(
     private val sessionMutex = Mutex()
 
     /** Identifies the signed-in session: another one after a sign-in, a sign-out or a wallet reset. */
-    @Volatile
-    var session: Int = 0
-        private set
+    private var session: Int = 0
+
+    /** The tokens and the session they belong to. */
+    class SessionTokens(val session: Int, val accessToken: String?, val refreshToken: String?)
+
+    /** One read of them all, never the tokens of a session that is being cleared with the number of the next. */
+    suspend fun sessionTokens(): SessionTokens = sessionMutex.withLock {
+        SessionTokens(session, getSecuredData(PREFS_KEY_ACCESS_TOKEN), getSecuredData(PREFS_KEY_REFRESH_TOKEN))
+    }
 
     /**
-     * Saves the tokens of a sign-in or, with [ofSession] (the [session] read before asking), of a refresh.
+     * Saves the tokens of a sign-in or, with [ofSession] (from the [sessionTokens] it was asked with), of a refresh.
      *
      * @return false, with nothing saved, when [ofSession] has ended meanwhile: the tokens would sign the user,
      *   or the wallet that replaced theirs, in to the old account
