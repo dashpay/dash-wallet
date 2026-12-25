@@ -52,11 +52,11 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.Barcode
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
-import org.dash.wallet.features.exploredash.data.dashspend.model.namedRefund
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.CardsRelayOrderLookupError
+import org.dash.wallet.features.exploredash.repository.CardsRelayRefundChecker
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
@@ -119,7 +119,8 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val piggyCardsRepository: PiggyCardsRepository,
     private val cardsRelayRepository: CardsRelayRepository,
     private val walletData: WalletDataProvider,
-    private val ctxSpendConfig: CTXSpendConfig
+    private val ctxSpendConfig: CTXSpendConfig,
+    private val refundChecker: CardsRelayRefundChecker
 ) : ViewModel() {
     companion object {
         private val log = LoggerFactory.getLogger(GiftCardDetailsViewModel::class.java)
@@ -563,7 +564,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     }
                     txNotFoundReads = 0
                     val giftCard = giftCards.firstOrNull()
-                    if (isCardsRelay && giftCard != null) recordRefund(txid, giftCard)
+                    if (isCardsRelay && giftCard != null) refundChecker.record(TxId.wrap(txid), giftCard)
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -951,21 +952,6 @@ class GiftCardDetailsViewModel @Inject constructor(
         }.join()
 
         logOnPurchaseEvents(card)
-    }
-
-    /**
-     * Keeps the refund CardsRelay names, for the transaction list. Only a label and a default tax category
-     * depend on it, so a failure doesn't stop the order from being shown.
-     */
-    private suspend fun recordRefund(txid: String, giftCard: GiftCardInfo) {
-        val refundTxId = giftCard.namedRefund() ?: return
-        try {
-            giftCardDao.recordRefund(TxId.wrap(txid), refundTxId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("could not record the refund of the order paid by {}", txid, e)
-        }
     }
 
     /** Some cards of a fulfilled multi-card CardsRelay order could not be issued and are refunded. */

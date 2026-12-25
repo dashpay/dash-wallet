@@ -38,6 +38,7 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CardsRelayRefundChecker
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetailsViewModel
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardUIState
@@ -122,7 +123,8 @@ class GiftCardDetailsCardsRelayTest {
             mock(),
             cardsRelayRepository,
             mock(),
-            mock()
+            mock(),
+            CardsRelayRefundChecker(giftCardDao, { cardsRelayRepository }, mock())
         ).also { viewModels.add(it) }
     }
 

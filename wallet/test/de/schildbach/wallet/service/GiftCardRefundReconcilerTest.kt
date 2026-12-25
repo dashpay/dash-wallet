@@ -23,9 +23,14 @@ import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.GiftCardRefund
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
+import org.dash.wallet.features.exploredash.data.explore.PaidGiftCardOrder
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -147,6 +152,7 @@ class GiftCardRefundReconcilerTest {
     @Test
     fun `a second refund named for an order replaces the first and keeps its label`() = runBlocking {
         val dao = db.giftCardDao()
+        order()
         dao.recordRefund(payment, incoming)
         dao.setRefundLabeled(payment, incoming)
         dao.recordRefund(payment, incoming)
@@ -154,5 +160,31 @@ class GiftCardRefundReconcilerTest {
 
         dao.recordRefund(payment, otherIncoming)
         assertEquals(GiftCardRefund(payment, otherIncoming, incoming), dao.getRefund(payment))
+    }
+
+    @Test
+    fun `a refund of an order the wallet no longer has is not recorded`() = runBlocking {
+        db.giftCardDao().recordRefund(payment, incoming)
+        assertTrue(db.giftCardDao().getRefunds().isEmpty())
+    }
+
+    @Test
+    fun `paid orders are the provider's recent ones, one entry per payment`() = runBlocking {
+        val dao = db.giftCardDao()
+        suspend fun order(txId: TxId, service: String, timestamp: Long, orderId: String?) {
+            repeat(2) { dao.insertGiftCard(GiftCard(txId, note = orderId, index = it)) }
+            db.transactionMetadataDao().insert(
+                TransactionMetadata(txId, timestamp, Coin.COIN, TransactionCategory.Sent, service = service)
+            )
+        }
+        order(payment, ServiceName.CardsRelay, 2_000L, "order-1")
+        order(incoming, ServiceName.CardsRelay, 3_000L, null)
+        order(otherIncoming, ServiceName.CardsRelay, 999L, "old")
+        order(TxId.wrap("c1".repeat(32)), ServiceName.PiggyCards, 2_000L, "other provider")
+
+        assertEquals(
+            listOf(PaidGiftCardOrder(incoming, null), PaidGiftCardOrder(payment, "order-1")),
+            dao.observePaidOrders(ServiceName.CardsRelay, 1_000L).first()
+        )
     }
 }

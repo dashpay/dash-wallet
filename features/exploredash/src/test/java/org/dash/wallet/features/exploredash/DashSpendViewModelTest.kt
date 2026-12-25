@@ -688,6 +688,7 @@ class DashSpendViewModelTest {
                 mock(),
                 mock(),
                 mock(),
+                mock(),
                 mock()
             )
             reopened.init(txId)

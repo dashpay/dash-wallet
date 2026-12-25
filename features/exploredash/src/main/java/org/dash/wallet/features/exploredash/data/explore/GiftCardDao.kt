@@ -29,6 +29,9 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.GiftCardRefund
 
+/** An order whose payment is in the wallet; [orderId] is null for one restored without it. */
+data class PaidGiftCardOrder(val txId: TxId, val orderId: String?)
+
 /**
  * txId query parameters are the raw 32 bytes of the transaction id (`Sha256Hash.bytes` /
  * `TxIds.toBytes(hex)`) — the same BLOB the Room type converter stores for [GiftCard.txId].
@@ -66,9 +69,24 @@ interface GiftCardDao {
 
     // Refunds of gift card orders
 
-    /** Records the refund the provider names, over another it named before. */
+    /** The orders placed with [service] and paid at or after [since], in milliseconds. */
+    @Query(
+        """
+        SELECT c.txId AS txId, MAX(c.note) AS orderId FROM gift_cards c
+        JOIN transaction_metadata m ON m.txId = c.txId
+        WHERE m.service = :service AND m.timestamp >= :since
+        GROUP BY c.txId ORDER BY m.timestamp DESC
+    """
+    )
+    fun observePaidOrders(service: String, since: Long): Flow<List<PaidGiftCardOrder>>
+
+    /**
+     * Records the refund the provider names, over another it named before. Not for an order the wallet no
+     * longer has: an answer can arrive after a wallet reset.
+     */
     @Transaction
     suspend fun recordRefund(paymentTxId: TxId, refundTxId: TxId) {
+        if (getCardCountForTransaction(paymentTxId.bytes) == 0) return
         if (insertRefund(GiftCardRefund(paymentTxId, refundTxId)) == -1L) updateRefund(paymentTxId, refundTxId)
     }
 

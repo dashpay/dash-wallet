@@ -101,6 +101,7 @@ import org.dash.wallet.common.transactions.TransactionWrapperFactory;
 import de.schildbach.wallet.transactions.WalletTransactionFilter;
 import org.dash.wallet.common.transactions.TransactionWrapper;
 import org.dash.wallet.features.exploredash.ExploreSyncWorker;
+import org.dash.wallet.features.exploredash.repository.CardsRelayRefundChecker;
 import org.dash.wallet.integrations.coinbase.service.CoinBaseClientConstants;
 
 import ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy;
@@ -377,6 +378,8 @@ public class WalletApplication extends MultiDexApplication
     de.schildbach.wallet.service.platform.sdk.CutoverUiDataService cutoverUiDataService;
     @Inject
     SwapTrackingService swapTrackingService;
+    @Inject
+    CardsRelayRefundChecker cardsRelayRefundChecker;
     @Inject
     de.schildbach.wallet.service.platform.sdk.SeamOutputLockRegistry seamOutputLockRegistry;
     // Lazy: only reset on Reset Wallet; never constructed at startup for that.
@@ -675,6 +678,9 @@ public class WalletApplication extends MultiDexApplication
 
         // resume status polling for any DEX swaps still in flight
         runStartupStage(-1, "SWAP_TRACKING", swapTrackingService::start);
+
+        // record refunds of recent CardsRelay orders whose details aren't open
+        runStartupStage(-1, "CARDSRELAY_REFUNDS", cardsRelayRefundChecker::start);
 
         // THE LAUNCH-COMPLETE MILESTONE. Everything that can crash-loop the app
         // is behind us, so this launch counts as a SUCCESS right now and the
