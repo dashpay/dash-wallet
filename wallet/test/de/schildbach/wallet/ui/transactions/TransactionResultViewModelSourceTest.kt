@@ -36,6 +36,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
 import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
 import de.schildbach.wallet.util.toTxId
+import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import de.schildbach.wallet.ui.TransactionResultViewModel
@@ -48,6 +49,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -592,5 +594,39 @@ class TransactionResultViewModelSourceTest {
 
         assertEquals(tx, vm.transaction.awaitValue())
         coVerify(exactly = 0) { sdkTxDetailProvider.load(any()) }
+    }
+
+    @Test
+    fun `a refund with no metadata row is a transfer in, also when recognized with the sheet open`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns
+            detail().copy(netAmountDuffs = 100_000L, direction = L1TxUiDirection.INCOMING)
+        var category: TaxCategory? = null
+        coEvery { transactionMetadataProvider.getDefaultTaxCategory(txId.toTxId()) } answers { category }
+        // no row, before the refund is recognized and after: the provider emits null each time
+        val rowReads = MutableSharedFlow<TransactionMetadata?>(replay = 1)
+        rowReads.tryEmit(null)
+        coEvery { transactionMetadataProvider.observeTransactionMetadata(txId.toTxId()) } returns rowReads
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId)
+        fun awaitCategory(expected: TaxCategory?) = runBlocking {
+            withTimeout(5_000) { vm.transactionMetadata.first { it.taxCategory == expected } }
+        }
+        assertEquals(TaxCategory.Income, awaitCategory(null).defaultTaxCategory)
+
+        category = TaxCategory.TransferIn
+        rowReads.tryEmit(null)
+        awaitCategory(TaxCategory.TransferIn)
+
+        // a tap moves on from what is shown; the row it creates holds only the user's choice
+        vm.toggleTaxCategory()
+        coVerify(timeout = 5_000) {
+            transactionMetadataProvider.setTransactionTaxCategory(
+                txId.toTxId(),
+                TaxCategory.Income,
+                any(),
+                match { it.taxCategory == null }
+            )
+        }
     }
 }

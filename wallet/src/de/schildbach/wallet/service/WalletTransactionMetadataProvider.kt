@@ -853,7 +853,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
      * swap's receive address), or null. See [getAddressMetadata]. A gift card refund is the
      * user's own money coming back, so it is a Transfer In.
      */
-    private suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? =
+    override suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? =
         if (giftCardDao.isRefund(txId)) TaxCategory.TransferIn else getAddressMetadata(txId)?.taxCategory
 
     /**

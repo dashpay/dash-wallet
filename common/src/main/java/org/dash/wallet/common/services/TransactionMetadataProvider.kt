@@ -88,6 +88,13 @@ interface TransactionMetadataProvider {
     fun observeTransactionMetadata(txId: TxId): Flow<TransactionMetadata?>
 
     /**
+     * The tax category [txId] has until the user chooses one: Transfer In for a gift card refund, else its
+     * address mark's. Null when neither applies, and its direction decides. [getTransactionMetadata] and
+     * [observeTransactionMetadata] already fill it in; this is for a transaction that has no row.
+     */
+    suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory?
+
+    /**
      * Mark a transaction as DashSpend gift card expense with an icon.
      *
      * @param fallbackMetadata the row to create when there is none and neither the wallet nor the

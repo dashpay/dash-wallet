@@ -666,7 +666,11 @@ class TransactionResultViewModel @Inject constructor(
                 // Fall back to a default-bearing metadata built from the SDK
                 // detail so the sheet shows the default label promptly. dashj
                 // txs always have a row, so this fallback is never hit for them.
-                _transactionMetadata.value = metadata ?: defaultSdkTxMetadata()
+                // A refund or an address mark sets its category as it would a row's;
+                // the stream emits again, still null, when a refund is recognized.
+                _transactionMetadata.value = metadata ?: defaultSdkTxMetadata()?.copy(
+                    taxCategory = transactionMetadataProvider.getDefaultTaxCategory(txId.toTxId())
+                )
             }
         }
     }
@@ -674,11 +678,11 @@ class TransactionResultViewModel @Inject constructor(
     /**
      * A default (no user-set category) [TransactionMetadata] for the current
      * SDK-only transaction, derived from [sdkTxDetail]. Used both to seed the
-     * sheet's display promptly and as the row to persist a user's edit against
-     * (the dashj wallet has no Transaction to create one from). Its null
-     * taxCategory makes the binder show the default label — Income for a
-     * receive, Expense for a send — matching dashj txs. Null when there is no
-     * SDK detail (a dashj tx).
+     * sheet's display promptly (with the provider's default category, when it
+     * has one) and as the row to persist a user's edit against (the dashj
+     * wallet has no Transaction to create one from). A null taxCategory makes
+     * the binder show the default label — Income for a receive, Expense for a
+     * send — matching dashj txs. Null when there is no SDK detail (a dashj tx).
      */
     private fun defaultSdkTxMetadata(): TransactionMetadata? = _sdkTxDetail.value?.toDefaultMetadata()
 
