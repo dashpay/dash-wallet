@@ -53,6 +53,8 @@ class DashPayConfigShieldedBalanceCacheTest {
     @Before
     fun setUp() = runBlocking {
         cfg = DashPayConfig(RuntimeEnvironment.getApplication(), mockk<WalletDataProvider>(relaxed = true))
+        // The constructor seeds flags on Dispatchers.IO; a write still under way would race the test.
+        cfg.initialSeeding.join()
         cfg.clearAll()
     }
 

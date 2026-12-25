@@ -96,7 +96,19 @@ data class SdkTxDetail(
      * sheet shows as "Amount locked" and To. Null for every other transaction, or when
      * the lock could not be read.
      */
-    val shieldLock: ShieldLockDetail? = null
+    val shieldLock: ShieldLockDetail? = null,
+    /**
+     * True when [outputAddresses] came back empty specifically because
+     * ownership of an OUTGOING output could not be resolved — a known
+     * output's TXO mirror row hasn't landed yet, or the bound-wallet count
+     * is ambiguous ([ownershipUnknown], both DW-1659's own guard and the
+     * pre-existing #1655 case it reuses the flag from). Both are transient:
+     * a reload can resolve them once the mirror write lands or the wallet
+     * binding settles, unlike the permanent withholding for an undecodable
+     * payment output. False (not withheld, or withheld for a reason a
+     * reload cannot fix) by default.
+     */
+    val recipientsPendingMirror: Boolean = false
 ) {
     /** True when the wallet's balance decreased (sent / internal move). */
     val isSent: Boolean get() = netAmountDuffs < 0 || direction == L1TxUiDirection.OUTGOING ||
@@ -226,6 +238,13 @@ internal fun buildSdkTxDetail(
     val fee = record.feeDuffs ?: derivedFeeDuffs(decoded, inputTxoValues)
 
     val allOutputAddresses = outputs.mapNotNull { it.address }.distinct()
+    // Checked for OUTGOING only, but hoisted above the `when` so
+    // `recipientsPendingMirror` below can tell "withheld because a mirror
+    // write is still in flight" (reload-able) apart from "withheld because
+    // an output's address could never be resolved" (permanent).
+    val hasUnresolvedPaymentOutput = outputs.any {
+        it.address == null && it.scriptPubkey.firstOrNull() != OP_RETURN
+    }
     val outputAddresses = when (record.direction) {
         L1TxUiDirection.OUTGOING -> {
             // External recipients; when every output pays the wallet back
@@ -243,9 +262,6 @@ internal fun buildSdkTxDetail(
             // excluded from that check — they are known data-only outputs,
             // not unresolved recipients.
             val external = allOutputAddresses.filter { it !in myOutputAddresses }
-            val hasUnresolvedPaymentOutput = outputs.any {
-                it.address == null && it.scriptPubkey.firstOrNull() != OP_RETURN
-            }
             when {
                 hasUnresolvedPaymentOutput || ownershipUnknown -> emptyList()
                 external.isNotEmpty() -> external
@@ -257,6 +273,8 @@ internal fun buildSdkTxDetail(
         // showing the sender's change address as "received at" would lie.
         L1TxUiDirection.INCOMING -> allOutputAddresses.filter { it in myOutputAddresses }
     }
+    val recipientsPendingMirror = record.direction == L1TxUiDirection.OUTGOING &&
+        ownershipUnknown && !hasUnresolvedPaymentOutput
 
     // Sender addresses: shown for wallet-authored spends only (dashj detail
     // parity — a received tx shows no "from"). Wallet TXO rows are the
@@ -288,7 +306,8 @@ internal fun buildSdkTxDetail(
         hasOpReturn = outputs.any { it.scriptPubkey.firstOrNull() == OP_RETURN },
         decodeFailed = decoded == null,
         assetLockKind = assetLockKind,
-        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true }
+        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true },
+        recipientsPendingMirror = recipientsPendingMirror
     )
 }
 
@@ -504,6 +523,39 @@ internal suspend fun foreignContactTxoExclusion(
     null
 }
 
+/**
+ * Which of [candidates] are this wallet's own tracked addresses —
+ * [SdkTxStoreWalker]'s own wallet-scoped, external-account-excluded
+ * `core_addresses` query ([knownWalletAddressesAmong]), resolved to this
+ * bound SDK wallet. [load]'s output walk uses this to tell a not-yet-
+ * persisted TXO row for an output THIS WALLET actually tracks (an in-flight
+ * mirror write for, e.g., a change output — DW-1659) apart from an output
+ * that genuinely pays an external party, whose absence from `txos` is
+ * expected and permanent. [candidates] is this transaction's own output
+ * addresses, never the whole wallet — an ordinary external payee's output
+ * also has no TXO row, so the lookup runs on most outgoing detail views and
+ * must stay bounded to this one transaction's candidates.
+ *
+ * Null — not empty — when the wallet isn't resolvable or the read fails:
+ * an empty result would read as "nothing is ours", which is exactly the
+ * wrong default for a guard whose job is to catch outputs that ARE ours.
+ */
+internal suspend fun knownWalletAddressesOrNull(
+    sdkService: DashSdkService,
+    db: DashDatabase,
+    candidates: Collection<String>
+): Set<String>? = try {
+    val loadedWalletIds = sdkService.walletManagerOrNull()?.wallets?.value?.keys ?: emptySet()
+    val walletId = loadedWalletIds.singleOrNull()?.let(::walletIdFromHex) ?: return null
+    withContext(Dispatchers.IO) { knownWalletAddressesAmong(db, walletId, candidates) }
+} catch (e: CancellationException) {
+    throw e
+} catch (t: Throwable) {
+    LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
+        .warn("known-wallet-address lookup failed; the TXO mirror-completeness guard is left unknown", t)
+    null
+}
+
 // ── The provider ──────────────────────────────────────────────────────
 
 /**
@@ -637,8 +689,30 @@ class SdkTxDetailProvider internal constructor(
                 ownershipUnknown = true
             } else {
                 val (externalAccountIds, externalAddresses) = exclusion
-                decoded?.outputs?.forEachIndexed { index, _ ->
-                    val txo = txoDao.getByOutpoint(txoOutpoint(wireTxid, index)) ?: return@forEachIndexed
+                val outputAddressCandidates = decoded?.outputs.orEmpty().mapNotNull { it.address }.distinct()
+                var knownWalletAddresses: Set<String>? = null
+                var knownWalletAddressesAttempted = false
+                decoded?.outputs?.forEachIndexed { index, output ->
+                    val txo = txoDao.getByOutpoint(txoOutpoint(wireTxid, index))
+                    if (txo == null) {
+                        // A missing TXO row is ordinarily just an external payee (never
+                        // mirrored at all), but when the output pays an address THIS
+                        // WALLET tracks, the row is still in flight (the SDK's async
+                        // mirror write for a just-broadcast change output, DW-1659) —
+                        // not a real external recipient. Same completeness guard as
+                        // SdkTxStoreWalker.firstUnmirroredKnownOutput, applied per-output;
+                        // resolved lazily since the common case never needs it.
+                        if (output.address != null && !ownershipUnknown) {
+                            if (!knownWalletAddressesAttempted) {
+                                knownWalletAddresses =
+                                    knownWalletAddressesOrNull(sdkService, db, outputAddressCandidates)
+                                knownWalletAddressesAttempted = true
+                            }
+                            val known = knownWalletAddresses
+                            if (known == null || output.address in known) ownershipUnknown = true
+                        }
+                        return@forEachIndexed
+                    }
                     val isForeign = isForeignTxo(
                         txo.accountId, txo.coreAddressId, txo.address, externalAccountIds, externalAddresses
                     )
