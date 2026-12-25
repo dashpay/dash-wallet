@@ -835,7 +835,17 @@ class WalletTransactionMetadataProvider @Inject constructor(
         }
     }
 
-    override suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata? {
+    override suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata? =
+        loadOrImportMetadata(txId) { getDefaultTaxCategory(txId) }
+
+    override suspend fun getTransactionMetadataToPublish(txId: TxId): TransactionMetadata? =
+        loadOrImportMetadata(txId) { getAddressMetadata(txId)?.taxCategory }
+
+    /** The row for [txId], imported first when missing, with [defaultTaxCategory] if the user chose none. */
+    private suspend fun loadOrImportMetadata(
+        txId: TxId,
+        defaultTaxCategory: suspend () -> TaxCategory?
+    ): TransactionMetadata? {
         var transactionMetadata = transactionMetadataDao.load(txId)
         if (transactionMetadata == null) {
             insertTransactionMetadata(txId, false)
@@ -843,7 +853,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
         transactionMetadata = transactionMetadataDao.load(txId)
         if (transactionMetadata != null && transactionMetadata.taxCategory == null) {
-            transactionMetadata.taxCategory = getDefaultTaxCategory(txId)
+            transactionMetadata.taxCategory = defaultTaxCategory()
         }
         return transactionMetadata
     }

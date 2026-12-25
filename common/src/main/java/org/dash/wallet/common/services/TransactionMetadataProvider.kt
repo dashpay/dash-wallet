@@ -85,6 +85,12 @@ interface TransactionMetadataProvider {
      * category is filled from address metadata. Null when no row can be made.
      */
     suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata?
+    /**
+     * [getTransactionMetadata] for saving to Dash Platform. A gift card refund's Transfer In is left out unless
+     * the user chose it: it would come back as the user's choice, and stay if the provider later names another
+     * refund. An address mark's category is kept: it does not change, and a restored wallet has no marks.
+     */
+    suspend fun getTransactionMetadataToPublish(txId: TxId): TransactionMetadata?
     fun observeTransactionMetadata(txId: TxId): Flow<TransactionMetadata?>
 
     /**

@@ -2482,7 +2482,7 @@ class PlatformSynchronizationService @Inject constructor(
             } else {
                 val previouslySavedItems = transactionMetadataDocumentDao.getTransactionMetadata(txId)
                 val previouslySaved = mergeTransactionMetadataDocuments(Sha256Hash.wrap(tx.txId), previouslySavedItems)
-                val currentItem = transactionMetadataProvider.getTransactionMetadata(txId)!!
+                val currentItem = transactionMetadataProvider.getTransactionMetadataToPublish(txId)!!
                 val giftCard = giftCardDao.getCardForTransaction(Sha256Hash.wrap(tx.txId).bytes)
 
                 if (!previouslySaved.compare(currentItem, giftCard.firstOrNull())) {
@@ -2525,7 +2525,7 @@ class PlatformSynchronizationService @Inject constructor(
             txes.forEachIndexed { i, tx ->
                 if (tx.updateTimeMillis >= alreadySaved) {
                     val txHash = Sha256Hash.wrap(tx.txId)
-                    transactionMetadataProvider.getTransactionMetadata(txHash.toTxId())?.let { metadata ->
+                    transactionMetadataProvider.getTransactionMetadataToPublish(txHash.toTxId())?.let { metadata ->
                         val giftCard = giftCardDao.getCardForTransaction(txHash.bytes)
 
                         // make sure it is not already saved?

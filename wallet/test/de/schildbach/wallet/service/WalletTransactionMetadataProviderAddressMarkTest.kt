@@ -199,4 +199,18 @@ class WalletTransactionMetadataProviderAddressMarkTest {
         table[withdrawalTxId] = row(withdrawalTxId, sent = false, taxCategory = TaxCategory.Income)
         assertEquals(TaxCategory.Income, provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
     }
+
+    @Test
+    fun `a refund's category is not published as a choice, an address mark's still is`() = runTest {
+        refunds += withdrawalTxId
+        marks.removeAll { it.taxCategory == TaxCategory.TransferIn }
+
+        assertEquals(TaxCategory.TransferIn, provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
+        assertNull(provider.getTransactionMetadataToPublish(withdrawalTxId)?.taxCategory)
+        assertEquals(TaxCategory.TransferOut, provider.getTransactionMetadataToPublish(depositTxId)?.taxCategory)
+
+        // the user's own choice is published
+        table[withdrawalTxId] = row(withdrawalTxId, sent = false, taxCategory = TaxCategory.TransferIn)
+        assertEquals(TaxCategory.TransferIn, provider.getTransactionMetadataToPublish(withdrawalTxId)?.taxCategory)
+    }
 }

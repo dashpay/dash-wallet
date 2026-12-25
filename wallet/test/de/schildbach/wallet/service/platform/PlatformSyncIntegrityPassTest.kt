@@ -40,6 +40,13 @@ import org.dashj.platform.sdk.client.ClientAppDefinition
 import org.dashj.platform.sdk.platform.Contracts
 import org.dashj.platform.sdk.platform.Documents
 import org.dashj.platform.sdk.platform.Platform
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
+import org.dash.wallet.common.data.TaxCategory
+import org.dash.wallet.common.data.TxId
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.transactions.TransactionCategory
+import org.dash.wallet.common.transactions.TxInfo
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,22 +124,31 @@ class PlatformSyncIntegrityPassTest {
         coEvery { getProfileDocumentsOrNull(any()) } returns emptyList()
     }
 
-    private fun service() = PlatformSynchronizationService(
+    private fun service(
+        metadataProvider: TransactionMetadataProvider = mockk(relaxed = true),
+        seam: org.dash.wallet.common.WalletDataProvider = mockk(relaxed = true)
+    ) = PlatformSynchronizationService(
         platform = platform,
         platformRepo = platformRepo,
         analytics = mockk(relaxed = true),
         config = mockk(relaxed = true),
         walletApplication = walletApplication,
-        transactionMetadataProvider = mockk(relaxed = true),
+        transactionMetadataProvider = metadataProvider,
         transactionMetadataChangeCacheDao = mockk(relaxed = true),
-        transactionMetadataDocumentDao = mockk(relaxed = true),
+        transactionMetadataDocumentDao = mockk(relaxed = true) {
+            coEvery { getTransactionMetadata(any()) } returns emptyList()
+        },
         blockchainIdentityDataDao = mockk(relaxed = true) {
             coEvery { load() } returns identityData
         },
         dashPayProfileDao = profileDao,
         dashPayContactRequestDao = contactRequestDao,
-        dashPayConfig = mockk(relaxed = true),
-        giftCardDao = mockk(relaxed = true),
+        dashPayConfig = mockk(relaxed = true) {
+            coEvery { get(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE) } returns null
+        },
+        giftCardDao = mockk(relaxed = true) {
+            coEvery { getCardForTransaction(any()) } returns emptyList()
+        },
         invitationsDao = mockk(relaxed = true),
         usernameRequestDao = mockk(relaxed = true),
         usernameVoteDao = mockk(relaxed = true),
@@ -140,7 +156,7 @@ class PlatformSyncIntegrityPassTest {
         topUpRepository = mockk(relaxed = true),
         identityRepository = identityRepository,
         walletDataProvider = mockk(relaxed = true),
-        walletSeam = mockk(relaxed = true),
+        walletSeam = seam,
         sdkProfileQueries = sdkProfileQueries,
         sdkUsernameQueries = mockk(relaxed = true),
         sdkIdentityVerifyQueries = mockk(relaxed = true),
@@ -220,5 +236,34 @@ class PlatformSyncIntegrityPassTest {
 
         verify(exactly = 0) { contracts.get(any<Identifier>()) }
         verify(exactly = 0) { platform.getContactIdentity(any<Identifier>()) }
+    }
+
+    @Test
+    fun unsavedTransactions_compareWhatWouldBePublished_notTheRefundDefault() = runBlocking {
+        val txId = "ab".repeat(32)
+        val stored = TransactionMetadata(
+            TxId.wrap(txId),
+            1_700_000_000_000L,
+            org.dash.wallet.common.money.Coin.valueOf(100_000L),
+            TransactionCategory.Received
+        )
+        val metadataProvider = mockk<TransactionMetadataProvider>(relaxed = true) {
+            coEvery { exists(any()) } returns true
+            coEvery { getTransactionMetadata(any()) } returns stored.copy(taxCategory = TaxCategory.TransferIn)
+            coEvery { getTransactionMetadataToPublish(any()) } returns stored
+        }
+        val refund = mockk<TxInfo>(relaxed = true) {
+            every { this@mockk.txId } returns txId
+            every { isEntirelySelf } returns false
+            every { updateTimeMillis } returns 1_700_000_000_000L
+        }
+        val seam = mockk<org.dash.wallet.common.WalletDataProvider>(relaxed = true) {
+            every { getTransactions() } returns listOf(refund)
+        }
+
+        service(metadataProvider, seam).getUnsavedTransactions()
+
+        coVerify(exactly = 1) { metadataProvider.getTransactionMetadataToPublish(TxId.wrap(txId)) }
+        coVerify(exactly = 0) { metadataProvider.getTransactionMetadata(any()) }
     }
 }

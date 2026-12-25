@@ -115,6 +115,9 @@ class TransactionResultViewBinder(
     private var plainTitle: CharSequence? = null
     @ColorRes
     private var plainTitleColor: Int = R.color.content_primary
+
+    /** The header says the transaction failed: no gift card or refund title replaces that. */
+    private var showsFailure = false
     private var merchantName: String? = null
     private var dashPayProfile: DashPayProfile? = null
 
@@ -729,16 +732,18 @@ class TransactionResultViewBinder(
         if (refundTitle == title) return
         refundTitle = title
         applyCustomTitle()
-        if (title == null && customTitle == null) plainTitle?.let { setPlainTitle(it, plainTitleColor) }
+        if (title == null && customTitle == null && !showsFailure) plainTitle?.let { setPlainTitle(it, plainTitleColor) }
     }
 
     private fun applyCustomTitle() {
+        if (showsFailure) return
         val title = refundTitle ?: customTitle ?: return
         binding.transactionTitle.text = title
         binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.content_primary))
     }
 
     private fun setPlainTitle(title: CharSequence, @ColorRes color: Int) {
+        showsFailure = false
         plainTitle = title
         plainTitleColor = color
         binding.transactionTitle.text = title
@@ -865,6 +870,7 @@ class TransactionResultViewBinder(
             binding.openTaxCategoryCard.isVisible = false
             binding.dashAmount.setStrikeThru(true)
             binding.fiatValue.setStrikeThru(true)
+            showsFailure = true
             binding.transactionTitle.text = context.getText(R.string.transaction_failed_details)
 
             var rescanText = ""
@@ -895,11 +901,11 @@ class TransactionResultViewBinder(
                 binding.transactionAmountSignal.isVisible = true
             } else {
                 setPlainTitle(context.getText(R.string.transaction_details_amount_received), R.color.system_green)
-                // a gift card refund, when its order was read before this bind
-                applyCustomTitle()
                 binding.transactionAmountSignal.isVisible = true
                 binding.transactionAmountSignal.text = "+"
             }
+            // a gift card or refund title set before this bind, or held back while the header said it failed
+            applyCustomTitle()
             binding.feeContainer.isVisible = isFeeAvailable(tx.fee)
         }
     }
