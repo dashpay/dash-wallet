@@ -42,6 +42,8 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
 import de.schildbach.wallet.database.entity.TransactionMetadataDocument
 import de.schildbach.wallet.database.entity.UsernameRequest
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.livedata.SeriousError
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.security.SecurityGuard
@@ -95,13 +97,10 @@ import org.dash.wallet.common.util.TickerFlow
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dashj.platform.contracts.wallet.TxMetadataDocument
 import org.dashj.platform.dashpay.ContactRequest
-import org.dashj.platform.dashpay.UsernameRequestStatus
-import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
 import org.dashj.platform.wallet.TxMetadataItem
 import org.dash.wallet.common.data.TxId
@@ -1759,7 +1758,7 @@ class PlatformSynchronizationService @Inject constructor(
 
                     val shouldAddName = when {
                         otherNames.isEmpty() -> true
-                        Names.isUsernameContestable(name) -> true
+                        DpnsNames.isUsernameContestable(name) -> true
                         else -> {
                             !otherNames.keys.any { name.contains(it) }
                         }
@@ -1832,8 +1831,8 @@ class PlatformSynchronizationService @Inject constructor(
             val owned = nameDocuments.filter { it.ownerId == ownId }
             if (owned.isEmpty()) return
             val chosen = identityRepository.ownProfileUsername(owned.map { it.label }) ?: return
-            val normalized = Names.normalizeString(chosen)
-            owned.firstOrNull { Names.normalizeString(it.label) == normalized }?.let { nameById[ownId] = it }
+            val normalized = DpnsNames.normalizeLabel(chosen)
+            owned.firstOrNull { DpnsNames.normalizeLabel(it.label) == normalized }?.let { nameById[ownId] = it }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

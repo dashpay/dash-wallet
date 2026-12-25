@@ -15,6 +15,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.navArgs
 import com.google.android.material.textfield.TextInputLayout
 import dagger.hilt.android.AndroidEntryPoint
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.service.platform.DpnsNames
 import javax.inject.Inject
 import org.dash.wallet.common.services.AuthenticationManager
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
@@ -36,8 +38,6 @@ import org.dash.wallet.common.ui.viewBinding
 import org.dash.wallet.common.util.KeyboardUtil
 import org.dash.wallet.common.util.observe
 import org.dash.wallet.common.util.safeNavigate
-import org.dashj.platform.dashpay.UsernameRequestStatus
-import org.dashj.platform.sdk.platform.Names
 import java.util.Date
 
 @AndroidEntryPoint
@@ -720,7 +720,7 @@ internal fun Fragment.finishUsernameCreationToCompletionRoute(
     val primaryName = identityData?.username
         ?: requestUserNameViewModel.requestedUserName
     val primaryContestable = try {
-        primaryName?.let { Names.isUsernameContestable(it) } == true
+        primaryName?.let { DpnsNames.isUsernameContestable(it) } == true
     } catch (e: Exception) {
         false
     }

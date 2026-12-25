@@ -21,6 +21,7 @@ import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -39,7 +40,6 @@ import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -921,8 +921,8 @@ class SdkShieldedUsernameCreation internal constructor(
         // username flow the primary is the contested one, but either
         // label being contestable bumps the funding requirement.
         val contested = try {
-            Names.isUsernameContestable(label) ||
-                (secondaryLabel != null && Names.isUsernameContestable(secondaryLabel))
+            DpnsNames.isUsernameContestable(label) ||
+                (secondaryLabel != null && DpnsNames.isUsernameContestable(secondaryLabel))
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             return notBroadcast("contested-ness check failed", t)
@@ -1108,7 +1108,7 @@ class SdkShieldedUsernameCreation internal constructor(
         // below reconciles whatever is on chain.
         // A contested name's verification link, durable before the name is submitted; the
         // reconcile (VerifyLinkReconciler) publishes it once the name is the identity's.
-        if (Names.isUsernameContestable(label)) {
+        if (DpnsNames.isUsernameContestable(label)) {
             try {
                 recordVerifyObligation(identityIdBase58, label)
             } catch (t: Throwable) {
@@ -1259,7 +1259,7 @@ class SdkShieldedUsernameCreation internal constructor(
         }
 
         val contested = try {
-            Names.isUsernameContestable(name)
+            DpnsNames.isUsernameContestable(name)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             return notBroadcast("contested-ness check failed", t)

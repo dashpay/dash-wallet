@@ -22,14 +22,14 @@ import androidx.work.WorkManager
 import androidx.work.await
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.VerifyLinkObligation
 import de.schildbach.wallet.service.platform.VerifyLinkObligationStore
 import de.schildbach.wallet.ui.dashpay.work.BroadcastIdentityVerifyOperation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
-import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -147,7 +147,7 @@ class VerifyLinkReconciler internal constructor(
         val current = currentRequest()
         val obligation = store.verifyObligation() ?: rebuilt(current) ?: return false
         if (current.identityId != obligation.identityIdBase58 ||
-            current.username?.let { Names.normalizeString(it) } != obligation.normalizedLabel ||
+            current.username?.let { DpnsNames.normalizeLabel(it) } != obligation.normalizedLabel ||
             current.link.isNullOrBlank()
         ) {
             log.info("verification link for '{}' no longer requested; dropping it", obligation.label)
@@ -211,7 +211,7 @@ class VerifyLinkReconciler internal constructor(
         val username = current.username ?: return null
         val link = current.link ?: return null
         if (!SdkTransparentUsernameCreation.isVerificationLink(link) ||
-            !Names.isUsernameContestable(username) ||
+            !DpnsNames.isUsernameContestable(username) ||
             current.creationState < IdentityCreationState.REQUESTED_NAME_LINK_SAVED ||
             current.errorMessage != null ||
             current.usernameRequested == UsernameRequestStatus.LOST_VOTE ||

@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import com.google.gson.JsonParser
 import de.schildbach.wallet.network.SakuraDevNetParams
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
@@ -28,7 +29,6 @@ import org.bitcoinj.core.Address
 import org.bitcoinj.params.TestNet3Params
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.Names
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -43,7 +43,7 @@ import org.junit.Test
  *
  * The mapping tests lock the broadcast JSON to the LEGACY document shape
  * (dash-sdk-kotlin 4.0.0-RC2 `IdentityVerify.createDocument`, verified from
- * bytecode): data = { normalizedLabel = Names.normalizeString(username),
+ * bytecode): data = { normalizedLabel = DpnsNames.normalizeLabel(username),
  * normalizedParentDomainName = "dash", url } on the `identity-verify`
  * contract's `identityVerify` type, revision 1, no other fields.
  */
@@ -64,14 +64,14 @@ class SdkIdentityVerifyWritesTest {
 
     @Test
     fun normalizedLabel_matchesLegacyNamesNormalization() {
-        // Legacy createForDashDomain normalizes via Names.normalizeString:
+        // Legacy createForDashDomain normalizes via DpnsNames.normalizeLabel:
         // lowercase, o→0, i→1, l→1.
         assertEquals("he110", SdkIdentityVerifyMapping.normalizedLabel("HELLO"))
         assertEquals("0110", SdkIdentityVerifyMapping.normalizedLabel("Olio"))
         assertEquals("w1111am0s10", SdkIdentityVerifyMapping.normalizedLabel("WilliamOslo"))
         // Exact delegation — can never drift from the legacy writer.
         for (name in listOf("Alice-42", "b0b", "XyZ")) {
-            assertEquals(Names.normalizeString(name), SdkIdentityVerifyMapping.normalizedLabel(name))
+            assertEquals(DpnsNames.normalizeLabel(name), SdkIdentityVerifyMapping.normalizedLabel(name))
         }
     }
 
@@ -83,7 +83,7 @@ class SdkIdentityVerifyWritesTest {
 
         // Exactly the legacy data map: three fields, nothing else.
         assertEquals(setOf("normalizedLabel", "normalizedParentDomainName", "url"), json.keySet())
-        assertEquals(Names.normalizeString(username), json.get("normalizedLabel").asString)
+        assertEquals(DpnsNames.normalizeLabel(username), json.get("normalizedLabel").asString)
         assertEquals("dash", json.get("normalizedParentDomainName").asString)
         assertEquals(url, json.get("url").asString)
     }
@@ -103,7 +103,7 @@ class SdkIdentityVerifyWritesTest {
         val document = SdkIdentityVerifyMapping.syntheticDocument(contractId, ownerId, username, url)
 
         // The legacy IdentityVerifyDocument getters, field for field.
-        assertEquals(Names.normalizeString(username), document.normalizedLabel)
+        assertEquals(DpnsNames.normalizeLabel(username), document.normalizedLabel)
         assertEquals("dash", document.normalizedParentDomainName)
         assertEquals(url, document.url)
         // Legacy createDocument: identity-verify.identityVerify, revision 1,
@@ -304,7 +304,7 @@ class SdkIdentityVerifyWritesTest {
         )
         // The Broadcast value is the legacy-shaped document the worker reads.
         val document = (result as SdkWriteResult.Broadcast).value
-        assertEquals(Names.normalizeString(username), document.normalizedLabel)
+        assertEquals(DpnsNames.normalizeLabel(username), document.normalizedLabel)
         assertEquals(url, document.url)
     }
 

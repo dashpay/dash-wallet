@@ -59,7 +59,6 @@ import org.dashj.platform.dashpay.BlockchainIdentity
 import org.dashj.platform.dashpay.IdentityStatus
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.toHex
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import kotlin.coroutines.resumeWithException
@@ -229,7 +228,7 @@ class TopUpRepositoryImpl @Inject constructor(
         // Before coin selection, not after: restoring locks once a transaction is built does
         // not remove the outpoints it already chose.
         pendingPaymentVerifier.awaitRestored()
-        val fee = if (Names.isUsernameContestable(username)) {
+        val fee = if (DpnsNames.isUsernameContestable(username)) {
             ContestedUsernameFees.resolved(dashSdkService).contested
         } else {
             Constants.DASH_PAY_FEE

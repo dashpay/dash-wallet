@@ -21,6 +21,8 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.IdentityRecordKey
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import io.mockk.coEvery
@@ -31,8 +33,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import org.dashj.platform.dashpay.UsernameRequestStatus
-import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.voting.BlockInfo
 import org.dashj.platform.dpp.voting.Contenders

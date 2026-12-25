@@ -19,13 +19,13 @@ package de.schildbach.wallet.ui.payments.send
 
 import de.schildbach.wallet.data.UsernameSearchResult
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddress
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentAddressProvider
 import de.schildbach.wallet.service.platform.sdk.ContactPaymentTarget
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import kotlinx.coroutines.CancellationException
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 
@@ -80,7 +80,7 @@ fun interface ContactPayeeResolver {
  *    all the same (their profile may not be stored yet), so a search that fails cannot say they
  *    are not one: [PayeeLookup.Unavailable]. An empty search only loses the profile sheet.
  *
- * Usernames are compared as DPNS compares them ([Names.normalizeString]). Fail-closed: when the
+ * Usernames are compared as DPNS compares them ([DpnsNames.normalizeLabel]). Fail-closed: when the
  * local data (our identity included) or the network search cannot be read, or a contact's
  * address cannot be resolved, the answer is [PayeeLookup.Unavailable] and nothing is paid, never
  * the link's address instead.
@@ -93,7 +93,7 @@ class ContactPayeeLookup internal constructor(
     private val networkUser: suspend (username: String) -> UsernameSearchResult?,
     private val contactTarget: suspend (contact: UsernameSearchResult) -> ContactPaymentTarget,
     private val nextAddress: suspend (target: ContactPaymentTarget) -> ContactPaymentAddress?,
-    private val normalize: (String) -> String = Names::normalizeString
+    private val normalize: (String) -> String = DpnsNames::normalizeLabel
 ) : ContactPayeeResolver {
     @Inject
     constructor(
@@ -110,7 +110,7 @@ class ContactPayeeLookup internal constructor(
         localUserById = platformRepo::getLocalUserDataByUserId,
         networkUser = { username ->
             identityRepository.searchUsernames(username, onlyExactUsername = true)
-                .firstOrNull { Names.normalizeString(it.username) == Names.normalizeString(username) }
+                .firstOrNull { DpnsNames.normalizeLabel(it.username) == DpnsNames.normalizeLabel(username) }
         },
         contactTarget = { contact -> contactTargetOf(contact, contactRequestDao) },
         nextAddress = addressProvider::nextAddress
