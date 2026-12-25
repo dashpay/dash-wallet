@@ -21,8 +21,6 @@ import de.schildbach.wallet.database.dao.UsernameRequestDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
-import de.schildbach.wallet.service.platform.PlatformHealth
-import de.schildbach.wallet.service.platform.PlatformHealthProbe
 import de.schildbach.wallet.service.platform.TopUpRepository
 import de.schildbach.wallet.service.platform.sdk.AssetLockFundingEvidence
 import de.schildbach.wallet.service.platform.sdk.ContestedUsernameFees
@@ -185,10 +183,6 @@ class RequestUserNameViewModelTest {
     // full-suite flakes).
     private val createdViewModels = mutableListOf<RequestUserNameViewModel>()
 
-    private val platformHealthProbe = mockk<PlatformHealthProbe> {
-        coEvery { probe() } returns PlatformHealth.UNKNOWN
-    }
-
     /**
      * Protocol-gated contested fee (MO-1069). Defaults to a null read (SDK
      * down / query failed), which resolves to the LEGACY fee pair — the
@@ -215,7 +209,6 @@ class RequestUserNameViewModelTest {
         shieldedUsernameCreation = shieldedUsernameCreation,
         transparentUsernameCreation = transparentCreation,
         shieldedBalanceService = shieldedBalanceService,
-        platformHealthProbe = platformHealthProbe,
         identityCreationStatus = IdentityCreationStatusHolder(),
         assetLockFundingPreflight = assetLockFundingPreflight,
         dashSdkService = dashSdkService
@@ -1623,47 +1616,6 @@ class RequestUserNameViewModelTest {
             inFlight.countDown()
         }
         lookup?.join()
-    }
-
-    // ── Advisory network-health warning ─────────────────────────────────────
-
-    @Test
-    fun checkNetworkHealth_degraded_setsNetworkSlow_neverGatesTheButtonInputs() = runVmTest {
-        coEvery { platformHealthProbe.probe() } returns PlatformHealth.DEGRADED
-        val viewModel = viewModel()
-
-        viewModel.checkNetworkHealth()
-
-        viewModel.uiState.first { it.networkSlow }
-        val state = viewModel.uiState.value
-        assertTrue(state.networkSlow)
-        // Advisory only: none of the gate inputs may be touched by the probe.
-        assertFalse(state.usernameCheckFailed)
-        assertFalse(state.usernameSubmittedError)
-    }
-
-    @Test
-    fun checkNetworkHealth_unknown_showsNoWarning() = runVmTest {
-        coEvery { platformHealthProbe.probe() } returns PlatformHealth.UNKNOWN
-        val viewModel = viewModel()
-
-        viewModel.checkNetworkHealth()
-
-        assertFalse(viewModel.uiState.value.networkSlow)
-    }
-
-    @Test
-    fun reset_preservesTheNetworkSlowAdvisory() = runVmTest {
-        // Clearing the input resets the per-username state — the
-        // screen-entry-scoped health advisory must survive it.
-        coEvery { platformHealthProbe.probe() } returns PlatformHealth.DEGRADED
-        val viewModel = viewModel()
-        viewModel.checkNetworkHealth()
-        viewModel.uiState.first { it.networkSlow }
-
-        viewModel.reset()
-
-        assertTrue(viewModel.uiState.value.networkSlow)
     }
 
     @Test
