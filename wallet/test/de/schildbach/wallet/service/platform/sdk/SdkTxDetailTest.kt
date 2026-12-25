@@ -1119,10 +1119,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns -70_247L
-            every { fee } returns 247L
+            accountingOf(this).net = -70_247L
+            accountingOf(this).fee = 247L
             every { context } returns 1
-            every { direction } returns 1 // outgoing
+            accountingOf(this).direction = 1 // outgoing
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -1159,7 +1159,7 @@ class SdkTxDetailTest {
             every { TransactionDecoder.decode(any(), any()) } returns decoded
             val detail = requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
                         .load(decoded.txidDisplayHex)
                 }
             )
@@ -1191,10 +1191,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns -70_247L
-            every { fee } returns 247L
+            accountingOf(this).net = -70_247L
+            accountingOf(this).fee = 247L
             every { context } returns 1
-            every { direction } returns 1 // outgoing
+            accountingOf(this).direction = 1 // outgoing
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -1228,7 +1228,7 @@ class SdkTxDetailTest {
             every { TransactionDecoder.decode(any(), any()) } returns decoded
             val detail = requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
                         .load(decoded.txidDisplayHex)
                 }
             )
