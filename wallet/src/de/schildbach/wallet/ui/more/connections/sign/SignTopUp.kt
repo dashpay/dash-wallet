@@ -34,9 +34,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.money.Dash
 import org.slf4j.LoggerFactory
 import java.math.BigInteger
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
-import javax.inject.Singleton
 
 /** What the identity lacks for a request, and which balances can pay it in. */
 data class TopUpOffer(
@@ -88,6 +86,18 @@ interface SignTopUp {
     ): TopUpResult
 }
 
+/**
+ * Top-ups that were sent and not seen to arrive: the credits their identity holds once they have. Kept on
+ * disk, because the wallet can be closed while one is on its way.
+ */
+interface AwaitedTopUps {
+    /** Null also when the last one was sent more than a day ago: it does not arrive any more. */
+    suspend fun awaited(identityId: String): BigInteger?
+
+    /** Null when nothing is awaited any more. */
+    suspend fun setAwaited(identityId: String, credits: BigInteger?)
+}
+
 /** What Platform keeps of a top-up, and room for a fee above the estimate. */
 private const val MARGIN_CREDITS = 50_000_000L
 private const val FEE_MARGIN_DIVISOR = 5L
@@ -108,11 +118,11 @@ internal fun ceilToDuffs(credits: BigInteger): Long {
     return ((credits + perDuff - BigInteger.ONE) / perDuff).min(BigInteger.valueOf(Long.MAX_VALUE)).toLong()
 }
 
-@Singleton
 class WalletSignTopUp @Inject constructor(
     private val sends: ExternalSendService,
     private val wallet: SignWallet,
-    private val history: SignHistory
+    private val history: SignHistory,
+    private val awaitedTopUps: AwaitedTopUps
 ) : SignTopUp {
     private companion object {
         private val log = LoggerFactory.getLogger(WalletSignTopUp::class.java)
@@ -122,16 +132,13 @@ class WalletSignTopUp @Inject constructor(
         const val ARRIVAL_POLL_MS = 2_000L
     }
 
-    /** The credits each identity holds once its top-ups with an unknown result have arrived. */
-    private val awaited = ConcurrentHashMap<String, BigInteger>()
-
     override suspend fun offer(identityId: String, cost: SignCost, balance: BigInteger): TopUpOffer? {
         stopAwaiting(identityId, balance)
         val (shortfall, amount) = topUpAmounts(cost, balance) ?: return null
         val sources = coroutineScope {
             SOURCES.map { async { sourceOrNull(it, amount) } }.awaitAll().filterNotNull()
         }
-        return TopUpOffer(shortfall, amount, sources, mayRepeat = awaited.containsKey(identityId))
+        return TopUpOffer(shortfall, amount, sources, mayRepeat = awaitedTopUps.awaited(identityId) != null)
     }
 
     /** A balance or fee that is not known is not offered: the user could not count on it. */
@@ -154,61 +161,78 @@ class WalletSignTopUp @Inject constructor(
         needed: BigInteger,
         checkBeforePaying: suspend () -> Unit
     ): TopUpResult {
-        val result = payOnce(walletId, identityId, source, amount, needed, checkBeforePaying)
-        when (result) {
-            TopUpResult.UNKNOWN -> awaited.merge(identityId, needed, BigInteger::max)
-            TopUpResult.ARRIVED, TopUpResult.NOT_NEEDED -> stopAwaiting(identityId, needed)
-            // Says nothing about an earlier one.
-            TopUpResult.NOT_SENT -> Unit
-        }
-        return result
-    }
-
-    /** [balance] is what the identity has now, at least. */
-    private fun stopAwaiting(identityId: String, balance: BigInteger) {
-        awaited.computeIfPresent(identityId) { _, credits -> credits.takeIf { balance < it } }
-    }
-
-    private suspend fun payOnce(
-        walletId: String,
-        identityId: String,
-        source: SendBalance,
-        amount: Dash,
-        needed: BigInteger,
-        checkBeforePaying: suspend () -> Unit
-    ): TopUpResult {
         val before = wallet.balance(identityId)
-        if (before != null && before >= needed) return TopUpResult.NOT_NEEDED
+        if (before != null && before >= needed) {
+            stopAwaiting(identityId, before)
+            return TopUpResult.NOT_NEEDED
+        }
         checkBeforePaying()
-        var result = send(walletId, identityId, source, amount)
+        var result = send(walletId, identityId, source, amount, needed)
         if (result == ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)) {
             // An earlier top-up was finished instead of this one. Whether it is enough shows only once its
             // credits are there; until then another one could pay twice.
-            val now = before?.let { awaitBalance(identityId) { it > before } } ?: return TopUpResult.UNKNOWN
-            if (now >= needed) return TopUpResult.NOT_NEEDED
+            val now = before?.let { awaitBalance(identityId) { it > before } }
+            if (now == null) {
+                await(identityId, needed)
+                return TopUpResult.UNKNOWN
+            }
+            if (now >= needed) {
+                stopAwaiting(identityId, now)
+                return TopUpResult.NOT_NEEDED
+            }
             checkBeforePaying()
-            result = send(walletId, identityId, source, amount)
+            result = send(walletId, identityId, source, amount, needed)
         }
         log.info("dashpay sign: top-up from {} ended as {}", source, result.javaClass.simpleName)
         if (result is ExternalSendResult.NotSent) return TopUpResult.NOT_SENT
         val hasArrived = awaitBalance(identityId) { it >= needed } != null
+        if (hasArrived) stopAwaiting(identityId, needed)
         if (source == SendBalance.PLATFORM && (hasArrived || result is ExternalSendResult.Sent)) {
             addToHistory(walletId, amount)
         }
         return if (hasArrived) TopUpResult.ARRIVED else TopUpResult.UNKNOWN
     }
 
+    private suspend fun await(identityId: String, credits: BigInteger) {
+        awaitedTopUps.setAwaited(identityId, maxOf(credits, awaitedTopUps.awaited(identityId) ?: credits))
+    }
+
+    /** [balance] is what the identity has now, at least. A mark that stays only warns once too often. */
+    private suspend fun stopAwaiting(identityId: String, balance: BigInteger) = bestEffort("settle a top-up") {
+        if (awaitedTopUps.awaited(identityId)?.let { it <= balance } == true) {
+            awaitedTopUps.setAwaited(identityId, null)
+        }
+    }
+
     /** The money has moved already, so a row that cannot be written must not end the request. */
-    private suspend fun addToHistory(walletId: String, amount: Dash) = try {
-        history.addTopUp(walletId, amount)
+    private suspend fun addToHistory(walletId: String, amount: Dash) =
+        bestEffort("record the top-up") { history.addTopUp(walletId, amount) }
+
+    private suspend fun bestEffort(what: String, block: suspend () -> Unit) = try {
+        block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        log.warn("dashpay sign: could not record the top-up: {}", e.javaClass.simpleName)
+        log.warn("dashpay sign: could not {}: {}", what, e.javaClass.simpleName)
     }
 
-    private suspend fun send(walletId: String, identityId: String, source: SendBalance, amount: Dash) =
-        sends.send(source, SendDestination.Identity(identityId), amount, isMax = false, expectedWalletIdHex = walletId)
+    /** Marked before it is sent, so that a wallet closed meanwhile still knows of it. */
+    private suspend fun send(
+        walletId: String,
+        identityId: String,
+        source: SendBalance,
+        amount: Dash,
+        needed: BigInteger
+    ): ExternalSendResult {
+        val earlier = awaitedTopUps.awaited(identityId)
+        await(identityId, needed)
+        val destination = SendDestination.Identity(identityId)
+        val result = sends.send(source, destination, amount, isMax = false, expectedWalletIdHex = walletId)
+        if (result is ExternalSendResult.NotSent) {
+            bestEffort("unmark a top-up") { awaitedTopUps.setAwaited(identityId, earlier) }
+        }
+        return result
+    }
 
     /** The first balance that is [enough]. The node that answers can be a block behind the one that took the top-up. */
     private suspend fun awaitBalance(identityId: String, enough: (BigInteger) -> Boolean): BigInteger? {

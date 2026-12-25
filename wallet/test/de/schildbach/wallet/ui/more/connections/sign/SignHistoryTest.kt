@@ -149,7 +149,7 @@ class SignHistoryTest {
         assertEquals("rounded up to whole duffs", -123_457L, row.valueSatoshis)
         assertEquals(TxDisplayCacheEntry.SOURCE_SIGNED, row.source)
         assertEquals(TxDisplayCacheEntry.FLAG_SENT, row.filterFlags)
-        assertEquals(77L, row.time)
+        assertEquals("the confirmation, not the writing", 1L, row.time)
         assertFalse(row.signless)
         assertTrue(row.rowId.contains(TX_ID) && isSignedRowId(row.rowId))
         assertEquals(recipient, signedActivityDetail(row)!!.toAddress)

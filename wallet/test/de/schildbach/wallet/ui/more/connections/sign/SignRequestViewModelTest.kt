@@ -558,6 +558,14 @@ class SignRequestViewModelTest {
     }
 
     @Test
+    fun `a confirmed request that is missing in the history is already done`() = test {
+        store(SignRecordState.LANDED)
+        assertEquals(SignEnd.AlreadyDone, ended(viewModel()))
+        assertTrue(signer.submissions.isEmpty())
+        assertEquals(SignRecordState.CONFIRMED, store.records.single().state)
+    }
+
+    @Test
     fun `a reopened request without enough credits keeps its bytes and needs no expiry`() = test {
         store(SignRecordState.LOW_BALANCE)
         wallet.balance = lowBalance

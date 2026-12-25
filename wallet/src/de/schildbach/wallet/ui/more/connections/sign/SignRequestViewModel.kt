@@ -271,7 +271,7 @@ class SignRequestViewModel @Inject constructor(
                 SignRecordState.SIGNED ->
                     finish(if (processor.mayHaveBeenSent(record)) SignEnd.Pending else SignEnd.NotSent)
                 SignRecordState.LOW_BALANCE -> finish(SignEnd.NotEnoughCredits())
-                SignRecordState.SENT -> resume(record)
+                SignRecordState.SENT, SignRecordState.LANDED -> resume(record)
                 SignRecordState.CONFIRMED -> finish(SignEnd.AlreadyDone)
             }
             return

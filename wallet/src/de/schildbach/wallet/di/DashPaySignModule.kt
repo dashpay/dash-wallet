@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkDashPayKeyProvisioning
 import de.schildbach.wallet.ui.more.connections.WalletDashConnectLinks
 import de.schildbach.wallet.ui.more.connections.sign.ActiveSignerStore
 import de.schildbach.wallet.ui.more.connections.sign.AppTransitionSigner
+import de.schildbach.wallet.ui.more.connections.sign.AwaitedTopUps
 import de.schildbach.wallet.ui.more.connections.sign.DashPaySignConfig
 import de.schildbach.wallet.ui.more.connections.sign.HomeSignHistory
 import de.schildbach.wallet.ui.more.connections.sign.SdkAppTransitionSigner
@@ -55,6 +56,9 @@ abstract class DashPaySignModule {
 
     @Binds
     abstract fun bindOwnIdentityWithdrawals(store: DashPaySignConfig): OwnIdentityWithdrawals
+
+    @Binds
+    abstract fun bindAwaitedTopUps(store: DashPaySignConfig): AwaitedTopUps
 
     @Binds
     abstract fun bindSignWallet(wallet: SdkSignWallet): SignWallet

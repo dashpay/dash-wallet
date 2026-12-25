@@ -143,7 +143,8 @@ class SignRequestFragment : Fragment() {
     }
 
     internal fun approve() {
-        // Not asked through this screen: work that goes on after it was closed is not a locked wallet.
+        // Not asked through this screen: work that goes on after it was closed is not a locked wallet. An
+        // activity that is gone hears of no lock any more, so it counts as locked.
         val host = host ?: return
         if (!host.isUnlocked() || approval?.isActive == true && viewModel.uiState.value.isWorking) return
         // A dismissed biometric error never answers, so a new tap replaces the previous prompt.
@@ -152,7 +153,7 @@ class SignRequestFragment : Fragment() {
             val needed = viewModel.approval() ?: return@launch
             if (!authenticator.authenticate(host, needed.amount, needed.needsPin)) return@launch
             // What was authenticated is what is approved: the sheet can change behind the prompt.
-            if (viewModel.approval() == needed) viewModel.approve { host.isUnlocked() }
+            if (viewModel.approval() == needed) viewModel.approve { !host.isDestroyed && host.isUnlocked() }
         }
     }
 

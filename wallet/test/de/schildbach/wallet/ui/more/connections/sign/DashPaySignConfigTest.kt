@@ -42,6 +42,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.math.BigInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [29], manifest = Config.NONE)
@@ -193,6 +194,24 @@ class DashPaySignConfigTest {
         assertFalse("another payment to the same address", isPaidBy("yA", 1_001) || isPaidBy("yA", 809))
         assertFalse("the amount of the other one", isPaidBy("yA", 7_000))
         assertFalse(store.isAnyPaidBy(emptyList()))
+    }
+
+    @Test
+    fun `awaited top-ups are kept per identity until settled or the wallet is reset`() = runBlocking {
+        val store = store()
+        val credits = BigInteger.TWO.pow(64)
+        store.setAwaited(OWNER, credits)
+        store.setAwaited(OTHER_IDENTITY, BigInteger.ONE)
+        assertEquals(credits, store.awaited(OWNER))
+        val now = System.currentTimeMillis()
+        store.clock = { now + 25 * 60 * 60 * 1000 }
+        assertNull("after a day it does not arrive any more", store.awaited(OWNER))
+        store.clock = { now }
+        store.setAwaited(OWNER, null)
+        assertNull(store.awaited(OWNER))
+        assertEquals(BigInteger.ONE, store.awaited(OTHER_IDENTITY))
+        store.onWalletWiped()
+        assertNull(store.awaited(OTHER_IDENTITY))
     }
 
     @Test

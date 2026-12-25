@@ -236,6 +236,18 @@ internal class FakeTopUp(private val wallet: FakeWallet) : SignTopUp {
     }
 }
 
+internal class FakeAwaited : AwaitedTopUps {
+    val credits = mutableMapOf<String, BigInteger>()
+    var error: Exception? = null
+
+    override suspend fun awaited(identityId: String) = credits[identityId]
+
+    override suspend fun setAwaited(identityId: String, credits: BigInteger?) {
+        error?.let { throw it }
+        if (credits == null) this.credits -= identityId else this.credits[identityId] = credits
+    }
+}
+
 internal class FakeMissingKeys : MissingKeys {
     val requested = mutableListOf<String>()
 

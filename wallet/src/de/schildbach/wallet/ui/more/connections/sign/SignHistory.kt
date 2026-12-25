@@ -197,12 +197,13 @@ class HomeSignHistory @Inject constructor(
                 ownWithdrawals.add(OwnWithdrawal(move.recipient, duffs, effect.maxCoreFee))
             }
         }
-        write(moves.filter { it.route != ROUTE_CORE }, record.transactionId)
+        // The time of the confirmation, also when the row is written later.
+        write(moves.filter { it.route != ROUTE_CORE }, record.transactionId, record.updatedAt)
     }
 
     override suspend fun addTopUp(walletId: String, amount: Dash) {
         if (service.boundWalletIdOrNull() != walletId) return
-        write(listOf(SignedMove(creditsOf(amount), "", ROUTE_TOP_UP)), UUID.randomUUID().toString())
+        write(listOf(SignedMove(creditsOf(amount), "", ROUTE_TOP_UP)), UUID.randomUUID().toString(), clock())
     }
 
     private suspend fun move(effect: SignEffect, walletId: String): SignedMove = when (effect) {
@@ -232,9 +233,8 @@ class HomeSignHistory @Inject constructor(
         else -> throw IllegalArgumentException("Moves no money")
     }
 
-    private suspend fun write(moves: List<SignedMove>, id: String) {
+    private suspend fun write(moves: List<SignedMove>, id: String, time: Long) {
         if (moves.isEmpty()) return
-        val time = clock()
         val rate = rateOrNull()
         val entries = moves.mapIndexed { index, move ->
             signedRow(move, id, index, time) { text, argument ->

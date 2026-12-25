@@ -159,7 +159,8 @@ class SignRequestProcessor @Inject constructor(
         if (mayHaveBeenSent) SubmitResult.Pending(record.transactionId) else SubmitResult.NotSent
 
     private suspend fun submit(record: SignRecord): SubmitResult {
-        if (record.state == SignRecordState.CONFIRMED) {
+        if (record.state == SignRecordState.LANDED) record { addToHistory(record) }
+        if (record.state == SignRecordState.LANDED || record.state == SignRecordState.CONFIRMED) {
             return SubmitResult.Confirmed(record.transactionId, alreadyDone = true)
         }
         val mayHaveBeenSent = mayHaveBeenSent(record)
@@ -192,9 +193,7 @@ class SignRequestProcessor @Inject constructor(
         when (outcome) {
             SubmitOutcome.Confirmed -> {
                 record {
-                    // First: a record that says confirmed is never looked at again.
-                    history.add(record) { store.find(record.scope, record.hash) != null }
-                    store.update(record, SignRecordState.CONFIRMED, process, clock())
+                    store.update(record, SignRecordState.LANDED, process, clock())?.let { addToHistory(it) }
                 }
                 SubmitResult.Confirmed(record.transactionId, alreadyDone = false)
             }
@@ -211,6 +210,12 @@ class SignRequestProcessor @Inject constructor(
             }
             is SubmitOutcome.Rejected -> refused(record, SubmitResult.Rejected(outcome.message))
         }
+
+    /** A failure leaves the record at [SignRecordState.LANDED], from which reopening the link tries again. */
+    private suspend fun addToHistory(record: SignRecord) {
+        history.add(record) { store.find(record.scope, record.hash) != null }
+        store.update(record, SignRecordState.CONFIRMED, process, clock())
+    }
 
     private suspend fun refused(record: SignRecord, result: SubmitResult): SubmitResult {
         record { store.refuse(record, result) }

@@ -36,6 +36,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.math.BigInteger
 
@@ -60,7 +61,8 @@ class SignTopUpTest {
         override suspend fun maxSendable(source: SendBalance, destinationKind: SendBalance): Dash? =
             if (source == SendBalance.PLATFORM) platformMax else shieldedMax()
     }
-    private val topUp = WalletSignTopUp(service, wallet, history)
+    private val awaited = FakeAwaited()
+    private val topUp get() = WalletSignTopUp(service, wallet, history, awaited)
 
     private fun credits(value: Long) = BigInteger.valueOf(value)
 
@@ -215,6 +217,30 @@ class SignTopUpTest {
         assertTrue("a smaller one that arrived does not settle it", offer(less)!!.mayRepeat)
         assertNull(offer(needed))
         assertFalse(offer()!!.mayRepeat)
+    }
+
+    @Test
+    fun `a top-up is marked before it is sent, and never sent without the mark`() = runTest {
+        sending(ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS)) {
+            assertEquals("the wallet can be closed from here on", needed, awaited.credits[OWNER])
+        }
+        assertEquals(TopUpResult.NOT_SENT, pay())
+        assertTrue(awaited.credits.isEmpty())
+
+        sending(ExternalSendResult.Sent(null)) { wallet.balance = needed }
+        assertEquals(TopUpResult.ARRIVED, pay())
+        assertTrue(awaited.credits.isEmpty())
+
+        wallet.balance = balance
+        awaited.error = java.io.IOException("disk full")
+        var sent = false
+        sending(ExternalSendResult.Sent(null)) { sent = true }
+        try {
+            pay()
+            fail("must not be paid")
+        } catch (e: java.io.IOException) {
+            assertFalse(sent)
+        }
     }
 
     @Test

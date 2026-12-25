@@ -69,7 +69,7 @@ class SignRequestProcessorTest {
             onSigned = { assertEquals(SignRecordState.SIGNED, store.records.single().state) }
         )
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), result)
-        assertEquals(listOf(SignRecordState.SIGNED, SignRecordState.SENT, SignRecordState.CONFIRMED), store.states)
+        assertEquals(SignRecordState.entries - SignRecordState.LOW_BALANCE, store.states)
         assertEquals(listOf(SIGNED_BYTES.toList() to false), signer.submissions)
         assertEquals(listOf(signer.key.id), signer.signedWith)
         assertEquals(0, store.records.single().signedBytes.size)
@@ -309,9 +309,14 @@ class SignRequestProcessorTest {
         store.reset()
         history.error = IOException("disk full")
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor.approve())
-        assertEquals(SignRecordState.SENT, store.records.single().state)
+        assertEquals(SignRecordState.LANDED, store.records.single().state)
+        signer.outcome = { SubmitOutcome.Pending }
+        val sent = signer.submissions.size
+        val done = SubmitResult.Confirmed(TX_ID, alreadyDone = true)
+        assertEquals("still not written, but confirmed", done, processor.resume(store.records.single()))
         history.error = null
-        assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor.resume(store.records.single()))
+        assertEquals(done, processor.resume(store.records.single()))
+        assertEquals("nothing is sent again", sent, signer.submissions.size)
         assertEquals(2, history.added.size)
         assertEquals(SignRecordState.CONFIRMED, store.records.single().state)
     }
@@ -384,7 +389,7 @@ class SignRequestProcessorTest {
 
     @Test
     fun `an outcome that cannot be recorded is still reported and stays safe to resume`() = runTest {
-        store.writeError = { state -> IOException("disk full").takeIf { state == SignRecordState.CONFIRMED } }
+        store.writeError = { state -> IOException("disk full").takeIf { state == SignRecordState.LANDED } }
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor().approve())
         assertEquals(SignRecordState.SENT, store.records.single().state)
     }

@@ -27,6 +27,7 @@ import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.BaseConfig
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigInteger
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -42,6 +43,9 @@ enum class SignRecordState {
 
     /** Handed to the network at least once. It may have landed, so it must never be signed again. */
     SENT,
+
+    /** Confirmed on Platform, but the wallet's history does not show it yet. */
+    LANDED,
 
     /** Confirmed on Platform. */
     CONFIRMED
@@ -120,17 +124,22 @@ class DashPaySignConfig @Inject constructor(
 ) : BaseConfig(context, PREFERENCES_NAME, walletDataProvider),
     SignRecordStore,
     ActiveSignerStore,
-    OwnIdentityWithdrawals {
+    OwnIdentityWithdrawals,
+    AwaitedTopUps {
 
     companion object {
         const val PREFERENCES_NAME = "dashpay_sign"
         private val RECORDS = stringPreferencesKey("wallet_records")
         private val ACTIVE_SIGNERS = stringPreferencesKey("active_signers")
+        private val AWAITED_TOP_UPS = stringPreferencesKey("awaited_top_ups")
         private val OWN_WITHDRAWALS = stringPreferencesKey("own_withdrawal_payouts")
 
         /** Confirmed records only answer "already done", so the oldest can go. Others are never dropped. */
         private const val MAX_CONFIRMED = 200
+        private const val MAX_AWAITED_MS = 24 * 60 * 60 * 1000L
     }
+
+    internal var clock: () -> Long = System::currentTimeMillis
 
     override suspend fun find(scope: SignScope, hash: String): SignRecord? =
         decode(getPreservingErrors(RECORDS)).firstOrNull { it.scope == scope && it.hash == hash }
@@ -147,6 +156,18 @@ class DashPaySignConfig @Inject constructor(
     }
 
     private val SignScope.key: String get() = "$chain/$walletId"
+
+    override suspend fun awaited(identityId: String): BigInteger? =
+        JSONObject(getPreservingErrors(AWAITED_TOP_UPS) ?: "{}").optJSONObject(identityId)
+            ?.takeIf { clock() - it.getLong("since") < MAX_AWAITED_MS }
+            ?.let { BigInteger(it.getString("credits")) }
+
+    override suspend fun setAwaited(identityId: String, credits: BigInteger?) = editPreferences { preferences ->
+        val entry = credits?.let { JSONObject().put("credits", it.toString()).put("since", clock()) }
+        // A null entry removes the old one.
+        preferences[AWAITED_TOP_UPS] =
+            JSONObject(preferences[AWAITED_TOP_UPS] ?: "{}").put(identityId, entry).toString()
+    }
 
     override suspend fun add(withdrawal: OwnWithdrawal) = editPreferences { preferences ->
         val all = JSONArray()

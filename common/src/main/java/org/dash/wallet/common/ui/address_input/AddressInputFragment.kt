@@ -38,6 +38,7 @@ import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.R
 import org.dash.wallet.common.databinding.FragmentAddressInputBinding
@@ -194,7 +195,7 @@ abstract class AddressInputFragment : Fragment(R.layout.fragment_address_input) 
     }
     abstract fun continueAction()
     private fun doContinueAction() {
-        lifecycleScope.launch {
+        viewLifecycleOwner.lifecycleScope.launch {
             val input = binding.addressInput.text.toString().trim()
             if (handleSpecialInput(input)) {
                 return@launch
@@ -205,6 +206,8 @@ abstract class AddressInputFragment : Fragment(R.layout.fragment_address_input) 
                 continueAction()
                 binding.inputWrapper.isErrorEnabled = false
                 binding.errorText.isVisible = false
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
                 // The class only: a parser's message can quote what was entered.
                 log.warn("could not use the entered address: {}", ex.javaClass.simpleName)
