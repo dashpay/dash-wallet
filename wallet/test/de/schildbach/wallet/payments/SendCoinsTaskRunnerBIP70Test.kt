@@ -1639,6 +1639,10 @@ class SendCoinsTaskRunnerBIP70Test {
                 mockWebServer.url("/payment").toString()
             )
             val payment = deferredPayment()
+            // The reset can finish before the acknowledged payment is completed; the SDK then refuses
+            // it. Unstubbed, the relaxed mock answers with a Throwable whose causes never end.
+            coEvery { sdkL1SendService.broadcastDeferredPayment(payment, any()) } returns
+                de.schildbach.wallet.service.platform.sdk.SdkWriteResult.NotBroadcast("the wallet has been wiped")
             val events = java.util.concurrent.CopyOnWriteArrayList<String>()
             val postReturned = java.util.concurrent.atomic.AtomicBoolean(false)
             var wipe: Thread? = null

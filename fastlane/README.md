@@ -87,6 +87,14 @@ Build locally and distribute to Firebase, skipping CI
 
 Build apk
 
+### android build_aab
+
+```sh
+[bundle exec] fastlane android build_aab
+```
+
+Build aab
+
 ### android explore_db
 
 ```sh
