@@ -302,11 +302,11 @@ class PlatformDocumentBroadcastService @Inject constructor(
         val ownUserId = identityRepository.blockchainIdentity?.uniqueIdStringOrNull()
             ?: return SdkWriteResult.NotBroadcast("the identity is not loaded")
 
-        // Opportunistic background (re)bind, mirroring sendContactRequest:
-        // this call site holds the wallet decrypt key, so a bind that failed
-        // (or never ran) at platform-sync start is healed here and the NEXT
-        // write can take the SDK path. Fire-and-forget.
-        encryptionKey?.let { sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(it)) }
+        // Opportunistic background (re)bind: this call site holds the wallet decrypt key, so a
+        // bind that failed (or never ran) at platform-sync start is healed here and the NEXT
+        // publication can be made. Fire-and-forget, and whatever the Kotlin-SDK flags say: this
+        // write has no other client, so with every flag off nothing else would bind the wallet.
+        encryptionKey?.let { sdkWalletBinder.bindForSdkOnlyWriteInBackground(WalletUnlock.EncryptionKey(it)) }
 
         // The Kotlin SDK is the only writer. There is no second client to run when it reports
         // that nothing was sent: the caller gets that outcome and may publish again later.
@@ -315,8 +315,13 @@ class PlatformDocumentBroadcastService @Inject constructor(
             is SdkWriteResult.Broadcast -> log.info("identity verify document sent via Kotlin SDK")
             is SdkWriteResult.Ambiguous ->
                 log.error("identity verify outcome ambiguous: the document may have been broadcast")
-            is SdkWriteResult.NotBroadcast ->
+            is SdkWriteResult.NotBroadcast -> {
                 log.warn("identity verify document not published: {}", result.reason)
+                // One cause is an SDK wallet that does not manage the identity after its
+                // discovery retry gave up. Nothing else here would look for the identity again,
+                // so ask for one more scan; the binder ignores the request in every other case.
+                sdkWalletBinder.rearmIdentityDiscovery()
+            }
         }
         return result
     }

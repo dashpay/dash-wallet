@@ -103,6 +103,29 @@ class BroadcastIdentityVerifyTest {
     }
 
     @Test
+    fun anAttemptTheSdkDidNotSend_asksForOneMoreIdentityScan() = runBlocking {
+        // Nothing else looks for the identity again once the bounded retry gave up, and this
+        // write has no other client: without the request it stays refused until a restart.
+        identityLoaded()
+        sdkAnswers(SdkWriteResult.NotBroadcast("identity not managed by the SDK wallet"))
+
+        service().broadcastIdentityVerify(username, url, null)
+
+        verify(exactly = 1) { binder.rearmIdentityDiscovery() }
+    }
+
+    @Test
+    fun aSentOrPossiblySentAttempt_asksForNoIdentityScan() = runBlocking {
+        identityLoaded()
+        sdkAnswers(SdkWriteResult.Broadcast(link))
+        service().broadcastIdentityVerify(username, url, null)
+        sdkAnswers(SdkWriteResult.Ambiguous(RuntimeException("connection dropped mid-submit")))
+        service().broadcastIdentityVerify(username, url, null)
+
+        verify(exactly = 0) { binder.rearmIdentityDiscovery() }
+    }
+
+    @Test
     fun anAmbiguousAttempt_isReturned_notThrown() = runBlocking {
         identityLoaded()
         val ambiguous = SdkWriteResult.Ambiguous(RuntimeException("connection dropped mid-submit"))
@@ -136,7 +159,7 @@ class BroadcastIdentityVerifyTest {
     }
 
     @Test
-    fun theUnlockKey_onlyRebindsTheWalletToTheSdk() = runBlocking {
+    fun theUnlockKey_onlyRebindsTheWalletToTheSdk_whateverTheFlagsSay() = runBlocking {
         identityLoaded()
         sdkAnswers(SdkWriteResult.Broadcast(link))
         val key = KeyParameter(ByteArray(32))
@@ -144,7 +167,11 @@ class BroadcastIdentityVerifyTest {
         service().broadcastIdentityVerify(username, url, key)
 
         verify(exactly = 1) {
-            binder.bindInBackground(match<WalletUnlock> { it is WalletUnlock.EncryptionKey && it.key === key })
+            binder.bindForSdkOnlyWriteInBackground(
+                match<WalletUnlock> { it is WalletUnlock.EncryptionKey && it.key === key }
+            )
         }
+        // The ordinary trigger does nothing with every Kotlin-SDK flag off.
+        verify(exactly = 0) { binder.bindInBackground(any<WalletUnlock>()) }
     }
 }

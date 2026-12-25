@@ -3664,4 +3664,243 @@ class SdkWalletBinderTest {
         binder.maybeRetryIdentityDiscovery() // attempt 2 still fires
         assertEquals(callsAfterBind + 2, sdk.discoverCalls)
     }
+
+    // ── One more scan for a write only the SDK can make ──────────────────
+
+    /** Binds, then lets the bounded retry use up every attempt without finding the identity. */
+    private suspend fun exhaustDiscoveryRetry(binder: SdkWalletBinder, advance: (Long) -> Unit) {
+        binder.bindIfEnabled(unlock)
+        repeat(SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS) {
+            binder.maybeRetryIdentityDiscovery()
+            advance(SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS)
+        }
+    }
+
+    @Test
+    fun exhaustedDiscoveryRetry_scansOnceMore_whenARefusedSdkOnlyWriteAsks() = runBlocking {
+        // An outage longer than the retry's backoff: the retry gave up, and nothing else in the
+        // process looks for the identity again. A write with no legacy writer to fall back on
+        // would then be refused until the app restarts.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        exhaustDiscoveryRetry(binder) { clock += it }
+        val exhausted = sdk.discoverCalls
+
+        // Exhausted: sync passes no longer scan, however long they wait.
+        clock += 60 * 60_000L
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(exhausted, sdk.discoverCalls)
+
+        // The refused write asks: the next sync pass scans again.
+        assertTrue(binder.rearmIdentityDiscovery())
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(exhausted + 1, sdk.discoverCalls)
+
+        // One scan, not a new cycle of eight.
+        clock += 60 * 60_000L
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(exhausted + 1, sdk.discoverCalls)
+    }
+
+    @Test
+    fun aReArmedScan_attachesTheIdentity_onceTheOutageIsOver() = runBlocking {
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        var reachable = false
+        sdk.managed = { _, _ -> reachable && sdk.discoverCalls > SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS + 1 }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        exhaustDiscoveryRetry(binder) { clock += it }
+
+        reachable = true
+        assertTrue(binder.rearmIdentityDiscovery())
+        assertTrue("the re-armed scan attached the identity", binder.maybeRetryIdentityDiscovery())
+        assertEquals(1, sdk.healCalls)
+
+        // Settled: asking again grants nothing.
+        assertFalse(binder.rearmIdentityDiscovery())
+    }
+
+    @Test
+    fun aReArmedScan_stillWaitsForTheBackoffWindow() = runBlocking {
+        // A refused write must not turn the bounded retry into a scan per write.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock)
+        repeat(SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS) { attempt ->
+            binder.maybeRetryIdentityDiscovery()
+            // the clock stops at the last attempt, inside the window it set
+            if (attempt < SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS - 1) {
+                clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+            }
+        }
+        val exhausted = sdk.discoverCalls
+
+        assertTrue(binder.rearmIdentityDiscovery())
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals("inside the window the last attempt set", exhausted, sdk.discoverCalls)
+
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(exhausted + 1, sdk.discoverCalls)
+
+        // Again exhausted, and again inside the new window: a second request buys one scan,
+        // and only after that window.
+        assertTrue(binder.rearmIdentityDiscovery())
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(exhausted + 1, sdk.discoverCalls)
+    }
+
+    @Test
+    fun reArmingDiscovery_changesNothing_whileAttemptsAreLeft() = runBlocking {
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+
+        // Before any bind, and with every attempt still ahead.
+        assertFalse(binder.rearmIdentityDiscovery())
+        binder.bindIfEnabled(unlock)
+        assertFalse(binder.rearmIdentityDiscovery())
+
+        // The bound is unchanged: eight attempts, then none.
+        val callsAfterBind = sdk.discoverCalls
+        repeat(SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS + 3) { attempt ->
+            binder.maybeRetryIdentityDiscovery()
+            if (attempt < SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS - 1) assertFalse(binder.rearmIdentityDiscovery())
+            clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        }
+        assertEquals(callsAfterBind + SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS, sdk.discoverCalls)
+    }
+
+    // ── The retry answers for one bound wallet ───────────────────────────
+
+    @Test
+    fun aRecreatedSdkWallet_getsItsIdentityLookedForAgain_afterTheOldOneWasSettled() = runBlocking {
+        // The retry saw the identity managed and settled. Then the SDK wallet's rows were
+        // destroyed and re-created: "managed" was true of the old rows only. Kept, the stale
+        // "settled" stopped every later scan, and a write with no legacy writer stayed refused.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> true }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock)
+        binder.maybeRetryIdentityDiscovery() // managed: settled
+        assertFalse(binder.rearmIdentityDiscovery())
+
+        binder.resetForWalletRecreation()
+        sdk.managed = { _, _ -> false } // the re-created rows do not hold the identity yet
+        binder.bindIfEnabled(unlock)
+        val afterRebind = sdk.discoverCalls
+
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals("the retry scans for the re-created wallet", afterRebind + 1, sdk.discoverCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aReplacedWallet_getsTheFullRetryBudget_notWhatTheOldWalletLeft() = runBlocking {
+        // Reset Wallet, then a restore of another phrase, in one process. The old wallet used
+        // up the retry; the new one must not start exhausted.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        var currentSdkWalletId = "ab".repeat(32)
+        sdk.onBind = { _, _ -> currentSdkWalletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        var currentWallet: Wallet? = walletWithFingerprint(1)
+        val walletData: WalletData = mockk { every { wallet } answers { currentWallet } }
+        val binder = binder(sdk, walletData = walletData, now = { clock }, scope = this)
+        exhaustDiscoveryRetry(binder) { clock += it }
+        val exhausted = sdk.discoverCalls
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(exhausted, sdk.discoverCalls)
+
+        currentWallet = walletWithFingerprint(2)
+        currentSdkWalletId = walletId
+        binder.bindIfEnabled(unlock) // revalidates: a full bind against the new wallet
+        val afterRebind = sdk.discoverCalls
+
+        repeat(SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS + 2) {
+            binder.maybeRetryIdentityDiscovery()
+            clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        }
+        assertEquals(afterRebind + SdkWalletBinder.DISCOVERY_RETRY_MAX_ATTEMPTS, sdk.discoverCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aReloadedWalletManager_startsTheRetryOver() = runBlocking {
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        exhaustDiscoveryRetry(binder) { clock += it }
+
+        binder.resetForRuntimeReload()
+        binder.bindIfEnabled(unlock)
+        val afterRebind = sdk.discoverCalls
+
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(afterRebind + 1, sdk.discoverCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    // ── Binding for a write only the SDK can make ────────────────────────
+
+    @Test
+    fun withEveryFlagOff_onlyAnSdkOnlyWriteBindsTheWallet() = runBlocking {
+        // A non-store build with every Kotlin-SDK flag turned off: no ordinary trigger binds.
+        // The verification-link publication has no other client, so its trigger must.
+        val sdk = FakeSdkService(onBind = { _, _ -> walletId })
+        val mnemonic = FakeMnemonicProvider { words }
+        val binder = binder(sdk, mnemonic, config = dashPayConfig(readsFlag = false), scope = this)
+
+        binder.bindIfEnabled(unlock)
+        binder.bindInBackground(unlock).join()
+        assertEquals("ordinary triggers stay inert with the flags off", 0, sdk.totalCalls)
+        assertEquals(0, mnemonic.calls)
+
+        binder.bindForSdkOnlyWriteInBackground(unlock).join()
+        assertEquals(1, sdk.bindCalls)
+        assertEquals(1, mnemonic.calls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun anSdkOnlyWrite_stillDoesNotBind_aWalletWithoutAnIdentity_orAnUnsupportedDevice() = runBlocking {
+        // Only the flag check is skipped: the other eligibility checks hold.
+        val noIdentity = FakeSdkService(onBind = { _, _ -> walletId })
+        binder(
+            noIdentity,
+            identity = identityConfig(identityBase(creationState = IdentityCreationState.NONE, userId = null)),
+            config = dashPayConfig(readsFlag = false),
+            scope = this
+        ).bindForSdkOnlyWriteInBackground(unlock).join()
+        assertEquals(0, noIdentity.bindCalls)
+
+        val unsupported = FakeSdkService(onBind = { _, _ -> walletId })
+        binder(
+            unsupported,
+            config = dashPayConfig(readsFlag = false),
+            supportsPlatform = false,
+            scope = this
+        ).bindForSdkOnlyWriteInBackground(unlock).join()
+        assertEquals(0, unsupported.bindCalls)
+        coroutineContext.cancelChildren()
+    }
 }
