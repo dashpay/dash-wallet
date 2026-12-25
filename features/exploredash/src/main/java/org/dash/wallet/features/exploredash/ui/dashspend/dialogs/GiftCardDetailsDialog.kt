@@ -172,7 +172,9 @@ class GiftCardDetailsDialog : ComposeBottomSheet() {
         val intent = ctxSpendViewModel.createEmailIntent(
             "${error?.serviceName ?: "DashSpend"} Issue with tx: ${TxIds.toBase58(viewModel.transactionId)}",
             sendToService = true,
-            error
+            error,
+            // no purchase is under way here: the report takes the merchant and amounts from the saved cards
+            orderedCards = viewModel.uiState.value.giftCards
         )
         val chooser = Intent.createChooser(intent, getString(R.string.report_issue_dialog_mail_intent_chooser))
         launcher.launch(chooser)

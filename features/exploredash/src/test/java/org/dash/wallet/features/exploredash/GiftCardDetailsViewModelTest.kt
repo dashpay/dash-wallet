@@ -21,6 +21,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,8 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
@@ -85,6 +88,8 @@ class GiftCardDetailsViewModelTest {
     private val piggyCardsRepository = mockk<PiggyCardsRepository>(relaxed = true)
     private val cardsRelayRepository = mockk<CardsRelayRepository>(relaxed = true)
 
+    private val analyticsService = mockk<AnalyticsService>(relaxed = true)
+
     // No purchase was timed: a delivered card logs no purchase time
     private val ctxSpendConfig = mockk<CTXSpendConfig>(relaxed = true) {
         coEvery { get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) } returns null
@@ -109,7 +114,7 @@ class GiftCardDetailsViewModelTest {
         mockk(relaxed = true),
         giftCardDao,
         metadataProvider,
-        mockk(relaxed = true),
+        analyticsService,
         ctxRepository,
         piggyCardsRepository,
         cardsRelayRepository,
@@ -330,5 +335,28 @@ class GiftCardDetailsViewModelTest {
         val notice = viewModel.uiState.value.notice
         assertNotNull(notice)
         assertEquals(R.string.gift_card_partial_refund_pending, notice?.resourceId)
+    }
+
+    @Test
+    fun aDeliveredCardsRelayCard_isLoggedWithTheSavedMerchantName() = runTest(dispatcher) {
+        every { metadata.service } returns ServiceName.CardsRelay
+        coEvery { cardsRelayRepository.getAccountEmail() } returns "buyer@example.com"
+        coEvery { cardsRelayRepository.isUserSignedIn() } returns true
+        // a purchase was timed, and CardsRelay's answer has no merchant name
+        coEvery { ctxSpendConfig.get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) } returns 1L
+        coEvery { cardsRelayRepository.getGiftCard(orderId) } returns listOf(
+            GiftCardInfo(orderId, status = GiftCardStatus.FULFILLED)
+        )
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        verify {
+            analyticsService.logEvent(
+                AnalyticsConstants.Process.PROCESS_GIFT_CARD_PURCHASE,
+                match { it[AnalyticsConstants.Parameter.ARG2] == "Brinker" }
+            )
+        }
     }
 }

@@ -19,6 +19,7 @@ package org.dash.wallet.features.exploredash
 
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
+import kotlinx.coroutines.runBlocking
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.explore.AtmDao
 import org.dash.wallet.features.exploredash.data.explore.MerchantAtmDataSource
@@ -28,6 +29,7 @@ import org.dash.wallet.features.exploredash.data.explore.model.MerchantInfo
 import org.dash.wallet.features.exploredash.data.explore.model.MerchantType
 import org.dash.wallet.features.exploredash.data.explore.model.SortOption
 import org.dash.wallet.features.exploredash.ui.explore.DenomOption
+import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.kotlin.*
@@ -291,5 +293,34 @@ class MerchantDaoTest {
             1
         )
         verifyNoMoreInteractions(merchantDaoMock)
+    }
+
+    @Test
+    fun resultCount_withoutBounds_countsTheTypesTheListShows() = runBlocking<Unit> {
+        val physical = listOf(MerchantType.PHYSICAL, MerchantType.BOTH)
+        val all = listOf(MerchantType.PHYSICAL, MerchantType.ONLINE, MerchantType.BOTH)
+        val dao = mock<MerchantDao> {
+            // online-only merchants are counted only when asked for
+            onBlocking { getByTerritoryResultCount("", physical, "", "", "CardsRelay") } doReturn 0
+            onBlocking { getByTerritoryResultCount("", all, "", "", "CardsRelay") } doReturn 11
+            onBlocking { searchByTerritoryResultCount(any(), any(), eq(physical), any(), any(), any()) } doReturn 0
+            onBlocking { searchByTerritoryResultCount(any(), any(), eq(all), any(), any(), any()) } doReturn 11
+        }
+        val source = MerchantAtmDataSource(dao, atmDaoMock, giftCardProvidersMock)
+
+        suspend fun count(type: String, query: String) = source.getMerchantsResultCount(
+            query,
+            "",
+            type,
+            "",
+            DenomOption.Both,
+            "CardsRelay",
+            GeoBounds.noBounds
+        )
+
+        listOf("", "query").forEach { query ->
+            assertEquals(0, count(MerchantType.PHYSICAL, query))
+            assertEquals(11, count(MerchantType.BOTH, query))
+        }
     }
 }

@@ -194,6 +194,7 @@
     <string name="purchase_confirm_transaction">Confirm</string>
     <string name="purchase_gift_card_total_label">Gift card value</string>
     <string name="purchase_gift_card_discount">Discount</string>
+    <string name="purchase_gift_card_fee">Fee</string>
     <string name="purchase_gift_card_you_pay">You pay</string>
     <string name="purchase_gift_card_quantity_label">Quantity</string>
     <plurals name="purchase_gift_card_quantity_value">
@@ -253,6 +254,7 @@
     <string name="try_again">Try Again</string>
     <string name="cancel">Cancel</string>
     <string name="gift_card_error">For some reason we were not able to buy a gift card. Please, try again.</string>
+    <string name="gift_card_no_response">There was no response from %s. Nothing was paid. Please check your connection and try again.</string>
     <string name="gift_card_out_of_stock_error">This gift card is out of stock. Please, try again.</string>
     <string name="gift_card_details_error">For some reason we were not able to buy a gift card. Please contact support.</string>
     <string name="gift_card_unpaid_orders_block">New gift card orders are paused for 24 hours because earlier orders were not paid. Contact support to lift this sooner.</string>

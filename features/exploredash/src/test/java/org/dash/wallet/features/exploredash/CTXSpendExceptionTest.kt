@@ -16,6 +16,7 @@
 
 package org.dash.wallet.features.exploredash
 
+import com.google.gson.stream.MalformedJsonException
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.TxIds
 import org.dash.wallet.common.util.ResourceString
@@ -26,6 +27,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.net.SocketTimeoutException
 
 class CTXSpendExceptionTest {
     @Test
@@ -198,5 +201,21 @@ class CTXSpendExceptionTest {
 
         // CTX sends some keys with an empty message
         assertEquals(null, keyed("ErrUserPasswordInvalid", "", 200).errorKeyText)
+    }
+
+    @Test
+    fun onlyALostAnswerIsNoResponse() {
+        fun causedBy(cause: Throwable?, code: Int? = null) =
+            CTXSpendException("order failed", ServiceName.CardsRelay, code, cause = cause)
+
+        assertTrue(causedBy(IOException("stream was reset: CANCEL")).isNoResponse)
+        assertTrue(causedBy(SocketTimeoutException("timeout")).isNoResponse)
+
+        assertFalse(causedBy(null).isNoResponse)
+        assertFalse(causedBy(IllegalStateException()).isNoResponse)
+        assertFalse(causedBy(IOException(), code = 500).isNoResponse)
+        // both are IOExceptions, but the provider answered
+        assertFalse(causedBy(CTXSpendException("refused", ServiceName.CardsRelay, 403)).isNoResponse)
+        assertFalse(causedBy(MalformedJsonException("not json")).isNoResponse)
     }
 }

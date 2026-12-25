@@ -23,6 +23,10 @@ import java.text.DecimalFormat
 import kotlin.math.abs
 
 object SavingsFormatting {
+    /** Whether [percent] is a fee once rounded to [decimals]: one that rounds to zero is not. */
+    fun isFee(percent: Double, decimals: Int = 2): Boolean =
+        percent.toBigDecimal().setScale(decimals, RoundingMode.HALF_UP).signum() < 0
+
     /**
      * Formats a signed savings percentage. Positive values render as a discount
      * (e.g. "-2.5%" or "~3%" depending on [discountPrefix]); negative values
