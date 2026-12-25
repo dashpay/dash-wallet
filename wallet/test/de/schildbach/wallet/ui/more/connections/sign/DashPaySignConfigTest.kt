@@ -19,6 +19,8 @@ package de.schildbach.wallet.ui.more.connections.sign
 
 import android.app.Application
 import android.content.ContextWrapper
+import de.schildbach.wallet.service.platform.sdk.CoreOutput
+import de.schildbach.wallet.service.platform.sdk.OwnWithdrawal
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -180,15 +182,17 @@ class DashPaySignConfigTest {
     }
 
     @Test
-    fun `only the addresses of own withdrawals are recognised`() = runBlocking {
+    fun `a payout is recognised by its address and amount, with or without the Core fee`() = runBlocking {
         val store = store()
-        assertFalse(store.includesAny(listOf("yA")))
-        store.add("yA")
-        store.add("yB")
-        store.add("yA")
-        assertTrue(store.includesAny(listOf("yC", "yA")))
-        assertFalse(store.includesAny(listOf("yC")))
-        assertFalse(store.includesAny(emptyList()))
+        suspend fun isPaidBy(address: String, duffs: Long) =
+            store.isAnyPaidBy(listOf(CoreOutput("yC", 5), CoreOutput(address, duffs)))
+        assertFalse(isPaidBy("yA", 1_000))
+        store.add(OwnWithdrawal("yA", 1_000, maxCoreFee = 190))
+        store.add(OwnWithdrawal("yB", 7_000, maxCoreFee = 190))
+        assertTrue(isPaidBy("yA", 1_000) && isPaidBy("yA", 810) && isPaidBy("yB", 6_810))
+        assertFalse("another payment to the same address", isPaidBy("yA", 1_001) || isPaidBy("yA", 809))
+        assertFalse("the amount of the other one", isPaidBy("yA", 7_000))
+        assertFalse(store.isAnyPaidBy(emptyList()))
     }
 
     @Test

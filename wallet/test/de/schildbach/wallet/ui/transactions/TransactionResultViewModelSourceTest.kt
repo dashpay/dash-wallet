@@ -118,6 +118,16 @@ class TransactionResultViewModelSourceTest {
         hasOpReturn = false
     )
 
+    @Test
+    fun `a signed row that cannot be read closes the sheet`() = runBlocking {
+        val rowId = "signed:other:id:0:recipient"
+        coEvery { txDisplayCacheDao.getEntriesByIds(listOf(rowId)) } throws java.io.IOException("disk")
+        val viewModel = newViewModel(cutOver = true)
+        viewModel.loadPlatformActivity(rowId)
+        withTimeout(5_000) { viewModel.platformActivityLoadFailed.first { it } }
+        assertNull(viewModel.platformActivityDetail.value)
+    }
+
     private fun displayRow(statusText: String, contactUserId: String? = null) = TxDisplayCacheEntry(
         rowId = txId.toString(),
         title = "Sent",

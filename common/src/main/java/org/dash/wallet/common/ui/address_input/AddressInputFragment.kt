@@ -126,7 +126,7 @@ abstract class AddressInputFragment : Fragment(R.layout.fragment_address_input) 
         binding.addressInput.setOnEditorActionListener { _, actionId, _ ->
             when (actionId) {
                 EditorInfo.IME_ACTION_NEXT -> {
-                    continueAction()
+                    doContinueAction()
                     true
                 }
                 else -> false

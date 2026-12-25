@@ -149,6 +149,7 @@
     <string name="dashpay_sign_available">%1$s DASH available</string>
     <string name="dashpay_sign_no_source">Your identity’s balance cannot pay for this request, and none of your balances can pay the whole top-up.</string>
     <string name="dashpay_sign_top_up_send">Top up and send again</string>
+    <string name="dashpay_sign_top_up_may_repeat">An earlier top-up may still arrive. Check your balances before you approve another one.</string>
     <string name="dashpay_sign_topping_up">Topping up your identity first. This can take a minute.</string>
     <string name="dashpay_sign_top_up_not_sent">The top-up did not go through, so nothing was spent or signed. Try again or pay from another balance.</string>
     <string name="dashpay_sign_topped_up">The top-up went through, and its credits stay on your identity.</string>

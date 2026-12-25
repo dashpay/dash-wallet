@@ -30,6 +30,7 @@ class ConnectionExpiryTest {
     private val config = mockk<DashConnectConfig>()
     private val identityFlow = MutableStateFlow<BlockchainIdentity?>(null)
     private val records = MutableStateFlow<List<JSONObject>>(emptyList())
+    private val changes = MutableStateFlow<Map<String, Int>>(emptyMap())
     private val repository: PlatformDashConnectRepository
     private val scope: String
     /** Platform's clock, which can differ from the device clock passed to observeConnections. */
@@ -44,7 +45,7 @@ class ConnectionExpiryTest {
         every { wallet.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
         every { config.observeGrants() } returns records
         every { config.observeConnections() } returns MutableStateFlow(emptyList())
-        every { config.observeChangedIdentities() } returns MutableStateFlow(emptySet())
+        every { config.observeChangedIdentities() } returns changes
         coEvery { config.getGrants() } answers { records.value }
         platform.blockTimeSource = { platformTime() }
         scope = AppConnectSession(platform, { wallet.wallet }, { identities.blockchainIdentity?.uniqueIdString }, config).scope()
@@ -179,6 +180,23 @@ class ConnectionExpiryTest {
             org.dashfoundation.dashsdk.identity.KeyPurpose.AUTHENTICATION, SecurityLevel.HIGH,
             null, ByteArray(20) { 8 }, expiresAt = 5_000))
         assertEquals(ConnectionStatus.EXPIRED, repository.observeConnections { 2_000L }.first().single().status)
+    }
+
+    @Test fun `each key change is checked, and an unsettled login is not disconnected`() = runTest {
+        val identity = Base58.encode(id32(7))
+        records.value = listOf(recordedGrant(9_000))
+        platformKeys(key(9_000))
+        var connections = emptyList<DAppConnection>()
+        backgroundScope.launch { repository.observeConnections { 2_000L }.collect { connections = it } }
+        changes.value = mapOf(identity to 1)
+        awaitStatus(ConnectionStatus.ACTIVE) { connections.singleOrNull()?.status }
+        // The second change disables the app's only key.
+        platformKeys(key(9_000, disabledAt = 1_500))
+        changes.value = mapOf(identity to 2)
+        awaitStatus(ConnectionStatus.DISCONNECTED) { connections.single().status }
+        // Another login was registered but not confirmed here, so its key may be live.
+        records.value += recordedGrant(9_000).put("id", "$scope:pending").put("state", "pending")
+        awaitStatus(ConnectionStatus.APPROVED) { connections.single().status }
     }
 
     @Test fun `a device clock ahead of Platform does not expire a key Platform still honours`() = runTest {

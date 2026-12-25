@@ -471,6 +471,18 @@ class ConnectionsViewModelTest {
         assertTrue(ConnectRequestGate.admits())
     }
 
+    @Test fun `a request that is still being prepared keeps another one out, until it fails`() {
+        val identity = CompletableDeferred<DashConnectQr>()
+        coEvery { repository.parseQr(any()) } coAnswers { identity.await() }
+        scan(openedFromUrl = true)
+        assertNull(model.uiState.value.pendingRequest)
+        assertFalse(ConnectRequestGate.admits())
+        identity.completeExceptionally(IllegalStateException("offline"))
+        dispatcher.scheduler.advanceUntilIdle()
+        assertTrue(ConnectRequestGate.admits())
+        assertFalse(ConnectRequestGate.refused.value)
+    }
+
     @Test fun `a connect code is not taken while a sign request is open`() {
         val sheet = Any()
         ConnectRequestGate.open(sheet)
@@ -908,7 +920,7 @@ class ConnectionsViewModelTest {
                 .put("expiresAt", System.currentTimeMillis() + 60_000)))
         val records = MutableStateFlow(listOf(record))
         every { config.observeGrants() } returns records
-        every { config.observeChangedIdentities() } returns MutableStateFlow(emptySet())
+        every { config.observeChangedIdentities() } returns MutableStateFlow(emptyMap())
         every { config.observeConnections() } returns MutableStateFlow(emptyList())
         identityFlow.value = null
         model = ConnectionsViewModel(PlatformDashConnectRepository(platform, wallet, identities, config), identities, applicationScope, availability())

@@ -22,6 +22,7 @@ import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.platform.sdk.OwnIdentityWithdrawals
+import de.schildbach.wallet.service.platform.sdk.OwnWithdrawal
 import de.schildbach.wallet_test.R
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Base58
 import org.dash.wallet.common.data.WalletUIConfig
+import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
@@ -49,6 +51,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.IOException
 import java.math.BigInteger
 
 @RunWith(RobolectricTestRunner::class)
@@ -67,6 +70,8 @@ class SignHistoryTest {
     }
     private val ownerHex = "12da8c5025bda98d7aa169fcabdc07236bc7686346f76dd1008137fc7a5a1d3e"
     private var ownIdentity: ByteArray? = null
+    private var rate: () -> ExchangeRate? = { null }
+    private var currency: () -> String? = { "USD" }
     private var coreAccount: Long? = null
     private var ownPlatformHash: ByteArray? = null
     private val history = HomeSignHistory(
@@ -99,8 +104,10 @@ class SignHistoryTest {
         },
         rows = rows,
         refreshBus = mockk(relaxed = true),
-        exchangeRates = mockk { coEvery { getExchangeRateForCurrency(any()) } returns null },
-        walletUIConfig = mockk { coEvery { getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY) } returns "USD" },
+        exchangeRates = mockk { coEvery { getExchangeRateForCurrency(any()) } answers { rate() } },
+        walletUIConfig = mockk {
+            coEvery { getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY) } answers { currency() }
+        },
         ownWithdrawals = withdrawals,
         wallet = wallet,
         profiles = mockk { coEvery { loadByUserId(any()) } returns profile },
@@ -123,6 +130,16 @@ class SignHistoryTest {
     }
 
     private fun string(id: Int, vararg args: Any) = RuntimeEnvironment.getApplication().getString(id, *args)
+
+    @Test
+    fun `a currency or rate that cannot be read costs the row its rate only`() = runTest {
+        rate = { throw IOException("disk") }
+        add(transfer())
+        rate = { null }
+        currency = { throw IOException("disk") }
+        add(transfer())
+        assertEquals(listOf(null, null), written.map { it.exchangeRateFiatCode })
+    }
 
     @Test
     fun `a transfer to someone is sent, with the name the wallet knows`() = runTest {
@@ -193,7 +210,7 @@ class SignHistoryTest {
         coreAccount = 4
         add(withdrawal())
         assertTrue(written.isEmpty())
-        coVerify(exactly = 1) { withdrawals.add("yMsgnH1xKGa85n4bq2imrZbG2KgrmGttAV") }
+        coVerify(exactly = 1) { withdrawals.add(OwnWithdrawal("yMsgnH1xKGa85n4bq2imrZbG2KgrmGttAV", 1_000_000, 190)) }
     }
 
     @Test

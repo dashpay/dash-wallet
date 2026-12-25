@@ -209,18 +209,26 @@ internal class FakeTopUp(private val wallet: FakeWallet) : SignTopUp {
     var sources = listOf(SendBalance.CORE, SendBalance.SHIELDED)
     var result = TopUpResult.ARRIVED
     var onPay: suspend () -> Unit = {}
+    var beforeCheck: () -> Unit = {}
     val paid = mutableListOf<Pair<SendBalance, Dash>>()
 
-    override suspend fun offer(cost: SignCost, balance: BigInteger) =
-        topUpAmounts(cost, balance)?.let { (shortfall, amount) -> TopUpOffer(shortfall, amount, sources.map { TopUpSource(it, Dash(100_000_000)) }) }
+    var mayRepeat = false
+
+    override suspend fun offer(identityId: String, cost: SignCost, balance: BigInteger) =
+        topUpAmounts(cost, balance)?.let { (shortfall, amount) -> 
+            TopUpOffer(shortfall, amount, sources.map { TopUpSource(it, Dash(100_000_000)) }, mayRepeat)
+        }
 
     override suspend fun pay(
         walletId: String,
         identityId: String,
         source: SendBalance,
         amount: Dash,
-        needed: BigInteger
+        needed: BigInteger,
+        checkBeforePaying: suspend () -> Unit
     ): TopUpResult {
+        beforeCheck()
+        if (result != TopUpResult.NOT_NEEDED) checkBeforePaying()
         paid += source to amount
         onPay()
         if (result == TopUpResult.ARRIVED) wallet.balance = needed

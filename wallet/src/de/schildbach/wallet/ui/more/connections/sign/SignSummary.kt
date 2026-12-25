@@ -42,8 +42,16 @@ import java.math.BigInteger
 sealed class SignEffect {
     data class CreditTransfer(val credits: BigInteger, val recipientId: String) : SignEffect()
 
-    /** [address] is null when the wallet cannot show one; without a script, the masternode's own address is paid. */
-    data class Withdrawal(val credits: BigInteger, val address: String?, val hasScript: Boolean) : SignEffect()
+    /**
+     * [address] is null when the wallet cannot show one; without a script, the masternode's own address is paid.
+     * [maxCoreFee] duffs of it can go to the Core fee.
+     */
+    data class Withdrawal(
+        val credits: BigInteger,
+        val address: String?,
+        val hasScript: Boolean,
+        val maxCoreFee: Long = 0
+    ) : SignEffect()
 
     /** One output of a transfer to Platform addresses. */
     data class ToAddress(val credits: BigInteger, val address: String) : SignEffect()
@@ -230,7 +238,8 @@ private fun fieldEffects(
             SignEffect.Withdrawal(
                 fields.credits,
                 fields.outputScript?.let { decodeCoreScriptAddress(it, network) },
-                fields.outputScript != null
+                fields.outputScript != null,
+                fields.maxCoreFee
             )
         )
         is TransitionFields.ToAddresses ->

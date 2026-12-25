@@ -63,6 +63,7 @@ class TransitionFieldsTest {
         assertEquals(25, p2pkh.outputScript!!.size)
         val p2sh = read<TransitionFields.Withdrawal>(toP2sh)
         assertEquals(BigInteger.valueOf(190_000), p2sh.credits)
+        assertEquals("190 bytes at 1 and 300 duffs", 190L to 57_000L, p2pkh.maxCoreFee to p2sh.maxCoreFee)
         assertNull(read<TransitionFields.Withdrawal>(toMasternodeAddress).outputScript)
 
         val shown = effects(toP2pkh, "IdentityCreditWithdrawal").single() as SignEffect.Withdrawal

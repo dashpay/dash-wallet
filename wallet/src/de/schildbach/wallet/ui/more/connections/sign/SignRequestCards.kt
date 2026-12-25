@@ -283,6 +283,11 @@ internal fun TopUpCard(offer: TopUpOffer, source: SendBalance?, isEnabled: Boole
             }
         )
         if (offer.sources.isNotEmpty()) {
+            if (offer.mayRepeat) {
+                Box(Modifier.padding(horizontal = 14.dp).padding(top = 10.dp)) {
+                    Warning(stringResource(R.string.dashpay_sign_top_up_may_repeat))
+                }
+            }
             Text(
                 stringResource(R.string.dashpay_sign_pay_from),
                 style = MyTheme.Typography.LabelMedium,

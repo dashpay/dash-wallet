@@ -299,8 +299,8 @@ class AssetLockKindResolver internal constructor(
     },
     /** The DIP-18 HRP of this network's shielded addresses, read lazily. */
     private val shieldedDisplayHrp: () -> String = { shieldedHrp(toSdkNetwork(Constants.NETWORK_PARAMETERS)) },
-    /** Whether a signed request withdrew from the wallet's identity to one of the addresses. May throw. */
-    private val isIdentityWithdrawalTo: suspend (addresses: Collection<String>) -> Boolean = { false }
+    /** Whether one of the outputs pays out what a signed request withdrew from the wallet's identity. May throw. */
+    private val paysIdentityWithdrawal: suspend (outputs: Collection<CoreOutput>) -> Boolean = { false }
 ) {
     @Inject
     constructor(
@@ -315,7 +315,7 @@ class AssetLockKindResolver internal constructor(
         invitationsDao,
         sdkService,
         defaultShieldedAddress = { walletId -> sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0) },
-        isIdentityWithdrawalTo = ownWithdrawals::includesAny
+        paysIdentityWithdrawal = ownWithdrawals::isAnyPaidBy
     )
 
     /**
@@ -685,7 +685,10 @@ class AssetLockKindResolver internal constructor(
         if (payoutCounterparties.isEmpty()) {
             false
         } else {
-            unshieldPayoutMatchesOwnActivity(creditedAddresses(db, displayHex), payoutCounterparties)
+            unshieldPayoutMatchesOwnActivity(
+                creditedOutputs(db, displayHex).map { it.address },
+                payoutCounterparties
+            )
         }
     } catch (e: CancellationException) {
         throw e
@@ -694,18 +697,23 @@ class AssetLockKindResolver internal constructor(
         false
     }
 
-    /** The wallet's own addresses that [displayHex] pays, from the `txos` mirror. */
-    private suspend fun creditedAddresses(
+    /** What [displayHex] pays to the wallet's own addresses, from the `txos` mirror. */
+    private suspend fun creditedOutputs(
         db: org.dashfoundation.dashsdk.persistence.DashDatabase,
         displayHex: String
-    ): List<String> {
+    ): List<CoreOutput> {
         val wireTxid = hexToBytesOrNull(displayHex)?.reversedArray() ?: return emptyList()
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             db.openHelper.readableDatabase.query(
-                androidx.sqlite.db.SimpleSQLiteQuery("SELECT address FROM txos WHERE txid = ?", arrayOf(wireTxid))
+                androidx.sqlite.db.SimpleSQLiteQuery(
+                    "SELECT address, amount FROM txos WHERE txid = ?",
+                    arrayOf(wireTxid)
+                )
             ).use { cursor ->
                 buildList {
-                    while (cursor.moveToNext()) if (!cursor.isNull(0)) add(cursor.getString(0))
+                    while (cursor.moveToNext()) {
+                        if (!cursor.isNull(0)) add(CoreOutput(cursor.getString(0), cursor.getLong(1)))
+                    }
                 }
             }
         }
@@ -716,7 +724,7 @@ class AssetLockKindResolver internal constructor(
         db: org.dashfoundation.dashsdk.persistence.DashDatabase,
         displayHex: String
     ): Boolean = try {
-        creditedAddresses(db, displayHex).let { it.isNotEmpty() && isIdentityWithdrawalTo(it) }
+        creditedOutputs(db, displayHex).let { it.isNotEmpty() && paysIdentityWithdrawal(it) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {

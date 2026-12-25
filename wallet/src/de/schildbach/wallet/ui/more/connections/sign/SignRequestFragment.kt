@@ -93,8 +93,7 @@ class SignRequestFragment : Fragment() {
     private var approval: Job? = null
 
     private val host: LockScreenActivity? get() = activity as? LockScreenActivity
-    private val isUnlocked: Boolean
-        get() = host?.let { !it.walletLocked.value && !it.lockScreenDisplayed } == true
+    private val isUnlocked: Boolean get() = host?.isUnlocked() == true
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
         FrameLayout(requireContext()).apply { setBackgroundResource(R.color.background_primary) }
@@ -144,14 +143,16 @@ class SignRequestFragment : Fragment() {
     }
 
     internal fun approve() {
-        if (!isUnlocked || approval?.isActive == true && viewModel.uiState.value.isWorking) return
+        // Not asked through this screen: work that goes on after it was closed is not a locked wallet.
+        val host = host ?: return
+        if (!host.isUnlocked() || approval?.isActive == true && viewModel.uiState.value.isWorking) return
         // A dismissed biometric error never answers, so a new tap replaces the previous prompt.
         approval?.cancel()
         approval = viewLifecycleOwner.lifecycleScope.launch {
             val needed = viewModel.approval() ?: return@launch
-            if (!authenticator.authenticate(requireActivity(), needed.amount, needed.needsPin)) return@launch
+            if (!authenticator.authenticate(host, needed.amount, needed.needsPin)) return@launch
             // What was authenticated is what is approved: the sheet can change behind the prompt.
-            if (viewModel.approval() == needed) viewModel.approve { isUnlocked }
+            if (viewModel.approval() == needed) viewModel.approve { host.isUnlocked() }
         }
     }
 
@@ -180,6 +181,8 @@ class SignRequestFragment : Fragment() {
         const val DIALOG = "sign_request_dialog"
     }
 }
+
+private fun LockScreenActivity.isUnlocked(): Boolean = !walletLocked.value && !lockScreenDisplayed
 
 /** The approval sheet; [SignRequestFragment] owns the request. */
 class SignRequestDialog : OffsetDialogFragment(R.layout.dialog_compose_container) {

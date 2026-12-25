@@ -19,6 +19,10 @@ package de.schildbach.wallet.service.platform.sdk
 
 import android.app.Application
 import androidx.room.Room
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.persistence.DashDatabase
 import org.dashfoundation.dashsdk.persistence.entities.AccountEntity
@@ -148,5 +152,25 @@ class ShieldedOwnershipStoreQueryTest {
             sdkCoreReceiptsTo(db, walletId, "addr")
         )
         assertEquals(emptyList<CoreReceiptCandidate>(), sdkCoreReceiptsTo(db, otherWalletId, "addr"))
+    }
+
+    @Test
+    fun assetUnlock_isAnOwnIdentityWithdrawal_onlyWithItsAmount() = runBlocking {
+        val withdrawal = OwnWithdrawal("addr", 5_000L, maxCoreFee = 190L)
+        val resolver = AssetLockKindResolver(
+            mockk(relaxed = true) { coEvery { get(BlockchainIdentityConfig.ASSET_LOCK_TXID) } returns null },
+            mockk { coEvery { getByTxId(any()) } returns null },
+            mockk(relaxed = true),
+            mockk(relaxed = true) { every { databaseOrNull() } returns db },
+            paysIdentityWithdrawal = { outputs -> outputs.any(withdrawal::isPaidBy) }
+        )
+        suspend fun kindOf(address: String, amount: Long): AssetLockKind? {
+            val txid = "01" + "00".repeat(30) + "%02x".format(txSeed)
+            receipt(address, amount, TX_TYPE_KIND_ASSET_UNLOCK)
+            return resolver.kindFor(txid)
+        }
+        assertEquals(AssetLockKind.IDENTITY_WITHDRAWAL, kindOf("addr", 4_810L))
+        assertEquals("someone else's payout to it", AssetLockKind.UNSHIELD_EXTERNAL, kindOf("addr", 9_000L))
+        assertEquals(AssetLockKind.UNSHIELD_EXTERNAL, kindOf("other", 4_810L))
     }
 }

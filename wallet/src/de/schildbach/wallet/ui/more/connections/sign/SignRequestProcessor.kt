@@ -191,8 +191,11 @@ class SignRequestProcessor @Inject constructor(
     private suspend fun settle(record: SignRecord, mayHaveBeenSent: Boolean, outcome: SubmitOutcome): SubmitResult =
         when (outcome) {
             SubmitOutcome.Confirmed -> {
-                record { history.add(record) { store.find(record.scope, record.hash) != null } }
-                record { store.update(record, SignRecordState.CONFIRMED, process, clock()) }
+                record {
+                    // First: a record that says confirmed is never looked at again.
+                    history.add(record) { store.find(record.scope, record.hash) != null }
+                    store.update(record, SignRecordState.CONFIRMED, process, clock())
+                }
                 SubmitResult.Confirmed(record.transactionId, alreadyDone = false)
             }
             SubmitOutcome.Pending -> SubmitResult.Pending(record.transactionId)

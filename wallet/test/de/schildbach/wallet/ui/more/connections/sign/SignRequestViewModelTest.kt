@@ -441,6 +441,50 @@ class SignRequestViewModelTest {
     }
 
     @Test
+    fun `trying again while an earlier top-up may arrive preselects no balance`() = test {
+        wallet.balance = lowBalance
+        topUps.result = TopUpResult.UNKNOWN
+        val viewModel = reviewing()
+        assertEquals(SendBalance.CORE, viewModel.state.review!!.source)
+        viewModel.approve { true }
+        runCurrent()
+        topUps.mayRepeat = true
+        viewModel.retry()
+        runCurrent()
+        viewModel.onRequestSeen()
+        assertNull(viewModel.state.review!!.source)
+        assertNull("nothing to approve before a balance is chosen", viewModel.approval())
+        viewModel.selectSource(SendBalance.SHIELDED)
+        assertNotNull(viewModel.approval())
+        viewModel.dismiss()
+    }
+
+    @Test
+    fun `nothing is paid for a request that expires while the balance is read`() = test {
+        wallet.balance = lowBalance
+        topUps.beforeCheck = { clockShift = 700_000 }
+        val viewModel = reviewing()
+        viewModel.approve { true }
+        runCurrent()
+        assertEquals(SignEnd.Expired, viewModel.state.end)
+        assertTrue(topUps.paid.isEmpty())
+    }
+
+    @Test
+    fun `a wallet that locks while no top-up turns out to be needed signs nothing`() = test {
+        wallet.balance = lowBalance
+        topUps.result = TopUpResult.NOT_NEEDED
+        topUps.beforeCheck = { unlocked = false }
+        val viewModel = reviewing()
+        viewModel.approve { unlocked }
+        runCurrent()
+        assertTrue(signer.signedWith.isEmpty())
+        assertEquals(SignStep.REVIEW, viewModel.state.step)
+        assertNull(viewModel.state.end)
+        viewModel.dismiss()
+    }
+
+    @Test
     fun `one approval covers the top-up and the request, which can expire meanwhile`() = test {
         wallet.balance = lowBalance
         topUps.onPay = { unlocked = false }
@@ -497,6 +541,20 @@ class SignRequestViewModelTest {
         assertEquals(listOf(SendBalance.SHIELDED to end.topUp!!.amount), topUps.paid)
         assertEquals(1, signer.signedWith.size)
         assertEquals(List(2) { SIGNED_BYTES.toList() to false }, signer.submissions)
+    }
+
+    @Test
+    fun `a wallet that locks while no new top-up turns out to be needed sends nothing again`() = test {
+        store(SignRecordState.LOW_BALANCE)
+        wallet.balance = lowBalance
+        val viewModel = viewModel()
+        val end = ended(viewModel)
+        topUps.result = TopUpResult.NOT_NEEDED
+        topUps.beforeCheck = { unlocked = false }
+        viewModel.approve { unlocked }
+        runCurrent()
+        assertEquals(end, viewModel.state.end)
+        assertTrue(signer.submissions.isEmpty())
     }
 
     @Test

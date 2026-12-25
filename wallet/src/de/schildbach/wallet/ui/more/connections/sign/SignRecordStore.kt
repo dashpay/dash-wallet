@@ -19,7 +19,9 @@ package de.schildbach.wallet.ui.more.connections.sign
 
 import android.content.Context
 import androidx.datastore.preferences.core.stringPreferencesKey
+import de.schildbach.wallet.service.platform.sdk.CoreOutput
 import de.schildbach.wallet.service.platform.sdk.OwnIdentityWithdrawals
+import de.schildbach.wallet.service.platform.sdk.OwnWithdrawal
 import org.bitcoinj.core.Base58
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.BaseConfig
@@ -124,7 +126,7 @@ class DashPaySignConfig @Inject constructor(
         const val PREFERENCES_NAME = "dashpay_sign"
         private val RECORDS = stringPreferencesKey("wallet_records")
         private val ACTIVE_SIGNERS = stringPreferencesKey("active_signers")
-        private val OWN_WITHDRAWALS = stringPreferencesKey("own_withdrawals")
+        private val OWN_WITHDRAWALS = stringPreferencesKey("own_withdrawal_payouts")
 
         /** Confirmed records only answer "already done", so the oldest can go. Others are never dropped. */
         private const val MAX_CONFIRMED = 200
@@ -146,18 +148,22 @@ class DashPaySignConfig @Inject constructor(
 
     private val SignScope.key: String get() = "$chain/$walletId"
 
-    override suspend fun add(address: String) = editPreferences { preferences ->
-        preferences[OWN_WITHDRAWALS] =
-            JSONArray((addresses(preferences[OWN_WITHDRAWALS]) + address).toList()).toString()
+    override suspend fun add(withdrawal: OwnWithdrawal) = editPreferences { preferences ->
+        val all = JSONArray()
+        (withdrawals(preferences[OWN_WITHDRAWALS]) + withdrawal).forEach {
+            all.put(JSONObject().put("address", it.address).put("duffs", it.duffs).put("maxCoreFee", it.maxCoreFee))
+        }
+        preferences[OWN_WITHDRAWALS] = all.toString()
     }
 
-    override suspend fun includesAny(addresses: Collection<String>): Boolean {
-        val own = addresses(getPreservingErrors(OWN_WITHDRAWALS))
-        return addresses.any { it in own }
-    }
+    override suspend fun isAnyPaidBy(outputs: Collection<CoreOutput>): Boolean =
+        withdrawals(getPreservingErrors(OWN_WITHDRAWALS)).any { outputs.any(it::isPaidBy) }
 
-    private fun addresses(raw: String?): Set<String> =
-        JSONArray(raw ?: "[]").let { array -> (0 until array.length()).map { array.getString(it) }.toSet() }
+    private fun withdrawals(raw: String?): Set<OwnWithdrawal> = JSONArray(raw ?: "[]").let { array ->
+        (0 until array.length()).map { array.getJSONObject(it) }
+            .map { OwnWithdrawal(it.getString("address"), it.getLong("duffs"), it.getLong("maxCoreFee")) }
+            .toSet()
+    }
 
     private val refusals = ConcurrentHashMap<Pair<SignScope, String>, Refusal>()
 

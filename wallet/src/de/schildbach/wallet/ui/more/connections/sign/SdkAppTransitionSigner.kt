@@ -127,19 +127,28 @@ class SdkAppTransitionSigner @Inject constructor(
 
     /** The wallet's own copy of an identity follows a confirmed key change. Never changes the outcome. */
     private suspend fun refreshUpdatedIdentity(manager: PlatformWalletManager, handle: Long, signedBytes: ByteArray) {
-        try {
+        bestEffort("follow a key change") {
             val parsed = StateTransitionParser.parse(signedBytes)
             val changesKeys = parsed.kind is ParsedStateTransitionKind.IdentityUpdate ||
                 parsed.kindName == KIND_KEY_LIMITS_UPDATE
             val identityId = parsed.ownerId
             if (changesKeys && identityId != null) {
-                manager.identityUpdates.refreshIdentity(handle, identityId)
+                bestEffort("refresh the updated identity") {
+                    manager.identityUpdates.refreshIdentity(handle, identityId)
+                }
+                // Also when that failed: the connections read Platform themselves.
                 keyChanges.onKeysChanged(identityId)
             }
+        }
+    }
+
+    private suspend fun bestEffort(what: String, block: suspend () -> Unit) {
+        try {
+            block()
         } catch (e: Exception) {
-            // A cancellation from inside the SDK is a failed refresh; only our own ends the work.
+            // A cancellation from inside the SDK is a failure too; only our own ends the work.
             currentCoroutineContext().ensureActive()
-            log.warn("dashpay sign: could not refresh the updated identity: {}", e.javaClass.simpleName)
+            log.warn("dashpay sign: could not {}: {}", what, e.javaClass.simpleName)
         }
     }
 

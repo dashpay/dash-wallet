@@ -326,6 +326,12 @@ class SignRequestSheetTest {
         drawn.choices.last().config[SemanticsActions.OnClick].action!!()
         assertEquals(listOf(SendBalance.SHIELDED), selected)
 
+        val warning = string(R.string.dashpay_sign_top_up_may_repeat)
+        assertFalse(drawn.has(warning))
+        val repeated = draw(SignRequestUIState(end = SignEnd.NotEnoughCredits(OFFER.copy(mayRepeat = true))))
+        assertTrue(repeated.has(warning) && repeated.choices.size == 2)
+        assertFalse("a balance is chosen first", repeated.has(string(R.string.dashpay_sign_top_up_send)))
+
         val broke = draw(SignRequestUIState(end = SignEnd.NotEnoughCredits(OFFER.copy(sources = emptyList()))))
         assertTrue(broke.choices.isEmpty())
         assertFalse(broke.has(string(R.string.dashpay_sign_pay_from)))

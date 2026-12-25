@@ -75,10 +75,12 @@ class PlatformDashConnectRepository internal constructor(
             }
             // Expired keys stay enabled until revoked, so this is not a disconnection. A login still
             // registering, or a revocation not yet confirmed, may hold live access.
+            fun isSettled(grants: List<JSONObject>) = grants.all { it.optString("state") == "active" ||
+                (it.optString("state") == "disabled" &&
+                    it.optBoolean("permanentRevocationConfirmed") && it.optBoolean("appRevocationConfirmed")) }
             fun expiredCandidate(grants: List<JSONObject>) = savedExpiries(grants).let { saved ->
                 saved.isNotEmpty() && saved.none { it > currentTime }
-            } && grants.all { it.optString("state") == "active" || (it.optString("state") == "disabled" &&
-                it.optBoolean("permanentRevocationConfirmed") && it.optBoolean("appRevocationConfirmed")) }
+            } && isSettled(grants)
             // Another device can extend a key's expiry or add a key on Platform, so the saved expiry is only a
             // hint: before calling a connection expired, read the identity once for every such connection and
             // judge its keys by Platform time, not the device clock.
@@ -107,7 +109,7 @@ class PlatformDashConnectRepository internal constructor(
                     when {
                         active -> ConnectionStatus.ACTIVE
                         // Platform has none of the app's keys enabled, recorded or not.
-                        isDisabled -> ConnectionStatus.DISCONNECTED
+                        isDisabled && isSettled(grants) -> ConnectionStatus.DISCONNECTED
                         // Unverified (Platform unreadable): neither live nor expired is established.
                         expiredCandidate(grants) && verified == null -> ConnectionStatus.APPROVED
                         expiredCandidate(grants) -> ConnectionStatus.EXPIRED

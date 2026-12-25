@@ -299,7 +299,7 @@ class SignRequestProcessorTest {
     }
 
     @Test
-    fun `what a confirmed request moved is added to the history once, and a failure there changes nothing`() = runTest {
+    fun `what a confirmed request moved is added to the history once, if need be later`() = runTest {
         val processor = processor()
         processor.approve()
         processor.approve()
@@ -309,6 +309,10 @@ class SignRequestProcessorTest {
         store.reset()
         history.error = IOException("disk full")
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor.approve())
+        assertEquals(SignRecordState.SENT, store.records.single().state)
+        history.error = null
+        assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), processor.resume(store.records.single()))
+        assertEquals(2, history.added.size)
         assertEquals(SignRecordState.CONFIRMED, store.records.single().state)
     }
 

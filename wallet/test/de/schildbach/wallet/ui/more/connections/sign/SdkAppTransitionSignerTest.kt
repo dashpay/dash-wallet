@@ -203,13 +203,18 @@ class SdkAppTransitionSignerTest {
                 IOException() andThenThrows CancellationException()
             repeat(3) { assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false)) }
             coVerify(exactly = 3) { updates.refreshIdentity(handle, owner) }
-            coVerify(exactly = 1) { keyChanges.onKeysChanged(owner) }
+            coVerify(exactly = 3) { keyChanges.onKeysChanged(owner) }
 
             every { StateTransitionParser.parse(SIGNED_BYTES) } returns
                 ownedBy(owner, "IdentityKeyLimitsUpdate", ParsedStateTransitionKind.Other)
             coEvery { updates.refreshIdentity(handle, owner) } returns Unit
             assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false))
-            coVerify(exactly = 2) { keyChanges.onKeysChanged(owner) }
+            coVerify(exactly = 4) { keyChanges.onKeysChanged(owner) }
+
+            coEvery { keyChanges.onKeysChanged(owner) } throws IOException()
+            assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false))
+            every { StateTransitionParser.parse(SIGNED_BYTES) } throws IllegalArgumentException()
+            assertEquals(SubmitOutcome.Confirmed, signer.submit(WALLET, SIGNED_BYTES, false))
         } finally {
             unmockkObject(StateTransitionParser)
         }

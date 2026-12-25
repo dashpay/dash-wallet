@@ -283,7 +283,7 @@ internal fun AnotherRequestNote(onDismiss: () -> Unit, modifier: Modifier = Modi
 )
 
 @Composable
-private fun Warning(title: String, message: String? = null) = SystemMessage(
+internal fun Warning(title: String, message: String? = null) = SystemMessage(
     title = title,
     description = message,
     style = SystemMessageStyle.Yellow,

@@ -34,7 +34,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.money.Dash
 import org.slf4j.LoggerFactory
 import java.math.BigInteger
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
+import javax.inject.Singleton
 
 /** What the identity lacks for a request, and which balances can pay it in. */
 data class TopUpOffer(
@@ -43,8 +45,13 @@ data class TopUpOffer(
     /** What is paid in: the shortfall and a little more, because the fee is an estimate. */
     val amount: Dash,
     /** Only balances that can pay all of [amount] and their own fee, in the order they are offered. */
-    val sources: List<TopUpSource>
-)
+    val sources: List<TopUpSource>,
+    /** An earlier top-up may still arrive, so this one could be paid on top of it. */
+    val mayRepeat: Boolean = false
+) {
+    /** The balance chosen for the user, who has to choose when that could pay twice. */
+    val preselected: SendBalance? get() = if (mayRepeat) null else sources.firstOrNull()?.balance
+}
 
 class TopUpSource(val balance: SendBalance, val available: Dash)
 
@@ -63,16 +70,21 @@ enum class TopUpResult {
 }
 
 interface SignTopUp {
-    /** What the identity lacks to pay [cost], or null when [balance] covers it. */
-    suspend fun offer(cost: SignCost, balance: BigInteger): TopUpOffer?
+    /** What [identityId] lacks to pay [cost], or null when its [balance] covers it. */
+    suspend fun offer(identityId: String, cost: SignCost, balance: BigInteger): TopUpOffer?
 
-    /** Pays [amount] in from [source] and waits until [identityId] holds [needed] credits. */
+    /**
+     * Pays [amount] in from [source] and waits until [identityId] holds [needed] credits.
+     * [checkBeforePaying] throws when nothing may be paid any more; it is asked right before each payment,
+     * because the balance is read first.
+     */
     suspend fun pay(
         walletId: String,
         identityId: String,
         source: SendBalance,
         amount: Dash,
-        needed: BigInteger
+        needed: BigInteger,
+        checkBeforePaying: suspend () -> Unit
     ): TopUpResult
 }
 
@@ -96,6 +108,7 @@ internal fun ceilToDuffs(credits: BigInteger): Long {
     return ((credits + perDuff - BigInteger.ONE) / perDuff).min(BigInteger.valueOf(Long.MAX_VALUE)).toLong()
 }
 
+@Singleton
 class WalletSignTopUp @Inject constructor(
     private val sends: ExternalSendService,
     private val wallet: SignWallet,
@@ -109,12 +122,16 @@ class WalletSignTopUp @Inject constructor(
         const val ARRIVAL_POLL_MS = 2_000L
     }
 
-    override suspend fun offer(cost: SignCost, balance: BigInteger): TopUpOffer? {
+    /** The credits each identity holds once its top-ups with an unknown result have arrived. */
+    private val awaited = ConcurrentHashMap<String, BigInteger>()
+
+    override suspend fun offer(identityId: String, cost: SignCost, balance: BigInteger): TopUpOffer? {
+        stopAwaiting(identityId, balance)
         val (shortfall, amount) = topUpAmounts(cost, balance) ?: return null
         val sources = coroutineScope {
             SOURCES.map { async { sourceOrNull(it, amount) } }.awaitAll().filterNotNull()
         }
-        return TopUpOffer(shortfall, amount, sources)
+        return TopUpOffer(shortfall, amount, sources, mayRepeat = awaited.containsKey(identityId))
     }
 
     /** A balance or fee that is not known is not offered: the user could not count on it. */
@@ -134,16 +151,42 @@ class WalletSignTopUp @Inject constructor(
         identityId: String,
         source: SendBalance,
         amount: Dash,
-        needed: BigInteger
+        needed: BigInteger,
+        checkBeforePaying: suspend () -> Unit
+    ): TopUpResult {
+        val result = payOnce(walletId, identityId, source, amount, needed, checkBeforePaying)
+        when (result) {
+            TopUpResult.UNKNOWN -> awaited.merge(identityId, needed, BigInteger::max)
+            TopUpResult.ARRIVED, TopUpResult.NOT_NEEDED -> stopAwaiting(identityId, needed)
+            // Says nothing about an earlier one.
+            TopUpResult.NOT_SENT -> Unit
+        }
+        return result
+    }
+
+    /** [balance] is what the identity has now, at least. */
+    private fun stopAwaiting(identityId: String, balance: BigInteger) {
+        awaited.computeIfPresent(identityId) { _, credits -> credits.takeIf { balance < it } }
+    }
+
+    private suspend fun payOnce(
+        walletId: String,
+        identityId: String,
+        source: SendBalance,
+        amount: Dash,
+        needed: BigInteger,
+        checkBeforePaying: suspend () -> Unit
     ): TopUpResult {
         val before = wallet.balance(identityId)
         if (before != null && before >= needed) return TopUpResult.NOT_NEEDED
+        checkBeforePaying()
         var result = send(walletId, identityId, source, amount)
         if (result == ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)) {
             // An earlier top-up was finished instead of this one. Whether it is enough shows only once its
             // credits are there; until then another one could pay twice.
             val now = before?.let { awaitBalance(identityId) { it > before } } ?: return TopUpResult.UNKNOWN
             if (now >= needed) return TopUpResult.NOT_NEEDED
+            checkBeforePaying()
             result = send(walletId, identityId, source, amount)
         }
         log.info("dashpay sign: top-up from {} ended as {}", source, result.javaClass.simpleName)

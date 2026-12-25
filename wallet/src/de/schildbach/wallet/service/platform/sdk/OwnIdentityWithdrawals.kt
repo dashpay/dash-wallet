@@ -17,8 +17,20 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
-/** Core addresses of this wallet that a signed withdrawal pays, so its payout is not shown as a payment received. */
+/** What a Core transaction pays to one address. */
+data class CoreOutput(val address: String, val duffs: Long)
+
+/**
+ * The payout of one signed withdrawal to an address of this wallet. Platform does not say which transaction
+ * pays it out. The Core fee is taken from the amount or not, depending on the protocol version.
+ */
+data class OwnWithdrawal(val address: String, val duffs: Long, val maxCoreFee: Long) {
+    fun isPaidBy(output: CoreOutput): Boolean =
+        output.address == address && output.duffs in (duffs - maxCoreFee)..duffs
+}
+
+/** The signed withdrawals to this wallet, so that their payouts are not shown as payments received. */
 interface OwnIdentityWithdrawals {
-    suspend fun add(address: String)
-    suspend fun includesAny(addresses: Collection<String>): Boolean
+    suspend fun add(withdrawal: OwnWithdrawal)
+    suspend fun isAnyPaidBy(outputs: Collection<CoreOutput>): Boolean
 }

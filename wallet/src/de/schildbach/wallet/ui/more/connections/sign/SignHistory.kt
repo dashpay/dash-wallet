@@ -24,8 +24,10 @@ import de.schildbach.wallet.database.dao.ExchangeRatesDao
 import de.schildbach.wallet.database.dao.TxDisplayCacheDao
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.DisplayCacheRefreshBus
+import de.schildbach.wallet.service.platform.sdk.CREDITS_PER_DUFF
 import de.schildbach.wallet.service.platform.sdk.DashSdkService
 import de.schildbach.wallet.service.platform.sdk.OwnIdentityWithdrawals
+import de.schildbach.wallet.service.platform.sdk.OwnWithdrawal
 import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
 import de.schildbach.wallet.service.platform.sdk.boundWalletIdOrNull
 import de.schildbach.wallet.service.platform.sdk.decodePlatformAddress
@@ -33,9 +35,11 @@ import de.schildbach.wallet.service.platform.sdk.sdkIsOwnCoreAddress
 import de.schildbach.wallet.service.platform.sdk.shortenForRow
 import de.schildbach.wallet.service.platform.sdk.walletIdFromHex
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.CancellationException
 import org.bitcoinj.core.Base58
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.money.Fiat
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.util.Constants
 import org.dashfoundation.dashsdk.identity.ParsedStateTransition
@@ -187,7 +191,12 @@ class HomeSignHistory @Inject constructor(
         // Asked last, because naming the recipients can wait for the network.
         if (!isKept()) return
         // The payout is a Core transaction of this wallet, which gets the row.
-        moves.filter { it.route == ROUTE_CORE }.forEach { ownWithdrawals.add(it.recipient) }
+        effects.zip(moves).forEach { (effect, move) ->
+            if (effect is SignEffect.Withdrawal && move.route == ROUTE_CORE) {
+                val duffs = effect.credits.divide(BigInteger.valueOf(CREDITS_PER_DUFF)).longValueExact()
+                ownWithdrawals.add(OwnWithdrawal(move.recipient, duffs, effect.maxCoreFee))
+            }
+        }
         write(moves.filter { it.route != ROUTE_CORE }, record.transactionId)
     }
 
@@ -226,9 +235,7 @@ class HomeSignHistory @Inject constructor(
     private suspend fun write(moves: List<SignedMove>, id: String) {
         if (moves.isEmpty()) return
         val time = clock()
-        val code = walletUIConfig.getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY)
-            ?: Constants.DEFAULT_EXCHANGE_CURRENCY
-        val rate = exchangeRates.getExchangeRateForCurrency(code)?.fiat
+        val rate = rateOrNull()
         val entries = moves.mapIndexed { index, move ->
             signedRow(move, id, index, time) { text, argument ->
                 if (argument == null) context.getString(text) else context.getString(text, argument)
@@ -237,6 +244,18 @@ class HomeSignHistory @Inject constructor(
         rows.insertMissing(entries)
         refreshBus.signalChanged()
         log.info("dashpay sign: added {} history row(s)", entries.size)
+    }
+
+    /** The row is worth more than the rate it shows. */
+    private suspend fun rateOrNull(): Fiat? = try {
+        val code = walletUIConfig.getPreservingErrors(WalletUIConfig.SELECTED_CURRENCY)
+            ?: Constants.DEFAULT_EXCHANGE_CURRENCY
+        exchangeRates.getExchangeRateForCurrency(code)?.fiat
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("dashpay sign: no exchange rate for the history: {}", e.javaClass.simpleName)
+        null
     }
 
     private suspend fun database() = checkNotNull(service.databaseOrNull()) { "No SDK database" }

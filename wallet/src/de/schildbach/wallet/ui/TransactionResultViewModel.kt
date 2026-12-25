@@ -216,8 +216,14 @@ class TransactionResultViewModel @Inject constructor(
         platformActivityLoad = viewModelScope.launch(Dispatchers.IO) {
             if (isSignedRowId(rowId)) {
                 // The row is all there is of it, and it never changes.
-                val row = txDisplayCacheDao.getEntriesByIds(listOf(rowId)).singleOrNull()
-                val detail = row?.let(::signedActivityDetail)
+                val detail = try {
+                    txDisplayCacheDao.getEntriesByIds(listOf(rowId)).singleOrNull()?.let(::signedActivityDetail)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("signed activity detail unavailable: {}", e.javaClass.simpleName)
+                    null
+                }
                 if (detail != null) _platformActivityDetail.value = detail else _platformActivityLoadFailed.value = true
                 return@launch
             }

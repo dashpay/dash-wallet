@@ -27,11 +27,15 @@ class AddressOutput(val isScriptHash: Boolean, val hash: ByteArray, val credits:
 sealed class TransitionFields {
     abstract val identityId: String
 
-    /** [outputScript] is null when the credits go to the masternode's registered payout address. */
+    /**
+     * [outputScript] is null when the credits go to the masternode's registered payout address.
+     * [maxCoreFee] is what the payout can cost on Core, in duffs.
+     */
     class Withdrawal(
         override val identityId: String,
         val credits: BigInteger,
-        val outputScript: ByteArray?
+        val outputScript: ByteArray?,
+        val maxCoreFee: Long
     ) : TransitionFields()
 
     class ToAddresses(override val identityId: String, val outputs: List<AddressOutput>) : TransitionFields()
@@ -75,18 +79,22 @@ private const val KIND_TO_ADDRESSES = 9
 private const val KIND_SHIELD = 21
 private const val KIND_KEY_LIMITS = 23
 private const val HASH_BYTES = 20
+
+/** The size Platform charges the payout of a withdrawal for (`ASSET_UNLOCK_TX_SIZE`). */
+private const val PAYOUT_BYTES = 190L
 private const val MAX_OUTPUTS = 1_000
 
 private fun withdrawal(reader: BincodeReader, version: Int): TransitionFields.Withdrawal {
     val identity = reader.id()
     val credits = reader.varint()
-    // The Core fee per byte and the pooling.
-    reader.varint()
+    val coreFeePerByte = reader.varint().longValueExact()
+    // The pooling.
     reader.varint()
     val script = if (version == 0 || reader.option()) reader.bytes(reader.length()) else null
     reader.varint()
     reader.end()
-    return TransitionFields.Withdrawal(identity, credits, script)
+    val maxCoreFee = Math.multiplyExact(PAYOUT_BYTES, coreFeePerByte)
+    return TransitionFields.Withdrawal(identity, credits, script, maxCoreFee)
 }
 
 private fun toAddresses(reader: BincodeReader): TransitionFields.ToAddresses {

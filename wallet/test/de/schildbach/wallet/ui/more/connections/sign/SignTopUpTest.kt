@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.money.Dash
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -71,10 +72,10 @@ class SignTopUpTest {
         }
     }
 
-    private suspend fun offered() = topUp.offer(cost, balance)!!.sources.map { it.balance }
+    private suspend fun offered() = topUp.offer(OWNER, cost, balance)!!.sources.map { it.balance }
 
-    private suspend fun pay(source: SendBalance = SendBalance.CORE) =
-        topUp.pay(WALLET, OWNER, source, amount, needed)
+    private suspend fun pay(source: SendBalance = SendBalance.CORE, check: suspend () -> Unit = {}) =
+        topUp.pay(WALLET, OWNER, source, amount, needed, check)
 
     @Test
     fun `the shortfall is what is missing, and the top-up a little more`() {
@@ -117,7 +118,7 @@ class SignTopUpTest {
         platformMax = null
         shieldedMax = { awaitCancellation() }
         assertTrue(offered().isEmpty())
-        assertNull("nothing is missing", topUp.offer(cost, cost.total))
+        assertNull("nothing is missing", topUp.offer(OWNER, cost, cost.total))
     }
 
     @Test
@@ -169,6 +170,51 @@ class SignTopUpTest {
         wallet.balance = null
         sending(earlier)
         assertEquals("nothing to compare with", TopUpResult.UNKNOWN, pay())
+    }
+
+    @Test
+    fun `each payment is checked right before it, after the balance is read`() = runTest {
+        val refused = IllegalStateException("expired")
+        suspend fun payRefusing(at: Int): Boolean {
+            var checks = 0
+            return try {
+                pay { if (++checks == at) throw refused }
+                false
+            } catch (e: IllegalStateException) {
+                e === refused
+            }
+        }
+        var sent = 0
+        sending(ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED)) {
+            sent++
+            wallet.balance = balance + BigInteger.ONE
+        }
+        assertTrue(payRefusing(at = 1))
+        assertEquals(0, sent)
+        assertTrue(payRefusing(at = 2))
+        assertEquals("the earlier one was completed, and nothing paid on top", 1, sent)
+        wallet.balance = needed
+        assertFalse("nothing is paid, so nothing is asked", payRefusing(at = 1))
+    }
+
+    @Test
+    fun `after a top-up that has not arrived no balance is preselected until its credits show`() = runTest {
+        suspend fun offer(credits: BigInteger = balance, identity: String = OWNER) =
+            topUp.offer(identity, cost, credits)
+        assertEquals(SendBalance.CORE, offer()!!.preselected)
+        sending(ExternalSendResult.MayHaveGoneThrough, ExternalSendResult.NotSent(NotSentReason.INSUFFICIENT_FUNDS))
+        assertEquals(TopUpResult.UNKNOWN, pay(SendBalance.PLATFORM))
+        assertTrue(offer()!!.mayRepeat)
+        assertNull(offer()!!.preselected)
+        assertFalse("another identity", offer(identity = OTHER_IDENTITY)!!.mayRepeat)
+        assertEquals(TopUpResult.NOT_SENT, pay())
+        assertTrue("the first one may still arrive", offer()!!.mayRepeat)
+        val less = balance + BigInteger.ONE
+        sending(ExternalSendResult.Sent(null)) { wallet.balance = less }
+        assertEquals(TopUpResult.ARRIVED, topUp.pay(WALLET, OWNER, SendBalance.CORE, amount, less) {})
+        assertTrue("a smaller one that arrived does not settle it", offer(less)!!.mayRepeat)
+        assertNull(offer(needed))
+        assertFalse(offer()!!.mayRepeat)
     }
 
     @Test

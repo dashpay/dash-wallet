@@ -311,7 +311,9 @@ class SignRequestViewModel @Inject constructor(
         val username = async { wallet.username(reviewed.identityId) }
         val people = async { wallet.people(summary.recipientIds) }
         // An unknown balance is left to Platform, which refuses what it cannot pay.
-        val topUp = async { wallet.balance(reviewed.identityId)?.let { topUps.offer(summary.cost, it) } }
+        val topUp = async {
+            wallet.balance(reviewed.identityId)?.let { topUps.offer(reviewed.identityId, summary.cost, it) }
+        }
         SignReviewState(
             summary = summary,
             identityId = reviewed.identityId,
@@ -324,7 +326,7 @@ class SignRequestViewModel @Inject constructor(
             claimedHost = request.returnLink?.host,
             people = people.await(),
             topUp = topUp.await(),
-            source = topUp.await()?.sources?.firstOrNull()?.balance
+            source = topUp.await()?.preselected
         )
     }
 
@@ -407,16 +409,16 @@ class SignRequestViewModel @Inject constructor(
         }
         val topUp = shown.topUp?.let { offer ->
             suspend {
-                requireUnchanged()
-                requireUnlocked()
-                pay(
+                isToppedUp = pay(
                     reviewed.walletId,
                     reviewed.identityId,
                     checkNotNull(shown.source),
                     offer.amount,
                     shown.summary.cost.total
-                )
-                isToppedUp = true
+                ) {
+                    requireUnchanged()
+                    requireUnlocked()
+                }
                 _uiState.update { it.copy(step = SignStep.SIGNING) }
             }
         }
@@ -468,19 +470,22 @@ class SignRequestViewModel @Inject constructor(
         check(SignNote.CHANGED)
     }
 
+    /** Whether anything was paid. */
     private suspend fun pay(
         walletId: String,
         identityId: String,
         source: SendBalance,
         amount: Dash,
-        needed: BigInteger
-    ) {
-        when (topUps.pay(walletId, identityId, source, amount, needed)) {
+        needed: BigInteger,
+        checkBeforePaying: suspend () -> Unit
+    ): Boolean {
+        when (topUps.pay(walletId, identityId, source, amount, needed, checkBeforePaying)) {
             TopUpResult.ARRIVED -> _uiState.update { it.copy(isToppedUp = true) }
-            TopUpResult.NOT_NEEDED -> Unit
+            TopUpResult.NOT_NEEDED -> return false
             TopUpResult.NOT_SENT -> throw TopUpNotSentException()
             TopUpResult.UNKNOWN -> throw RefusedException(SignEnd.TopUpUnknown)
         }
+        return true
     }
 
     /** The request is signed already: after the top-up the same bytes go out again. */
@@ -499,10 +504,15 @@ class SignRequestViewModel @Inject constructor(
                 }
                 try {
                     val result = processor.resume(record) {
-                        requireActive(record.identityId)
-                        if (!isUnlocked()) throw WalletLockedException()
                         val needed = checkNotNull(summaryOrNull()) { "Unknown cost" }.cost.total
-                        pay(record.scope.walletId, record.identityId, source, offer.amount, needed)
+                        suspend fun requireUnlockedSigner() {
+                            requireActive(record.identityId)
+                            if (!isUnlocked()) throw WalletLockedException()
+                        }
+                        val walletId = record.scope.walletId
+                        if (!pay(walletId, record.identityId, source, offer.amount, needed, ::requireUnlockedSigner)) {
+                            requireUnlockedSigner()
+                        }
                     }
                     finish(endFor(result))
                 } catch (e: WalletLockedException) {
@@ -620,8 +630,8 @@ class SignRequestViewModel @Inject constructor(
         val record = processor.find(wallet.scope(), request.transition) ?: return end
         val balance = wallet.balance(record.identityId) ?: return end
         val summary = summaryOrNull() ?: return end
-        val offer = topUps.offer(summary.cost, balance) ?: return end
-        return SignEnd.NotEnoughCredits(offer, offer.sources.firstOrNull()?.balance, summary.approval(offer))
+        val offer = topUps.offer(record.identityId, summary.cost, balance) ?: return end
+        return SignEnd.NotEnoughCredits(offer, offer.preselected, summary.approval(offer))
     }
 
     private fun requireNetwork(request: SignRequest) {

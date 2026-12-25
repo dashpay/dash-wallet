@@ -61,6 +61,9 @@ object ConnectRequestGate {
 
     fun open(owner: Any) = synchronized(lock) { holder = owner }
 
+    /** [open] for a request that is prepared before its sheet shows, unless [admits] refuses it. */
+    fun openIfAdmitted(owner: Any): Boolean = synchronized(lock) { admits().also { if (it) holder = owner } }
+
     /** Does nothing when another request was opened since. */
     fun close(owner: Any) = synchronized(lock) {
         if (holder === owner) {

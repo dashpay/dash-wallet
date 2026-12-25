@@ -29,9 +29,7 @@ import de.schildbach.wallet.ui.more.connections.protocol.withCallbackStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.filterNotNull
@@ -217,9 +215,6 @@ class ConnectionsViewModel @Inject constructor(
 
     init {
         refreshConnections()
-        uiState.map { it.pendingRequest != null }.distinctUntilChanged().onEach { isOpen ->
-            if (isOpen) ConnectRequestGate.open(this) else ConnectRequestGate.close(this)
-        }.launchIn(viewModelScope)
     }
 
     override fun onCleared() = ConnectRequestGate.close(this)
@@ -319,7 +314,7 @@ class ConnectionsViewModel @Inject constructor(
             ConnectRequestGate.refuse()
             return
         }
-        if (!ConnectRequestGate.admits()) return
+        if (!ConnectRequestGate.openIfAdmitted(this)) return
         operationInProgress = true
         _uiState.update { it.copy(isLoading = true, error = null) }
         viewModelScope.launch {
@@ -375,6 +370,7 @@ class ConnectionsViewModel @Inject constructor(
                 _uiState.update { it.copy(error = ex.message) }
             } finally {
                 operationInProgress = false
+                if (_uiState.value.pendingRequest == null) ConnectRequestGate.close(this@ConnectionsViewModel)
                 _uiState.update { it.copy(isLoading = false) }
             }
         }
@@ -498,6 +494,7 @@ class ConnectionsViewModel @Inject constructor(
                 pendingOpenedFromUrl = false
                 pendingApprovalFailed = false
                 _uiState.update { it.copy(pendingRequest = null, requiresRevocation = false) }
+                ConnectRequestGate.close(this@ConnectionsViewModel)
                 _approveResult.value = ApproveResult.Success(connection)
                 offerCallback(request, "ok", openedFromUrl)
             } catch (ex: Exception) {
@@ -566,6 +563,7 @@ class ConnectionsViewModel @Inject constructor(
         pendingApprovalFailed = false
         pendingApprovalRefreshFailed = false
         _uiState.update { it.copy(pendingRequest = null, requiresRevocation = false) }
+        ConnectRequestGate.close(this)
         _approveResult.value = ApproveResult.Idle
     }
 
