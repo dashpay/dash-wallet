@@ -1188,6 +1188,7 @@ private fun PurchaseGiftCardConfirmExpandedPreview() {
 internal fun purchaseFailureText(context: Context, ex: CTXSpendException): String =
     ex.errorKeyMessage?.let { context.getString(it) }
         ?: ex.errorKeyText
+        ?: ex.providerReason?.takeIf { it.isNotBlank() }
         ?: if (ex.isNoResponse) {
             context.getString(R.string.gift_card_no_response, giftCardProviderName(ex.serviceName))
         } else {

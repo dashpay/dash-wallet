@@ -477,7 +477,7 @@ class PiggyCardsRepository @Inject constructor(
                     200,
                     orderResponse.payMessage,
                     cause = e
-                )
+                ).apply { providerReason = orderResponse.payMessage }
             }
             throw CTXSpendException(
                 e.message ?: "Unknown URI error",

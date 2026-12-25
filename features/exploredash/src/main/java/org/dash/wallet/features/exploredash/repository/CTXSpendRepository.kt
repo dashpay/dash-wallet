@@ -53,6 +53,9 @@ class CTXSpendException(
     var giftCardResponse: GiftCardInfo? = null
     var txId: String? = null
 
+    /** The provider's own explanation, written for the buyer, when it did not come in a JSON error body. */
+    var providerReason: String? = null
+
     /** The order was not fulfilled but its payment is being, or has been, refunded: nothing for the user to do. */
     var isRefund: Boolean = false
 
