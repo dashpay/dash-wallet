@@ -773,4 +773,14 @@ class DashSpendViewModelTest {
         assertTrue(report.contains("order: order-1"))
         assertFalse(report.contains("Home Depot"))
     }
+
+    @Test
+    fun aReportOnARestoredOrder_doesNotGiveAnUnknownAmountAsZero() {
+        val card = GiftCard.fromHex("ab".repeat(32), merchantName = "Brinker", note = "order-1")
+
+        val report = viewModel(mock()).createReportEmail(null, listOf(card))
+
+        assertTrue(report.contains("amount(s) entered: N/A"))
+        assertTrue(report.contains("quantity: 1"))
+    }
 }

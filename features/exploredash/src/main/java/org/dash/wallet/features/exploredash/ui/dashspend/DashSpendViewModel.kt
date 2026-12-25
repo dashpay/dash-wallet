@@ -1227,7 +1227,8 @@ class DashSpendViewModel @Inject constructor(
         report.append("Purchase Details").append("\n")
         // amount to number of cards, as the purchase screen holds them
         val amounts = if (savedCard != null) {
-            orderedCards.groupingBy { it.price }.eachCount()
+            // a card restored without its price has 0
+            orderedCards.groupingBy { if (it.price > 0) it.price.toString() else "N/A" }.eachCount()
         } else {
             giftCardOrderInfo.value
         }
