@@ -34,11 +34,13 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.integration.android.BitcoinIntegration
 import de.schildbach.wallet.ui.dashpay.DashPayViewModel
+import de.schildbach.wallet.ui.CheckPinDialog
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet.util.AnrException
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.SendCoinsFragmentBinding
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.InsufficientMoneyException
@@ -77,6 +79,8 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
     companion object {
         private val log = LoggerFactory.getLogger(SendCoinsFragment::class.java)
         private const val SEND_COINS_SOUND = "send_coins_broadcast_1"
+        private const val STATE_REACHED_WHILE_LOCKED = "send_coins_reached_while_locked"
+        private const val STATE_LOCK_COUNT = "send_coins_lock_count"
     }
 
     protected val binding by viewBinding(SendCoinsFragmentBinding::bind)
@@ -99,10 +103,81 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         (requireActivity() as LockScreenActivity).keepUnlocked
     }
 
+    /**
+     * Whether a shortfall waits for the PIN ([isShortfallShown]); the balance stays behind the
+     * PIN ([requirePinForBalance]) either way. Only ever turned on ([onSessionLocked]): when the
+     * screen starts on a locked session ([onStart]), or the session locks while it is open.
+     */
+    private var reachedWhileLocked = false
+
+    private fun readLockedNow(): Boolean = isLockedForShortfall(
+        quickScan = args.isQuickScan,
+        autoLogoutEnabled = (activity as? LockScreenActivity)?.configuration?.autoLogoutEnabled ?: true,
+        walletLockedNow = (activity as? LockScreenActivity)?.isWalletLockedNow ?: true
+    )
+
+    /**
+     * The session locked, or this screen was started (again) on a locked one: a shortfall waits
+     * for the PIN, and a PIN entered on this screen before that (Send, the balance eye or Max:
+     * [userAuthorizedDuring] and [EnterAmountFragment.didAuthorize]) no longer counts.
+     */
+    private fun onSessionLocked() {
+        reachedWhileLocked = true
+        userAuthorizedDuring = false
+        clearMaxBehindPin()
+        // Without a view (not created yet, or destroyed) there is nothing revealed to hide.
+        if (view != null) {
+            hideBalance()
+            updateView()
+        }
+    }
+
+    /**
+     * Calls [onSessionLocked] for each lock of the session, in any activity, from now on while the
+     * fragment exists, stopped or not. The locks are counted, so none is missed because the wallet
+     * already read locked, was unlocked at once, or reads unlocked after a reset of the timer. Nor
+     * is one missed while the fragment was destroyed: a restored one goes on from the saved count.
+     */
+    private fun observeSessionLocks(savedInstanceState: Bundle?) {
+        val lockCount = (requireActivity() as LockScreenActivity).walletApplication.autoLogout.lockCount
+        val locksBefore = savedInstanceState?.getLong(STATE_LOCK_COUNT) ?: lockCount.value
+        lifecycleScope.launch {
+            lockCount.filter { it != locksBefore }.collect { onSessionLocked() }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        observeSessionLocks(savedInstanceState)
+    }
+
+    /** Takes back the amount Max entered, and closes a confirmation of it, whose total is the balance. */
+    private fun clearMaxBehindPin() {
+        if (enterAmountFragment?.clearMaxBehindPin() == true) {
+            requireActivity().supportFragmentManager.fragments
+                .filterIsInstance<ConfirmTransactionDialog>()
+                .forEach { it.dismissAllowingStateLoss() }
+        }
+    }
+
+    /** Hides a balance revealed behind the PIN; the next PIN on this screen allows it again. */
+    private fun hideBalance() {
+        if (requirePinForBalance && binding.paymentHeader.revealBalance) {
+            binding.paymentHeader.triggerRevealBalance()
+            viewModel.maxOutputAmount.value?.let { balance ->
+                updateBalanceLabel(balance, enterAmountViewModel.selectedExchangeRate.value)
+            }
+        }
+    }
+
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
         viewModel.isQuickSend = args.isQuickScan
+        // A lock seen before a configuration change stays: never shown again without the PIN.
+        // Nor is one seen while there was no view.
+        reachedWhileLocked = reachedWhileLocked ||
+            savedInstanceState?.getBoolean(STATE_REACHED_WHILE_LOCKED) == true
         binding.titleBar.setNavigationOnClickListener {
             requireActivity().finish()
         }
@@ -114,7 +189,12 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
                 Toast.makeText(requireContext(), R.string.error_loading_identity, Toast.LENGTH_LONG).show()
             }
             // currentAmount requires viewModel.initPaymentIntent be executed first
-            enterAmountViewModel.amount.observe(viewLifecycleOwner) { viewModel.setAmount(it.toDashjCoin()) }
+            enterAmountViewModel.amount.observe(viewLifecycleOwner) {
+                viewModel.setAmount(it.toDashjCoin())
+                // Also after Max's PIN, which sets the amount it may already hold: no new dry run
+                // then, but a shortfall hidden behind the PIN is shown now.
+                updateView()
+            }
         }
 
         if (savedInstanceState == null) {
@@ -140,6 +220,8 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
             enterAmountFragment = childFragmentManager.findFragmentById(
                 R.id.enter_amount_fragment_placeholder
             ) as EnterAmountFragment
+            // The PIN is not saved, so neither is what it uncovered.
+            if (!userAuthorizedDuring) clearMaxBehindPin()
         }
 
         binding.paymentHeader.setTitle(getString(R.string.send_coins_fragment_button_send))
@@ -215,14 +297,16 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         }
 
         enterAmountFragment?.setError(errorMessage)
-        enterAmountViewModel.blockContinue = errorMessage.isNotEmpty() ||
-            !viewModel.everythingPlausible() ||
-            viewModel.dryRunSuccessful.value != true ||
+        enterAmountViewModel.blockContinue = isSendBlocked(
+            errorShown = errorMessage.isNotEmpty(),
+            paymentPlausible = viewModel.everythingPlausible(),
             // Only with a dry run of the payment shown now: after an amount or
             // payee change the previous one stays published until the next
             // dry run (debounced) starts.
-            viewModel.currentDryRun() == null ||
-            viewModel.isBlockchainReplaying.value ?: false
+            dryRunConfirmable = viewModel.dryRunSuccessful.value == true && viewModel.currentDryRun() != null,
+            shortfallHiddenBehindPin = errorMessage.isEmpty() && viewModel.isCurrentPaymentUnaffordable,
+            replaying = viewModel.isBlockchainReplaying.value ?: false
+        )
 
         log.info("enterAmountViewModel.blockContinue = {}, viewModel.dryRunSuccessful.value = {}", enterAmountViewModel.blockContinue, viewModel.dryRunSuccessful.value)
 
@@ -238,10 +322,55 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         )
     }
 
-    protected fun getErrorMessage(@StringRes errorMessage: Int) = if (!requirePinForBalance || userAuthorizedDuring) {
-        getString(errorMessage)
-    } else {
-        ""
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_REACHED_WHILE_LOCKED, reachedWhileLocked)
+        outState.putLong(STATE_LOCK_COUNT, (requireActivity() as LockScreenActivity).lockCount)
+    }
+
+    /**
+     * On a locked session, a PIN entered on this screen counts only until the screen is left: it
+     * does not unlock the session (only the lock screen's does), so no later lock would be seen
+     * to end it. Also covers a lock not reported yet: the device was locked, or the timeout
+     * passed, and the auto-logout timer has not ticked since. Before the first draw.
+     */
+    override fun onStart() {
+        super.onStart()
+        // A fingerprint accepted while the screen was away is delivered after this: too late. Not
+        // cancelled in onStop, where the pending prompt may already be the next activity's. While
+        // the lock screen is up the prompt is its own (a payment link opened on a locked wallet
+        // attaches this screen under it), and this screen's was cancelled when it locked.
+        if ((activity as? LockScreenActivity)?.lockScreenDisplayed == false) {
+            viewModel.biometricHelper.cancelPending()
+        }
+        if (readLockedNow()) {
+            onSessionLocked()
+        }
+    }
+
+    /**
+     * Leaving the screen ends an open PIN prompt (Send, the balance eye, Max, or the PIN after
+     * Confirm) as cancelled. Otherwise a PIN checked while the screen is away would be delivered
+     * when it starts again, after [onStart] revoked the authorization, and count again. Only the
+     * PIN prompt: a confirmation asks again ([ensureStillAuthorized]), and the message of a failed
+     * send must stay.
+     */
+    override fun onStop() {
+        super.onStop()
+        if (!requireActivity().isChangingConfigurations) {
+            requireActivity().supportFragmentManager.fragments
+                .filterIsInstance<CheckPinDialog>()
+                .forEach { it.dismissAllowingStateLoss() }
+        }
+    }
+
+    protected fun getErrorMessage(@StringRes errorMessage: Int): String {
+        val shown = isShortfallShown(
+            balanceBehindPin = requirePinForBalance,
+            reachedWhileLocked = reachedWhileLocked,
+            authorized = userAuthorizedDuring
+        )
+        return if (shown) getString(errorMessage) else ""
     }
 
     open suspend fun authenticateOrConfirm() {
@@ -250,9 +379,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         }
 
         if (!userAuthorizedDuring || viewModel.isSpendingConfirmationEnabled) {
-            val allowBiometric = viewModel.allowBiometric()
-            authManager.authenticate(requireActivity(), !allowBiometric) ?: return
-            userAuthorizedDuring = true
+            if (!authenticate(pinOnly = !viewModel.allowBiometric())) return
         }
 
         if (viewModel.everythingPlausible() && viewModel.currentDryRun() != null) {
@@ -261,6 +388,27 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
 
         updateView()
     }
+
+    /** Asks for the PIN (or biometrics); true if it now counts for this screen. */
+    private suspend fun authenticate(pinOnly: Boolean): Boolean {
+        val locksBefore = (activity as? LockScreenActivity)?.lockCount
+        authManager.authenticate(requireActivity(), pinOnly) ?: return false
+        // The wallet locked while the PIN was being checked, here or in another activity: that lock
+        // ends it too.
+        val host = activity as? LockScreenActivity
+        if (host?.lockScreenDisplayed != false || host.lockCount != locksBefore) return false
+        userAuthorizedDuring = true
+        return true
+    }
+
+    /**
+     * Before a confirmed payment is submitted: true if the PIN entered on this screen still counts,
+     * or is entered again now. The confirmation dialog stays open while the app is in the
+     * background, and the authorization may have been revoked meanwhile ([onSessionLocked]).
+     * [amount] is the confirmed one: the amount entered may be another by now.
+     */
+    protected suspend fun ensureStillAuthorized(amount: Coin): Boolean =
+        userAuthorizedDuring || authenticate(pinOnly = !viewModel.allowBiometric(amount))
 
     private fun handleGo(autoAcceptContactRequest: Boolean, confirmed: SendCoinsViewModel.DryRunResult) {
         if (viewModel.currentDryRun() == null) {
@@ -378,7 +526,7 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
             isPendingContactRequest
         )
 
-        if (confirmed == true) {
+        if (confirmed == true && ensureStillAuthorized(dryRun.amount)) {
             handleGo(dialog.autoAcceptContactRequest, dryRun)
         }
     }
@@ -552,8 +700,10 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         val isRevealing = !binding.paymentHeader.revealBalance
 
         if (isRevealing && requirePin && !userAuthorizedDuring) {
-            authManager.authenticate(requireActivity(), false) ?: return
-            userAuthorizedDuring = true
+            if (!authenticate(pinOnly = false)) return
+            // The PIN uncovers what was hidden behind it: a shortfall of the amount already entered
+            // is shown now, not only after the next amount edit or dry run.
+            updateView()
         }
 
         binding.paymentHeader.triggerRevealBalance()
@@ -569,3 +719,51 @@ open class SendCoinsFragment: Fragment(R.layout.send_coins_fragment) {
         }
     }
 }
+
+/**
+ * Whether Send stays disabled on the enter-amount screen ([SendCoinsFragment.updateView]).
+ *
+ * Disabled while an error is shown, the payment is not plausible, the chain is replaying, or
+ * there is no successful dry run of the payment shown now ([dryRunConfirmable]) — except when
+ * that dry run found a shortfall the screen does not show because the balance is behind the PIN
+ * ([shortfallHiddenBehindPin]: a contact or quick-scan send reached while the wallet was locked,
+ * before the PIN was entered; see [isShortfallShown]).
+ * Disabling Send then would tell the same as the message, with no reason given; instead Send
+ * asks for the PIN, after which the shortfall is shown ([SendCoinsFragment.authenticateOrConfirm]
+ * confirms only with a successful dry run, so nothing is sent).
+ */
+internal fun isSendBlocked(
+    errorShown: Boolean,
+    paymentPlausible: Boolean,
+    dryRunConfirmable: Boolean,
+    shortfallHiddenBehindPin: Boolean,
+    replaying: Boolean
+): Boolean = errorShown || !paymentPlausible || replaying || (!dryRunConfirmable && !shortfallHiddenBehindPin)
+
+/**
+ * Whether an error that hints at the balance ([SendCoinsFragment.getErrorMessage], e.g. "Insufficient
+ * funds") is shown. A screen that hides the balance behind the PIN ([balanceBehindPin]: a contact send
+ * or a quick scan) hides it too until the PIN is entered ([authorized]) — but only when reached without
+ * an unlocked session ([reachedWhileLocked]: the lock screen's Scan to Send, or a shortcut or widget
+ * scan after the session timed out). Reached from the unlocked app, it is shown right away, and Send
+ * is disabled with it as reason ([isSendBlocked]).
+ */
+internal fun isShortfallShown(
+    balanceBehindPin: Boolean,
+    reachedWhileLocked: Boolean,
+    authorized: Boolean
+): Boolean = !balanceBehindPin || !reachedWhileLocked || authorized
+
+/**
+ * Whether the send screen counts as reached without an unlocked session, for [isShortfallShown].
+ * A quick scan ([quickScan]: the lock screen's Scan to Send, the launcher shortcut, the widget)
+ * always does while auto-logout is on ([autoLogoutEnabled]): its scanner suspends the auto-logout
+ * timer (resetting it), so [walletLockedNow] may read unlocked though no PIN was entered. With
+ * auto-logout off there is no session to unlock. Otherwise the session's lock state
+ * ([LockScreenActivity.isWalletLockedNow]).
+ */
+internal fun isLockedForShortfall(
+    quickScan: Boolean,
+    autoLogoutEnabled: Boolean,
+    walletLockedNow: Boolean
+): Boolean = walletLockedNow || (quickScan && autoLogoutEnabled)
