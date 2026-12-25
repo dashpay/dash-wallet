@@ -41,6 +41,7 @@ import org.bitcoinj.script.ScriptBuilder
 import org.dashfoundation.dashsdk.keywallet.DecodedTransaction
 import org.dashfoundation.dashsdk.keywallet.TransactionDecoder
 import org.dashfoundation.dashsdk.persistence.DashDatabase
+import org.dashfoundation.dashsdk.persistence.WalletTransaction
 import org.dashfoundation.dashsdk.persistence.dao.TransactionDao
 import org.dashfoundation.dashsdk.persistence.entities.TransactionEntity
 import org.junit.Assert.assertArrayEquals
@@ -71,6 +72,67 @@ import org.dash.wallet.common.transactions.TransactionCategory
 class SdkTxDetailTest {
 
     private val params = TestNet3Params.get()
+
+    /**
+     * The bound wallet's accounting row for a mocked store row (platform#7456: the
+     * shared `transactions` row no longer exposes amount, direction or fee). A row
+     * with no entry has no accounting yet.
+     */
+    private class Accounting {
+        var net: Long? = null
+        var fee: Long? = null
+        var direction: Int? = null
+    }
+
+    private val accountingRows = java.util.IdentityHashMap<TransactionEntity, Accounting>()
+
+    /** Called from inside a `mockk<TransactionEntity> { }` block with `this`. */
+    private fun accountingOf(entity: TransactionEntity): Accounting =
+        accountingRows.getOrPut(entity) { Accounting() }
+
+    /**
+     * [SdkTxDetailProvider] whose wallet accounting comes from [accountingRows], keyed by
+     * the row the test's own `getByTxid` mock returns. The walker seams keep the
+     * production defaults unless a test passes its own.
+     */
+    private fun testProvider(
+        sdkService: DashSdkService,
+        txDisplayCacheDao: de.schildbach.wallet.database.dao.TxDisplayCacheDao,
+        assetLockKindResolver: AssetLockKindResolver,
+        walletRecordsFor: (suspend (DashDatabase, Collection<String>) -> Map<String, L1TxUiRecord>)? = null,
+        walletRecordFor: (suspend (DashDatabase, String) -> L1TxUiRecord?)? = null
+    ): SdkTxDetailProvider {
+        val walletTransactionsFor: suspend (DashDatabase, List<ByteArray>) -> List<WalletTransaction> =
+            { db, wireTxids ->
+                wireTxids.mapNotNull { wire ->
+                    db.transactionDao().getByTxid(wire)?.let { row ->
+                        accountingRows[row]?.let { WalletTransaction(row, it.net, it.direction, it.fee) }
+                    }
+                }
+            }
+        return when {
+            walletRecordsFor != null && walletRecordFor != null -> SdkTxDetailProvider(
+                sdkService, txDisplayCacheDao, assetLockKindResolver,
+                walletTransactionsFor = walletTransactionsFor,
+                walletRecordsFor = walletRecordsFor,
+                walletRecordFor = walletRecordFor
+            )
+            walletRecordFor != null -> SdkTxDetailProvider(
+                sdkService, txDisplayCacheDao, assetLockKindResolver,
+                walletTransactionsFor = walletTransactionsFor,
+                walletRecordFor = walletRecordFor
+            )
+            walletRecordsFor != null -> SdkTxDetailProvider(
+                sdkService, txDisplayCacheDao, assetLockKindResolver,
+                walletTransactionsFor = walletTransactionsFor,
+                walletRecordsFor = walletRecordsFor
+            )
+            else -> SdkTxDetailProvider(
+                sdkService, txDisplayCacheDao, assetLockKindResolver,
+                walletTransactionsFor = walletTransactionsFor
+            )
+        }
+    }
 
     private lateinit var rawTxBytes: ByteArray
     private lateinit var decoded: DecodedTransaction
@@ -321,10 +383,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns -71_247L
-            every { fee } returns 247L
+            accountingOf(this).net = -71_247L
+            accountingOf(this).fee = 247L
             every { context } returns 1
-            every { direction } returns 1 // outgoing
+            accountingOf(this).direction = 1 // outgoing
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -333,7 +395,7 @@ class SdkTxDetailTest {
             every { txoDao() } returns mockk { coEvery { getByOutpoint(any()) } returns null }
         }
         val sdkService = mockk<DashSdkService> { every { databaseOrNull() } returns db }
-        val provider = SdkTxDetailProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }
+        val provider = testProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }
         val txId = org.dash.wallet.common.data.TxId.wrap(org.bitcoinj.core.Sha256Hash.wrap(decoded.txidDisplayHex).bytes)
 
         mockkObject(TransactionDecoder)
@@ -546,10 +608,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns -70_247L
-            every { fee } returns 247L
+            accountingOf(this).net = -70_247L
+            accountingOf(this).fee = 247L
             every { context } returns 1 // instantSend
-            every { direction } returns 1 // outgoing
+            accountingOf(this).direction = 1 // outgoing
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -578,7 +640,7 @@ class SdkTxDetailTest {
                 coEvery { getEntriesByIds(any()) } returns emptyList()
             }
             val detail = runBlocking {
-                SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true))
+                testProvider(sdkService, displayCacheDao, mockk(relaxed = true))
                     .load(decoded.txidDisplayHex)
             }
 
@@ -604,10 +666,10 @@ class SdkTxDetailTest {
         val stub = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns ByteArray(0)
-            every { netAmount } returns 0L
-            every { fee } returns null
+            accountingOf(this).net = 0L
+            accountingOf(this).fee = null
             every { context } returns 0
-            every { direction } returns 0
+            accountingOf(this).direction = 0
             every { firstSeen } returns 0L
             every { blockTimestamp } returns 0
         }
@@ -623,7 +685,7 @@ class SdkTxDetailTest {
             coEvery { getEntriesByIds(any()) } returns emptyList()
         }
 
-        val provider = SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+        val provider = testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
         val detail = runBlocking { provider.load(decoded.txidDisplayHex) }
         // nor a metadata row dated 1970 with a zero value: a caller's fallback row is used instead
         val txId = org.dash.wallet.common.data.TxId.wrap(org.bitcoinj.core.Sha256Hash.wrap(decoded.txidDisplayHex).bytes)
@@ -671,10 +733,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns -70_247L
-            every { fee } returns 247L
+            accountingOf(this).net = -70_247L
+            accountingOf(this).fee = 247L
             every { context } returns 1
-            every { direction } returns 1
+            accountingOf(this).direction = 1
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -694,7 +756,7 @@ class SdkTxDetailTest {
             every { TransactionDecoder.decode(any(), any()) } returns decoded
             val detail = requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
                         .load(decoded.txidDisplayHex)
                 }
             )
@@ -747,10 +809,10 @@ class SdkTxDetailTest {
             val entity = mockk<TransactionEntity> {
                 every { txid } returns decoded.txid
                 every { transactionData } returns rawTxBytes
-                every { netAmount } returns -70_247L
-                every { fee } returns 247L
+                accountingOf(this).net = -70_247L
+                accountingOf(this).fee = 247L
                 every { context } returns 1
-                every { direction } returns directionCode
+                accountingOf(this).direction = directionCode
                 every { firstSeen } returns 1_770_000_000L
                 every { blockTimestamp } returns 0
             }
@@ -769,7 +831,7 @@ class SdkTxDetailTest {
             }
             val detail = requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
                         .load(decoded.txidDisplayHex)
                 }
             )
@@ -834,10 +896,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns -70_247L
-            every { fee } returns 247L
+            accountingOf(this).net = -70_247L
+            accountingOf(this).fee = 247L
             every { context } returns 1
-            every { direction } returns 1
+            accountingOf(this).direction = 1
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -904,7 +966,7 @@ class SdkTxDetailTest {
             every { TransactionDecoder.decode(any(), any()) } returns decoded
             val detail = requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
                         .load(decoded.txidDisplayHex)
                 }
             )
@@ -933,10 +995,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns 70_000L
-            every { fee } returns null
+            accountingOf(this).net = 70_000L
+            accountingOf(this).fee = null
             every { context } returns 1
-            every { direction } returns 0 // incoming
+            accountingOf(this).direction = 0 // incoming
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -982,7 +1044,7 @@ class SdkTxDetailTest {
             every { TransactionDecoder.decode(any(), any()) } returns decoded
             val detail = requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
                         .load(decoded.txidDisplayHex)
                 }
             )
@@ -1004,10 +1066,10 @@ class SdkTxDetailTest {
         val txIdHex = "e5169bfc4989585abd4b0476188611b981e3c750539da5b8a39fe135e3bbb957"
         val entity = mockk<TransactionEntity> {
             every { txid } returns displayTxIdToWireBytes(txIdHex)!!
-            every { netAmount } returns 100_000L
-            every { fee } returns null
+            accountingOf(this).net = 100_000L
+            accountingOf(this).fee = null
             every { context } returns 2 // in block
-            every { direction } returns 0 // incoming
+            accountingOf(this).direction = 0 // incoming
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -1021,7 +1083,7 @@ class SdkTxDetailTest {
         }
 
         val row = runBlocking {
-            SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+            testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
                 .defaultMetadataFor(TxId.wrap(txIdHex))
         }
 
@@ -1040,7 +1102,7 @@ class SdkTxDetailTest {
         val sdkService = mockk<DashSdkService> { every { databaseOrNull() } returns null }
 
         val row = runBlocking {
-            SdkTxDetailProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }
+            testProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }
                 .defaultMetadataFor(TxId.wrap("e5169bfc4989585abd4b0476188611b981e3c750539da5b8a39fe135e3bbb957"))
         }
 
@@ -1052,7 +1114,7 @@ class SdkTxDetailTest {
     fun `presenceOf tells a missing tx apart from a store that cannot be consulted`() {
         val txId = TxId.wrap("e5169bfc4989585abd4b0476188611b981e3c750539da5b8a39fe135e3bbb957")
         fun presence(sdkService: DashSdkService) = runBlocking {
-            SdkTxDetailProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }.presenceOf(txId)
+            testProvider(sdkService, mockk(), mockk(relaxed = true)) { _, _ -> null }.presenceOf(txId)
         }
         fun storeWith(lookup: TransactionDao.() -> Unit) = mockk<DashSdkService> {
             every { databaseOrNull() } returns mockk<DashDatabase> {
@@ -1082,10 +1144,10 @@ class SdkTxDetailTest {
         val txIdHex = decoded.txidDisplayHex
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
-            every { netAmount } returns 4_000L
-            every { fee } returns null
+            accountingOf(this).net = 4_000L
+            accountingOf(this).fee = null
             every { context } returns 3
-            every { direction } returns 0 // incoming (misattributed)
+            accountingOf(this).direction = 0 // incoming (misattributed)
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -1106,7 +1168,7 @@ class SdkTxDetailTest {
         )
 
         val row = runBlocking {
-            SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> walkerRecord }
+            testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> walkerRecord }
                 .defaultMetadataFor(TxId.wrap(txIdHex))
         }
 
@@ -1123,10 +1185,10 @@ class SdkTxDetailTest {
         val notInStore = "00000000000000000000000000000000000000000000000000000000000000aa"
         fun entityFor(hex: String, net: Long) = mockk<TransactionEntity> {
             every { txid } returns displayTxIdToWireBytes(hex)!!
-            every { netAmount } returns net
-            every { fee } returns null
+            accountingOf(this).net = net
+            accountingOf(this).fee = null
             every { context } returns 3
-            every { direction } returns 0 // incoming, as stored
+            accountingOf(this).direction = 0 // incoming, as stored
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -1144,7 +1206,7 @@ class SdkTxDetailTest {
         }
         val batchCalls = mutableListOf<Collection<String>>()
         var singleCalls = 0
-        val provider = SdkTxDetailProvider(
+        val provider = testProvider(
             sdkService,
             displayCacheDao,
             mockk(relaxed = true),
@@ -1201,10 +1263,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns storedNet
-            every { fee } returns storedFee
+            accountingOf(this).net = storedNet
+            accountingOf(this).fee = storedFee
             every { context } returns storedContext
-            every { direction } returns storedDirection
+            accountingOf(this).direction = storedDirection
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -1273,7 +1335,7 @@ class SdkTxDetailTest {
             }
             return requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true))
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true))
                         .load(decoded.txidDisplayHex)
                 }
             )
@@ -1335,10 +1397,10 @@ class SdkTxDetailTest {
         val entity = mockk<TransactionEntity> {
             every { txid } returns decoded.txid
             every { transactionData } returns rawTxBytes
-            every { netAmount } returns 499_773L
-            every { fee } returns null
+            accountingOf(this).net = 499_773L
+            accountingOf(this).fee = null
             every { context } returns 0
-            every { direction } returns 0
+            accountingOf(this).direction = 0
             every { firstSeen } returns 1_770_000_000L
             every { blockTimestamp } returns 0
         }
@@ -1358,7 +1420,7 @@ class SdkTxDetailTest {
             every { TransactionDecoder.decode(any(), any()) } throws UnsatisfiedLinkError("no decode in this test")
             return requireNotNull(
                 runBlocking {
-                    SdkTxDetailProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, hex ->
+                    testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, hex ->
                         walletRecord.takeIf { it.txidHex == hex }
                     }.load(decoded.txidDisplayHex)
                 }
@@ -1413,5 +1475,218 @@ class SdkTxDetailTest {
         val detail = loadContactSend(row, record)
         assertEquals(-10_000_227L, detail.netAmountDuffs) // not −10 000 454
         assertEquals(227L, detail.feeDuffs)
+    }
+
+    // ── Per-wallet accounting (platform#7456) ─────────────────────────
+
+    /** A stored row with real timestamps whose wallet accounting a test decides. */
+    private fun heldRow(hex: String): TransactionEntity = mockk {
+        every { txid } returns displayTxIdToWireBytes(hex)!!
+        every { transactionData } returns rawTxBytes
+        every { context } returns 2
+        every { firstSeen } returns 1_770_000_000L
+        every { blockTimestamp } returns 0
+    }
+
+    private fun storeOf(vararg rows: TransactionEntity): DashSdkService {
+        val byHex = rows.associateBy { displayHexOf(it.txid) }
+        val db = mockk<DashDatabase>(relaxed = true) {
+            every { transactionDao() } returns mockk {
+                coEvery { getByTxid(any()) } answers { byHex[displayHexOf(firstArg())] }
+            }
+        }
+        return mockk {
+            coEvery { ensureStarted() } returns Unit
+            every { databaseOrNull() } returns db
+        }
+    }
+
+    private val noCache = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
+        coEvery { getEntriesByIds(any()) } returns emptyList()
+    }
+
+    @Test
+    fun `a wallet transaction maps to its record, and is unknown until its accounting row is written`() {
+        val row = heldRow(decoded.txidDisplayHex)
+        val sent = walletStoreRecordOf(WalletTransaction(row, -70_247L, 1, 247L))!!
+        assertEquals(-70_247L, sent.netAmountDuffs)
+        assertEquals(247L, sent.feeDuffs)
+        assertEquals(L1TxUiDirection.OUTGOING, sent.direction)
+        assertEquals(L1TxUiStatus.IN_BLOCK, sent.status)
+
+        // A receipt: the fee is not this wallet's to know, and stays null rather than 0.
+        val received = walletStoreRecordOf(WalletTransaction(row, 70_000L, 0, null))!!
+        assertEquals(L1TxUiDirection.INCOMING, received.direction)
+        assertNull(received.feeDuffs)
+
+        // No accounting yet: unknown, never a zero amount or a direction guessed from a sign.
+        assertNull(walletStoreRecordOf(WalletTransaction(row, null, null, null)))
+        assertNull(walletStoreRecordOf(WalletTransaction(row, -70_247L, null, 247L)))
+        assertNull(walletStoreRecordOf(WalletTransaction(row, null, 1, 247L)))
+        // A known zero is a real amount.
+        assertEquals(0L, walletStoreRecordOf(WalletTransaction(row, 0L, 2, null))!!.netAmountDuffs)
+    }
+
+    @Test
+    fun `with no accounting row and no walker record the sheet and metadata show nothing, not zero`() {
+        val row = heldRow(decoded.txidDisplayHex)
+        accountingOf(row) // a row Rust has not written yet: net, direction and fee all null
+        val sdkService = storeOf(row)
+        val provider = testProvider(sdkService, noCache, mockk(relaxed = true)) { _, _ -> null }
+        val txId = TxId.wrap(decoded.txidDisplayHex)
+
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns decoded
+            assertNull(runBlocking { provider.load(decoded.txidDisplayHex) })
+            assertNull(runBlocking { provider.defaultMetadataFor(txId) })
+            assertTrue(runBlocking { provider.defaultMetadataFor(listOf(txId)) }.isEmpty())
+            // Whether to read a send's inputs depends on the direction: unknown, so no addresses.
+            assertNull(runBlocking { provider.addressesOf(txId) })
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
+    }
+
+    @Test
+    fun `with no accounting row the walker's record still drives the sheet and metadata`() {
+        val row = heldRow(decoded.txidDisplayHex)
+        val walker = L1TxUiRecord(
+            txidHex = decoded.txidDisplayHex,
+            netAmountDuffs = -70_247L,
+            feeDuffs = 247L,
+            timestampMs = 1_770_000_000_000L,
+            status = L1TxUiStatus.IN_BLOCK,
+            direction = L1TxUiDirection.OUTGOING
+        )
+        val sdkService = storeOf(row)
+        val provider = testProvider(
+            sdkService, noCache, mockk(relaxed = true),
+            walletRecordsFor = { _, hexes -> hexes.associateWith { walker } },
+            walletRecordFor = { _, _ -> walker }
+        )
+        val txId = TxId.wrap(decoded.txidDisplayHex)
+
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns decoded
+            // The single read finds no accounting at all (not even an unwritten row).
+            val detail = requireNotNull(runBlocking { provider.load(decoded.txidDisplayHex) })
+            assertEquals(-70_247L, detail.netAmountDuffs)
+            assertEquals(247L, detail.feeDuffs)
+            val metadata = requireNotNull(runBlocking { provider.defaultMetadataFor(txId) })
+            assertEquals(TransactionCategory.Sent, metadata.type)
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
+
+        // The batch only names transactions the wallet's read returned, so give it the
+        // unwritten row; the walker's record then stands in for the missing amount.
+        accountingOf(row)
+        val rows = runBlocking { provider.defaultMetadataFor(listOf(txId)) }
+        assertEquals(TransactionCategory.Sent, rows.getValue(txId).type)
+        assertEquals(NeutralCoin.valueOf(-70_247L), rows.getValue(txId).value)
+    }
+
+    /** [SdkTxDetailProvider.addressesOf] for [row], with [walker] as the walker's answer. */
+    private fun addressesFor(
+        row: TransactionEntity,
+        walker: suspend (DashDatabase, String) -> L1TxUiRecord?
+    ): SdkTxAddresses? {
+        val sdkService = storeOf(row)
+        val db = requireNotNull(sdkService.databaseOrNull())
+        // No TXO row for the input: its address comes from the decoded scriptSig hint.
+        every { db.txoDao() } returns mockk { coEvery { getByOutpoint(any()) } returns null }
+        val provider = testProvider(sdkService, noCache, mockk(relaxed = true), walletRecordFor = walker)
+
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns decodedWithInputAddress()
+            return runBlocking { provider.addressesOf(TxId.wrap(decoded.txidDisplayHex)) }
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
+    }
+
+    private fun decodedWithInputAddress() = DecodedTransaction(
+        txid = decoded.txid,
+        inputs = decoded.inputs.map { DecodedTransaction.Input(it.prevTxid, it.prevVout, "yInputAddress") },
+        outputs = decoded.outputs
+    )
+
+    private fun walkerRecordOf(net: Long, direction: L1TxUiDirection) = L1TxUiRecord(
+        txidHex = decoded.txidDisplayHex,
+        netAmountDuffs = net,
+        feeDuffs = null,
+        timestampMs = 1_770_000_000_000L,
+        status = L1TxUiStatus.IN_BLOCK,
+        direction = direction
+    )
+
+    @Test
+    fun `with no accounting row the walker's direction decides which addresses are read`() {
+        val row = heldRow(decoded.txidDisplayHex)
+        accountingOf(row) // Rust has not written the wallet's figures yet
+        val outputs = listOf(recipientAddress, changeAddress)
+
+        val received = addressesFor(row) { _, _ -> walkerRecordOf(70_000L, L1TxUiDirection.INCOMING) }
+        assertEquals(SdkTxAddresses(emptyList(), outputs), received)
+
+        val sent = addressesFor(row) { _, _ -> walkerRecordOf(-70_247L, L1TxUiDirection.OUTGOING) }
+        assertEquals(SdkTxAddresses(listOf("yInputAddress"), outputs), sent)
+
+        // Neither source knows the direction: no addresses rather than a guess.
+        assertNull(addressesFor(row) { _, _ -> null })
+    }
+
+    @Test
+    fun `the address read leaves the walker alone when the accounting row is written`() {
+        val row = heldRow(decoded.txidDisplayHex)
+        accountingOf(row).net = 70_000L
+        accountingOf(row).direction = 0 // incoming
+        var walkerReads = 0
+
+        val addresses = addressesFor(row) { _, _ ->
+            walkerReads++
+            walkerRecordOf(-70_247L, L1TxUiDirection.OUTGOING)
+        }
+
+        assertEquals(SdkTxAddresses(emptyList(), listOf(recipientAddress, changeAddress)), addresses)
+        assertEquals(0, walkerReads)
+    }
+
+    @Test
+    fun `the bound wallet's transactions are read only when exactly one wallet is loaded`() {
+        val walletHex = "01".repeat(32)
+        val wire = displayTxIdToWireBytes(decoded.txidDisplayHex)!!
+        val row = heldRow(decoded.txidDisplayHex)
+        val txDao = mockk<TransactionDao> {
+            coEvery { getWalletTransactions(any(), any()) } returns listOf(WalletTransaction(row, -1L, 1, 1L))
+        }
+        val db = mockk<DashDatabase> { every { transactionDao() } returns txDao }
+        fun serviceWith(walletIds: Set<String>?) = mockk<DashSdkService> {
+            every { walletManagerOrNull() } returns walletIds?.let { ids ->
+                mockk<org.dashfoundation.dashsdk.wallet.PlatformWalletManager> {
+                    every { wallets } returns MutableStateFlow(ids.associateWith { mockk(relaxed = true) })
+                }
+            }
+        }
+
+        // Manager down, no wallet, or a post-restore orphan beside the wallet: no wallet's
+        // figures rather than a guess at which wallet's.
+        assertTrue(runBlocking { boundWalletTransactions(serviceWith(null), db, listOf(wire)) }.isEmpty())
+        assertTrue(runBlocking { boundWalletTransactions(serviceWith(emptySet()), db, listOf(wire)) }.isEmpty())
+        assertTrue(
+            runBlocking {
+                boundWalletTransactions(serviceWith(setOf(walletHex, "02".repeat(32))), db, listOf(wire))
+            }.isEmpty()
+        )
+        coVerify(exactly = 0) { txDao.getWalletTransactions(any(), any()) }
+
+        val one = runBlocking { boundWalletTransactions(serviceWith(setOf(walletHex)), db, listOf(wire)) }
+        assertEquals(1, one.size)
+        coVerify(exactly = 1) {
+            txDao.getWalletTransactions(match { it.contentEquals(walletIdFromHex(walletHex)!!) }, any())
+        }
     }
 }
