@@ -21,9 +21,6 @@ import com.google.gson.JsonParser
 import de.schildbach.wallet.network.SakuraDevNetParams
 import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import io.mockk.coEvery
-import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.Address
 import org.bitcoinj.params.TestNet3Params
@@ -97,23 +94,6 @@ class SdkIdentityVerifyWritesTest {
         assertEquals(trickyUrl, json.get("url").asString)
     }
 
-    @Test
-    fun syntheticDocument_matchesLegacyIdentityVerifyDocument() {
-        val ownerId = Identifier.from(ownUserId)
-        val document = SdkIdentityVerifyMapping.syntheticDocument(contractId, ownerId, username, url)
-
-        // The legacy IdentityVerifyDocument getters, field for field.
-        assertEquals(DpnsNames.normalizeLabel(username), document.normalizedLabel)
-        assertEquals("dash", document.normalizedParentDomainName)
-        assertEquals(url, document.url)
-        // Legacy createDocument: identity-verify.identityVerify, revision 1,
-        // owned by the identity.
-        assertEquals("identityVerify", document.document.type)
-        assertEquals(contractId, document.document.dataContractId)
-        assertEquals(ownerId, document.document.ownerId)
-        assertEquals(1L, document.document.revision)
-    }
-
     // ── Orchestration (mirrors SdkDashPayWritesTest) ─────────────────────
 
     private class FakeSource(
@@ -157,15 +137,6 @@ class SdkIdentityVerifyWritesTest {
         }
     }
 
-    private fun config(enabled: Boolean?): DashPayConfig = mockk {
-        if (enabled == null) {
-            coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) } throws
-                IllegalStateException("datastore unavailable")
-        } else {
-            coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) } returns enabled
-        }
-    }
-
     private fun readySource() = FakeSource(
         boundWalletId = { walletId },
         identityManaged = { _, _ -> true }
@@ -173,27 +144,8 @@ class SdkIdentityVerifyWritesTest {
 
     private fun writes(
         source: FakeSource,
-        enabled: Boolean? = true,
         contract: Identifier? = contractId
-    ) = SdkIdentityVerifyWrites(source, config(enabled)) { contract }
-
-    @Test
-    fun flagOff_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
-        val source = readySource()
-        val result = writes(source, enabled = false).createForDashDomain(ownUserId, username, url)
-
-        assertTrue(result is SdkWriteResult.NotBroadcast)
-        assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
-    }
-
-    @Test
-    fun flagReadFailure_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
-        val source = readySource()
-        val result = writes(source, enabled = null).createForDashDomain(ownUserId, username, url)
-
-        assertTrue(result is SdkWriteResult.NotBroadcast)
-        assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
-    }
+    ) = SdkIdentityVerifyWrites(source) { contract }
 
     @Test
     fun malformedOwnIdentityId_isNotBroadcast_withoutSdkCalls() = runBlocking {
@@ -221,7 +173,7 @@ class SdkIdentityVerifyWritesTest {
         )
         val registry = SystemContractIds(sakura)
         val source = readySource()
-        val writes = SdkIdentityVerifyWrites(source, config(true)) {
+        val writes = SdkIdentityVerifyWrites(source) {
             registry.contractId(SdkIdentityVerifyMapping.APP_NAME)
         }
         val result = writes.createForDashDomain(ownUserId, username, url)
@@ -233,7 +185,7 @@ class SdkIdentityVerifyWritesTest {
     @Test
     fun contractIdLookupFailure_isNotBroadcast_withoutSdkCalls() = runBlocking {
         val source = readySource()
-        val writes = SdkIdentityVerifyWrites(source, config(true)) {
+        val writes = SdkIdentityVerifyWrites(source) {
             throw IllegalStateException("platform not initialized")
         }
         val result = writes.createForDashDomain(ownUserId, username, url)
@@ -286,7 +238,7 @@ class SdkIdentityVerifyWritesTest {
     }
 
     @Test
-    fun success_isBroadcast_withLegacyEquivalentDocumentAndMappedArgs() = runBlocking {
+    fun success_isBroadcast_withThePublishedLinkAndMappedArgs() = runBlocking {
         val source = readySource()
         val result = writes(source).createForDashDomain(ownUserId, username, url)
 
@@ -302,14 +254,15 @@ class SdkIdentityVerifyWritesTest {
             SdkIdentityVerifyMapping.propertiesJson(username, url),
             source.lastPropertiesJson
         )
-        // The Broadcast value is the legacy-shaped document the worker reads.
-        val document = (result as SdkWriteResult.Broadcast).value
-        assertEquals(DpnsNames.normalizeLabel(username), document.normalizedLabel)
-        assertEquals(url, document.url)
+        // The Broadcast value is what was sent: the normalized name and the link.
+        assertEquals(
+            PublishedVerificationLink(DpnsNames.normalizeLabel(username), url),
+            (result as SdkWriteResult.Broadcast).value
+        )
     }
 
     @Test
-    fun broadcastValidationFailure_isNotBroadcast_dashjFallbackSafe() = runBlocking {
+    fun broadcastValidationFailure_isNotBroadcast() = runBlocking {
         val source = readySource().apply {
             onCreateDocument = { throw DashSdkError.InvalidParameter("bad properties") }
         }
@@ -320,7 +273,7 @@ class SdkIdentityVerifyWritesTest {
     }
 
     @Test
-    fun broadcastNetworkFailure_isAmbiguous_noDashjFallback() = runBlocking {
+    fun broadcastNetworkFailure_isAmbiguous() = runBlocking {
         val source = readySource().apply {
             onCreateDocument = { throw DashSdkError.NetworkError("conn dropped mid-submit") }
         }

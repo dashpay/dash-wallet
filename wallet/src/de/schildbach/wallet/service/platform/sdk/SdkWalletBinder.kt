@@ -640,6 +640,7 @@ class SdkWalletBinder internal constructor(
             widenedWalletIdHex = null
             debtRecordedWalletIdHex = null
             owedRescanArmedInProcess = null
+            resetDiscoveryRetry()
         }
     }
 
@@ -680,6 +681,8 @@ class SdkWalletBinder internal constructor(
             debtRecordedWalletIdHex = null
             // The re-created wallet has no in-memory rewind: an owed one is armed again.
             owedRescanArmedInProcess = null
+            // Its identity has to be found again, with the retry's full budget.
+            resetDiscoveryRetry()
         }
         // The old wallet's filled holes went with its rows, and the re-created
         // wallet scans from birth anyway: their owed rescan would only repeat it.
@@ -744,6 +747,8 @@ class SdkWalletBinder internal constructor(
         boundWalletIdHex = null
         boundWalletFingerprint = null
         completed = false
+        // "Settled" and the attempts used were the replaced wallet's.
+        resetDiscoveryRetry()
     }
 
     /**
@@ -759,6 +764,15 @@ class SdkWalletBinder internal constructor(
     /** Lazy fire-and-forget variant: [unlockProvider] runs only if the eligibility gate passes. */
     fun bindInBackground(unlockProvider: suspend () -> WalletUnlock?): Job =
         scope.launch { bindIfEnabled(unlockProvider) }
+
+    /**
+     * As [bindInBackground], for a write that only the SDK can make (the verification-link
+     * publication). Its pass does not ask whether a Kotlin-SDK flag is on: with every flag off no
+     * other trigger binds the wallet, and a write with no second client could then never be made.
+     * The platform, identity and unlock checks still apply.
+     */
+    fun bindForSdkOnlyWriteInBackground(unlock: WalletUnlock): Job =
+        scope.launch { runBindPass(flagsRequired = false) { unlock } }
 
     /**
      * Fire-and-forget DIP-15 friend-chain provisioning for the bound SDK
@@ -1429,7 +1443,14 @@ class SdkWalletBinder internal constructor(
      * unlock available right now"; the pass is skipped and retried on the
      * next trigger.
      */
-    suspend fun bindIfEnabled(unlockProvider: suspend () -> WalletUnlock?) {
+    suspend fun bindIfEnabled(unlockProvider: suspend () -> WalletUnlock?) =
+        runBindPass(flagsRequired = true, unlockProvider)
+
+    /**
+     * One bind trigger; see [bindIfEnabled]. With [flagsRequired] false the pass runs even when
+     * every Kotlin-SDK flag is off ([bindForSdkOnlyWriteInBackground]).
+     */
+    private suspend fun runBindPass(flagsRequired: Boolean, unlockProvider: suspend () -> WalletUnlock?) {
         try {
             mutex.withLock {
                 // In-process wallet replacement check BEFORE honoring the
@@ -1444,7 +1465,7 @@ class SdkWalletBinder internal constructor(
                     return
                 }
                 try {
-                    bindLocked(unlockProvider)
+                    bindLocked(flagsRequired, unlockProvider)
                 } catch (t: Throwable) {
                     if (t !is CancellationException) noteMissingMnemonic(t)
                     throw t
@@ -1517,10 +1538,14 @@ class SdkWalletBinder internal constructor(
         return sdkWalletBirthTimeSecs(configured, walletData.wallet?.earliestKeyCreationTime)
     }
 
-    /** One pass; caller holds [mutex]. Throws freely — [bindIfEnabled] contains the fallout. */
-    private suspend fun bindLocked(unlockProvider: suspend () -> WalletUnlock?) {
-        // 1. Flags (both default OFF). Read failure = off.
-        if (!anyFlagEnabled()) return
+    /**
+     * One pass; caller holds [mutex]. Throws freely — [runBindPass] contains the fallout. With
+     * [flagsRequired] false the flag check is skipped: a write only the SDK can make binds
+     * whatever the flags say ([bindForSdkOnlyWriteInBackground]).
+     */
+    private suspend fun bindLocked(flagsRequired: Boolean, unlockProvider: suspend () -> WalletUnlock?) {
+        // 1. Flags. Read failure = off.
+        if (flagsRequired && !anyFlagEnabled()) return
 
         // 2. Platform support is fixed per device/build.
         if (!supportsPlatform()) {
@@ -1649,7 +1674,8 @@ class SdkWalletBinder internal constructor(
             // deterministic); logged for the Phase 3f live-test report.
             log.warn(
                 "SDK identity discovery did NOT find the app identity {}… on wallet {}… " +
-                    "({} other identity(ies) discovered); SDK writes will keep falling back to dashj",
+                    "({} other identity(ies) discovered); SDK writes are refused, or fall back to dashj " +
+                    "where a legacy writer remains",
                 userId.take(8), walletId.take(8), found.size
             )
             completed = orphansChecked
@@ -2405,6 +2431,20 @@ class SdkWalletBinder internal constructor(
     private var discoveryRetrySettled = false
 
     /**
+     * Starts the retry over for whatever wallet is bound next. Its state answers for one bound
+     * wallet: "the identity is managed" and the attempts already spent say nothing about a wallet
+     * that replaced it, or about the same wallet after its rows were re-created. Kept across such
+     * a change, a stale "settled" would stop both [maybeRetryIdentityDiscovery] and
+     * [rearmIdentityDiscovery] for good. Caller holds [mutex].
+     */
+    private fun resetDiscoveryRetry() {
+        discoveryRetryAttempts = 0
+        discoveryRetryNextAtMs = 0L
+        discoveryRetryExhaustedLogged = false
+        discoveryRetrySettled = false
+    }
+
+    /**
      * Bounded app-side retry for a FAILED registration-time identity
      * discovery — the restore incident's safety net.
      *
@@ -2469,7 +2509,8 @@ class SdkWalletBinder internal constructor(
                     log.warn(
                         "identity-discovery retry exhausted after {} attempts: the SDK wallet " +
                             "still does not manage the app identity — SDK DashPay/contact " +
-                            "features stay degraded until the next process start",
+                            "features stay degraded until a refused SDK-only write asks for " +
+                            "another scan, or the next process start",
                         DISCOVERY_RETRY_MAX_ATTEMPTS
                     )
                 }
@@ -2515,6 +2556,39 @@ class SdkWalletBinder internal constructor(
             log.warn("identity-discovery retry attempt failed; will retry on a later sync pass", t)
         }
         return false
+    }
+
+    /**
+     * Gives [maybeRetryIdentityDiscovery] one more attempt after it used up its own.
+     *
+     * Called when a write that only the SDK can make was refused before it was sent. If the
+     * reason is that the SDK wallet does not manage the app identity, and the bounded retry gave
+     * up during an outage, nothing else in this process looks for the identity again: the write
+     * would be refused until the next process start.
+     *
+     * The retry stays bounded. One refused write buys one scan, and that scan still waits for the
+     * backoff window the last attempt set, so scans are never closer together than
+     * [DISCOVERY_RETRY_MAX_DELAY_MS]. Nothing changes while attempts are left, once the identity
+     * was seen managed, or while a bind pass or a scan holds the lock (the next refused write
+     * asks again).
+     *
+     * @return whether another attempt was granted.
+     */
+    fun rearmIdentityDiscovery(): Boolean {
+        if (discoveryRetrySettled) return false
+        if (!mutex.tryLock()) return false
+        try {
+            if (discoveryRetryAttempts < DISCOVERY_RETRY_MAX_ATTEMPTS) return false
+            discoveryRetryAttempts = DISCOVERY_RETRY_MAX_ATTEMPTS - 1
+            discoveryRetryExhaustedLogged = false
+            log.info(
+                "identity-discovery retry re-armed for one attempt: an SDK-only write was refused " +
+                    "while the SDK wallet does not manage the app identity"
+            )
+            return true
+        } finally {
+            mutex.unlock()
+        }
     }
 
     /**
