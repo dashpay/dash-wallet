@@ -743,8 +743,8 @@ class SdkTxDetailProvider internal constructor(
 
     /**
      * The record the history list was built from: the bound wallet's [walletRecord]
-     * when there is one, else [storeRecord] (the wallet's accounting row, see
-     * [walletStoreRecordOf]),
+     * (its accounting row plus the walker's corrections) when there is one, else
+     * [storeRecord] (that accounting row as stored, see [walletStoreRecordOf]),
      * with the tx_display_cache [cacheEntry] correction applied. [derivedFee] is the
      * Σin−Σout fee when the caller decoded the transaction, else null. Pure: the
      * caller fetches the inputs, one at a time for the detail sheet or once per
@@ -761,8 +761,8 @@ class SdkTxDetailProvider internal constructor(
         // (persisted, or in memory for a pending send). It must be known before the
         // cached principal is turned back into a net below, or a pending send's fee is
         // read as 0 and its amount sent shows without it (D-M-01).
-        // The record the history list was built from: the walker's, which corrects a
-        // misattributed stored row (a contact send stored INCOMING +change becomes
+        // The record the history list was built from: the walker's, which starts from the
+        // wallet's accounting row and corrects a misattributed one (a contact send stored INCOMING +change becomes
         // OUTGOING with the whole-wallet net) and carries the recovered fee, persisted
         // or in memory for a pending send. Reading it here keeps the sheet and the
         // list on the same net and fee (D-M-01). The bound wallet's accounting row is

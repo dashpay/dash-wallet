@@ -4867,11 +4867,12 @@ internal fun sdkCoreReceiptsTo(
         androidx.sqlite.db.SimpleSQLiteQuery(
             "SELECT SUM(t.amount), tx.firstSeen, tx.blockTimestamp FROM txos t " +
                 "JOIN transactions tx ON tx.txid = t.txid " +
-                "WHERE t.walletId = ? AND t.address = ? AND tx.direction = 0 " +
+                "$WALLET_ACCOUNTING_JOIN_SQL " +
+                "WHERE t.walletId = ? AND t.address = ? AND ${walletFigureSql("direction")} = 0 " +
                 "AND tx.transactionTypeKind = ? " +
                 "AND (tx.firstSeen > 0 OR tx.blockTimestamp > 0) " +
                 "GROUP BY t.txid",
-            arrayOf<Any>(walletId, address, TX_TYPE_KIND_ASSET_UNLOCK)
+            arrayOf<Any>(walletId, walletId, address, TX_TYPE_KIND_ASSET_UNLOCK)
         )
     ).use { c ->
         buildList {

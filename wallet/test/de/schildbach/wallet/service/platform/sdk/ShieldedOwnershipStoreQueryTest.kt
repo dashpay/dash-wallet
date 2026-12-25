@@ -149,4 +149,23 @@ class ShieldedOwnershipStoreQueryTest {
         )
         assertEquals(emptyList<CoreReceiptCandidate>(), sdkCoreReceiptsTo(db, otherWalletId, "addr"))
     }
+
+    @Test
+    fun coreReceipts_followTheWalletsOwnDirection_notTheSharedRows() {
+        fun account(owner: ByteArray, direction: Int) = exec(
+            "INSERT INTO transaction_accounting (walletId, txid, netAmount, direction, fee, lastUpdated) " +
+                "SELECT ?, txid, 0, ?, NULL, 0 FROM transactions",
+            owner,
+            direction
+        )
+        receipt("addr", 4_810L, TX_TYPE_KIND_ASSET_UNLOCK, direction = 1)
+        account(otherWalletId, direction = 0)
+        assertEquals(emptyList<CoreReceiptCandidate>(), sdkCoreReceiptsTo(db, walletId, "addr"))
+
+        account(walletId, direction = 0)
+        assertEquals(
+            listOf(CoreReceiptCandidate(4_810L, 1_700_000_000_000L)),
+            sdkCoreReceiptsTo(db, walletId, "addr")
+        )
+    }
 }
