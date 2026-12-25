@@ -1588,6 +1588,73 @@ class SdkTxDetailTest {
         assertEquals(NeutralCoin.valueOf(-70_247L), rows.getValue(txId).value)
     }
 
+    /** [SdkTxDetailProvider.addressesOf] for [row], with [walker] as the walker's answer. */
+    private fun addressesFor(
+        row: TransactionEntity,
+        walker: suspend (DashDatabase, String) -> L1TxUiRecord?
+    ): SdkTxAddresses? {
+        val sdkService = storeOf(row)
+        val db = requireNotNull(sdkService.databaseOrNull())
+        // No TXO row for the input: its address comes from the decoded scriptSig hint.
+        every { db.txoDao() } returns mockk { coEvery { getByOutpoint(any()) } returns null }
+        val provider = testProvider(sdkService, noCache, mockk(relaxed = true), walletRecordFor = walker)
+
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns decodedWithInputAddress()
+            return runBlocking { provider.addressesOf(TxId.wrap(decoded.txidDisplayHex)) }
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
+    }
+
+    private fun decodedWithInputAddress() = DecodedTransaction(
+        txid = decoded.txid,
+        inputs = decoded.inputs.map { DecodedTransaction.Input(it.prevTxid, it.prevVout, "yInputAddress") },
+        outputs = decoded.outputs
+    )
+
+    private fun walkerRecordOf(net: Long, direction: L1TxUiDirection) = L1TxUiRecord(
+        txidHex = decoded.txidDisplayHex,
+        netAmountDuffs = net,
+        feeDuffs = null,
+        timestampMs = 1_770_000_000_000L,
+        status = L1TxUiStatus.IN_BLOCK,
+        direction = direction
+    )
+
+    @Test
+    fun `with no accounting row the walker's direction decides which addresses are read`() {
+        val row = heldRow(decoded.txidDisplayHex)
+        accountingOf(row) // Rust has not written the wallet's figures yet
+        val outputs = listOf(recipientAddress, changeAddress)
+
+        val received = addressesFor(row) { _, _ -> walkerRecordOf(70_000L, L1TxUiDirection.INCOMING) }
+        assertEquals(SdkTxAddresses(emptyList(), outputs), received)
+
+        val sent = addressesFor(row) { _, _ -> walkerRecordOf(-70_247L, L1TxUiDirection.OUTGOING) }
+        assertEquals(SdkTxAddresses(listOf("yInputAddress"), outputs), sent)
+
+        // Neither source knows the direction: no addresses rather than a guess.
+        assertNull(addressesFor(row) { _, _ -> null })
+    }
+
+    @Test
+    fun `the address read leaves the walker alone when the accounting row is written`() {
+        val row = heldRow(decoded.txidDisplayHex)
+        accountingOf(row).net = 70_000L
+        accountingOf(row).direction = 0 // incoming
+        var walkerReads = 0
+
+        val addresses = addressesFor(row) { _, _ ->
+            walkerReads++
+            walkerRecordOf(-70_247L, L1TxUiDirection.OUTGOING)
+        }
+
+        assertEquals(SdkTxAddresses(emptyList(), listOf(recipientAddress, changeAddress)), addresses)
+        assertEquals(0, walkerReads)
+    }
+
     @Test
     fun `the bound wallet's transactions are read only when exactly one wallet is loaded`() {
         val walletHex = "01".repeat(32)

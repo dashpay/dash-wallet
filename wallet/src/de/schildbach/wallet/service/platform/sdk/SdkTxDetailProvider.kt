@@ -343,8 +343,8 @@ internal fun detailSignedNet(cachedValue: Long, isContactRow: Boolean, record: L
 /**
  * The bound SDK wallet's record for [displayHex] through [SdkTxStoreWalker.recordFor],
  * or null when the manager is not up, no single wallet is bound, the tx is not
- * the wallet's, or the read fails — the detail sheet then falls back to the raw
- * store row.
+ * the wallet's, or the read fails. The detail sheet then uses the bound wallet's
+ * accounting row ([walletStoreRecordOf]), and shows nothing when that is missing too.
  *
  * The lookup reattributes like any walk, so it can rewrite the stored net;
  * [onStoredNetsRepaired] is the walker's report of that (production:
@@ -765,8 +765,8 @@ class SdkTxDetailProvider internal constructor(
         // misattributed stored row (a contact send stored INCOMING +change becomes
         // OUTGOING with the whole-wallet net) and carries the recovered fee, persisted
         // or in memory for a pending send. Reading it here keeps the sheet and the
-        // list on the same net and fee (D-M-01). The raw store row is the fallback
-        // when no wallet is bound.
+        // list on the same net and fee (D-M-01). The bound wallet's accounting row is
+        // the fallback when the walker has no record.
         val effectiveFee = walletRecord?.feeDuffs ?: storeRecord.feeDuffs ?: derivedFee
         val baseRecord = (walletRecord ?: storeRecord).copy(feeDuffs = effectiveFee)
 
@@ -851,8 +851,10 @@ class SdkTxDetailProvider internal constructor(
     /**
      * [SdkTxMetadataSource.addressesOf]: the stored transaction's decoded outputs and, for a
      * spend, its inputs' addresses (as [buildSdkTxDetail] reads them). Like
-     * [defaultMetadataFor] it never starts the SDK, and it skips the detail's ownership walk
-     * and record correction: a metadata read can run once per transaction.
+     * [defaultMetadataFor] it never starts the SDK, and it skips the detail's per-output
+     * ownership lookups and record correction: a metadata read can run once per transaction.
+     * For the same reason the walker is read only while the wallet's accounting row is missing.
+     * Null when neither gives the direction.
      */
     override suspend fun addressesOf(txId: TxId): SdkTxAddresses? {
         val txIdDisplayHex = txId.toString().lowercase()
@@ -861,10 +863,12 @@ class SdkTxDetailProvider internal constructor(
             val db = sdkService.databaseOrNull() ?: return null
             val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
             if (isStoreStubRow(entity)) return null
-            // Whether to read the inputs follows the wallet's direction; while its accounting
-            // row is unwritten that is unknown, so no addresses rather than a received
-            // payment's sender inputs counted as ours.
-            val record = walletStoreRecordFor(db, wireTxid) ?: return null
+            // Whether to read the inputs follows the wallet's direction: its accounting row's,
+            // else the walker's. With neither it is unknown, so no addresses rather than a
+            // received payment's sender inputs counted as ours.
+            val record = walletStoreRecordFor(db, wireTxid)
+                ?: walletRecordFor(db, txIdDisplayHex)
+                ?: return null
             val decoded = TransactionDecoder.decode(
                 entity.transactionData,
                 toSdkNetwork(Constants.NETWORK_PARAMETERS)
