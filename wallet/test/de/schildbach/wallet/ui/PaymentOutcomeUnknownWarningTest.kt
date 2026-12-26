@@ -58,6 +58,7 @@ class PaymentOutcomeUnknownWarningTest {
 
     class HostActivity : FragmentActivity(), LockScreenHost {
         override var lockScreenDisplayed = false
+        override val lockCount = 0L
 
         override fun onCreate(savedInstanceState: Bundle?) {
             setTheme(R.style.My_Theme)

@@ -18,13 +18,18 @@
 package org.dash.wallet.features.exploredash
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingSource
 import androidx.paging.PagingState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -59,6 +64,8 @@ import org.dash.wallet.features.exploredash.ui.explore.ScreenState
 import org.dash.wallet.features.exploredash.utils.ExploreConfig
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
@@ -1219,5 +1226,55 @@ class ExploreViewModelTest {
 
         assertEquals(ScreenState.MerchantLocations, viewModel.screenState.value)
         assertEquals(false, viewModel.isSelected("m", GiftCardProviderType.CTX))
+    }
+
+    @Test
+    fun onCleared_cancelsTheWorkerScopeCollectors() {
+        // viewModelWorkerScope is not a child of viewModelScope: unless onCleared() cancels it,
+        // its collectors keep running on IO after the Explore screen (or a test) is done.
+        runBlocking {
+            val collecting = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            val dataSource =
+                mock<ExploreDataSource> {
+                    onBlocking {
+                        observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
+                    } doReturn flow {
+                        collecting.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            cancelled.complete(Unit)
+                        }
+                    }
+                }
+            // No init(): its paging collector touches viewModelScope (Main) while it unwinds,
+            // which would race MainCoroutineRule's resetMain(). One worker collector is enough.
+            val viewModel = ExploreViewModel(
+                dataSource,
+                mock<UserLocationStateInt> { onBlocking { getCountryCodeFromLocation() } doReturn "US" },
+                mock<DataSyncStatusService> {
+                    on { getSyncProgressFlow() } doReturn flow { emit(Resource.loading(50.0)) }
+                    on { hasObservedLastError() } doReturn flow { emit(false) }
+                },
+                networkState,
+                mockPreferences,
+                mock<AnalyticsService>()
+            )
+            val store = ViewModelStore()
+            val factory = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = viewModel as T
+            }
+            assertSame(viewModel, ViewModelProvider(store, factory)[ExploreViewModel::class.java])
+
+            viewModel.openAllMerchantLocations("merchant1", "DashSpend")
+            withTimeout(5_000) { collecting.await() }
+            assertFalse(cancelled.isCompleted)
+
+            store.clear()
+
+            withTimeout(5_000) { cancelled.await() }
+        }
     }
 }

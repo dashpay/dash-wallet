@@ -28,6 +28,7 @@ import android.view.View
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.navigation.fragment.findNavController
@@ -36,6 +37,7 @@ import kotlinx.coroutines.launch
 import org.dash.wallet.common.databinding.FragmentIntegrationPortalBinding
 import org.dash.wallet.common.services.ReceiveAddressUnavailableException
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.blinkAnimator
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.setAmount
@@ -62,6 +64,10 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
     private val viewModel by viewModels<UpholdViewModel>()
     private var balanceAnimator: ObjectAnimator? = null
     private var action: String? = null
+
+    // A Transfer tap is resolving the login: the button stays off until it is done,
+    // whatever state updates arrive meanwhile.
+    private var transferPending = false
 
     private val authResultReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -128,9 +134,29 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
             }
         }
         binding.transferBtn.setOnClickListener {
-            if (!viewModel.uiState.value.balance.isZero) {
-                viewModel.logEvent(AnalyticsConstants.Uphold.TRANSFER_DASH)
-                openWithdrawals()
+            // The connected state shown may still come from the check that only
+            // sees a token is stored: resolve it before opening the transfer.
+            // The button stays disabled meanwhile (setConnectedState keeps it so),
+            // so repeated taps cannot queue more than one transfer screen.
+            if (transferPending) {
+                return@setOnClickListener
+            }
+            transferPending = true
+            binding.transferBtn.isEnabled = false
+            viewLifecycleOwner.lifecycleScope.launch {
+                val isUserLoggedIn = try {
+                    viewModel.resolveLogin()
+                } finally {
+                    transferPending = false
+                }
+                setConnectedState(isUserLoggedIn)
+                // The resolve may end after the user left the portal or the lock screen
+                // came up: then open nothing (the user taps again) rather than wait and
+                // act on a result that may be stale by then.
+                if (isUserLoggedIn && !viewModel.uiState.value.balance.isZero && canLaunchNow()) {
+                    viewModel.logEvent(AnalyticsConstants.Uphold.TRANSFER_DASH)
+                    openWithdrawals()
+                }
             }
         }
         binding.linkAccountBtn.setOnClickListener {
@@ -146,43 +172,60 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         }
         this.balanceAnimator = binding.balanceHeader.blinkAnimator
 
-        viewModel.uiState.observe(viewLifecycleOwner) { uiState ->
-            binding.balanceDash.setAmount(uiState.balance)
-            uiState.fiatBalance?.let {
-                binding.balanceLocal.text = it.toFormattedString()
-            }
+        // Until the encrypted prefs load, isUserLoggedIn may come from the check
+        // that only sees a token is stored (a token that cannot be decrypted
+        // counts). Resolve it before observing and before the first decisions:
+        // closing for LOGIN_AND_CLOSE, refreshing or linking cannot be undone
+        // by a later correction. Once the prefs are warm this is immediate.
+        // Link stays off until then too: with LOGIN_AND_CLOSE a tap meanwhile and
+        // the automatic link below would open two login tabs.
+        binding.linkAccountBtn.isEnabled = false
+        viewLifecycleOwner.lifecycleScope.launch {
+            val isUserLoggedIn = viewModel.resolveLogin()
+            // Not a logout the user saw happen: no "not logged in" dialog.
+            setConnectedState(isUserLoggedIn)
+            binding.linkAccountBtn.isEnabled = true
 
-            if (uiState.isUserLoggedIn) {
-                setConnectedState(true)
-                if (action == LOGIN_AND_CLOSE) {
-                    action = null
-                    findNavController().popBackStack()
+            viewModel.uiState.observe(viewLifecycleOwner) { uiState ->
+                binding.balanceDash.setAmount(uiState.balance)
+                uiState.fiatBalance?.let {
+                    binding.balanceLocal.text = it.toFormattedString()
                 }
-            } else if (binding.connectedGroup.isVisible) {
-                // The screen thinks it's still connected. Show the dialog and change the state.
-                showNotLoggedInDialog()
+
+                if (uiState.isUserLoggedIn) {
+                    setConnectedState(true)
+                    if (action == LOGIN_AND_CLOSE) {
+                        action = null
+                        findNavController().popBackStack()
+                    }
+                } else if (binding.connectedGroup.isVisible) {
+                    // The screen thinks it's still connected. Show the dialog and change the state.
+                    showNotLoggedInDialog()
+                }
+
+                if (uiState.isBalanceUpdating) {
+                    balanceAnimator?.start()
+                } else {
+                    binding.root.isRefreshing = false
+                    balanceAnimator?.end()
+                }
+
+                uiState.errorCode?.let {
+                    showErrorAlert(it)
+                }
             }
 
-            if (uiState.isBalanceUpdating) {
-                this.balanceAnimator?.start()
-            } else {
-                binding.root.isRefreshing = false
-                this.balanceAnimator?.end()
+            if (isUserLoggedIn) {
+                lifecycleScope.launch {
+                    viewModel.refreshBalance()
+                    viewModel.checkCapabilities()
+                }
+            } else if (action == LOGIN_AND_CLOSE && canLaunchNow()) {
+                // Only while the portal is in front and unlocked: opening the browser
+                // turns off the auto-lock timer. Otherwise the Link button is shown.
+                // TODO: what event should be logged here?
+                linkAccount()
             }
-
-            uiState.errorCode?.let {
-                showErrorAlert(it)
-            }
-        }
-
-        if (viewModel.uiState.value.isUserLoggedIn) {
-            lifecycleScope.launch {
-                viewModel.refreshBalance()
-                viewModel.checkCapabilities()
-            }
-        } else if (action == LOGIN_AND_CLOSE) {
-            // TODO: what event should be logged here?
-            linkAccount()
         }
 
         LocalBroadcastManager.getInstance(requireContext()).registerReceiver(
@@ -257,11 +300,19 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
         requireActivity().openCustomTab(url)
     }
 
+    /**
+     * The portal is in front and the lock screen is not up, so a launch that waited on the
+     * login check may run. The lock screen covers a resumed screen without pausing it.
+     */
+    private fun canLaunchNow(): Boolean =
+        viewLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            (activity as? LockScreenHost)?.lockScreenDisplayed != true
+
     private fun setConnectedState(isConnected: Boolean) {
         binding.connectedGroup.isVisible = isConnected
         binding.linkAccountBtn.isVisible = !isConnected
         binding.additionalInfo.isVisible = !isConnected
-        binding.transferBtn.isEnabled = isConnected
+        binding.transferBtn.isEnabled = isConnected && !transferPending
         binding.transferIcon.setRoundedBackground(
             if (isConnected) {
                 R.style.TransferDashCircle
