@@ -109,6 +109,9 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             val verdicts = votingResults.map { result ->
                 result.error?.let { voteFailureVerdict(it) }
             }
+            // After the accepted rows, so a failure to read the table cannot lose them.
+            alreadyCastVotesToRecord(votingResults, verdicts) { usernameVoteDao.getVotes(it).lastOrNull() }
+                .forEach { updateUsernameVotes(it) }
             val errorCount = verdicts.count { it?.isTerminal == true }
             val successCount = votingResults.count { it.accepted }
             val terminalError = votingResults.withIndex()
@@ -229,7 +232,7 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
         votingResults.forEachIndexed { i, result ->
             result.error?.let { e ->
                 if (verdicts[i] == VoteFailureVerdict.ALREADY_CAST) {
-                    log.info("vote already cast, nothing to do: {}: {}", result.choice, e.message)
+                    log.info("vote already cast, nothing to send: {}: {}", result.choice, e.message)
                 } else {
                     log.error("error with vote: {}", result.choice, e)
                 }
@@ -263,6 +266,44 @@ internal fun usernameVoteOf(result: CastVoteResult): UsernameVote = when (val ch
 
 /** What [UsernameVote.identity] holds for a vote that names no contender; see [usernameVoteOf]. */
 internal const val NO_CONTENDER = "null"
+
+/**
+ * The local records owed for votes Platform reports as already cast, one per name at most.
+ *
+ * Platform answers "already present" only when the masternode's current vote on the poll is the
+ * choice just submitted. So the vote stands on Platform, and the table must say so: a vote that
+ * landed while its result came back unconfirmed, or in a batch that was cancelled before its
+ * rows were written, is first seen here, on the retry. Without the row the name shows as not
+ * voted on and one of the masternode's five votes goes uncounted.
+ *
+ * No record is owed for a name
+ * - with an accepted vote in [results]: the caller records that one, or
+ * - whose latest record ([latestRecorded]) already holds the same choice: the vote was recorded
+ *   when it was cast, and a second row would count it twice.
+ *
+ * @param verdicts the verdict of each entry of [results], by position; null for an accepted vote.
+ * @param latestRecorded the newest `username_votes` row of a normalized label, or null.
+ */
+internal suspend fun alreadyCastVotesToRecord(
+    results: List<CastVoteResult>,
+    verdicts: List<VoteFailureVerdict?>,
+    latestRecorded: suspend (normalizedLabel: String) -> UsernameVote?
+): List<UsernameVote> {
+    val acceptedLabels = results.filter { it.accepted }.map { it.normalizedLabel }.toSet()
+    val owed = linkedMapOf<String, UsernameVote>()
+    results.forEachIndexed { i, result ->
+        val label = result.normalizedLabel
+        if (verdicts[i] != VoteFailureVerdict.ALREADY_CAST || label in acceptedLabels || label in owed) {
+            return@forEachIndexed
+        }
+        val vote = usernameVoteOf(result)
+        val latest = latestRecorded(label)
+        if (latest == null || latest.type != vote.type || latest.identity != vote.identity) {
+            owed[label] = vote
+        }
+    }
+    return owed.values.toList()
+}
 
 /**
  * Display labels for [names], positionally aligned with them.
@@ -304,7 +345,8 @@ internal enum class VoteFailureVerdict(val isTerminal: Boolean) {
      * ContestedDocumentResourceVotePoll(...)".
      *
      * This masternode has already voted this poll: the end state the user asked for is
-     * ALREADY TRUE. Reconciles as success — not an error.
+     * ALREADY TRUE. Reconciles as success — not an error. The vote is recorded locally if
+     * it is not yet: see [alreadyCastVotesToRecord].
      */
     ALREADY_CAST(isTerminal = false),
 

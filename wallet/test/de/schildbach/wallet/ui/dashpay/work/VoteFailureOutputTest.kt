@@ -22,6 +22,8 @@ import androidx.work.ListenableWorker
 import androidx.work.WorkInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import de.schildbach.wallet.database.dao.UsernameVoteDao
+import de.schildbach.wallet.database.entity.UsernameVote
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
 import de.schildbach.wallet.service.platform.sdk.CastVoteResult
@@ -31,6 +33,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -264,6 +267,53 @@ class VoteFailureOutputTest {
         assertEquals(Status.ERROR, BroadcastUsernameVotesOperation.convertState(info).status)
     }
 
+    @Test
+    fun `an already-cast vote with no local record is written to the vote table`() {
+        // The unconfirmed-then-retried vote: it landed on the first attempt, nothing was
+        // recorded, and this run is told "already present".
+        val voteDao = mockk<UsernameVoteDao>(relaxed = true) {
+            coEvery { getVotes("a1ice") } returns emptyList()
+        }
+        val result = runWorker(
+            listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present"))),
+            voteDao = voteDao
+        )
+
+        assertTrue(result is ListenableWorker.Result.Success)
+        coVerify(exactly = 1) {
+            voteDao.insert(match { it.username == "a1ice" && it.type == UsernameVote.ABSTAIN && it.identity == "null" })
+        }
+    }
+
+    @Test
+    fun `an already-cast vote the table already records is not written again`() {
+        val voteDao = mockk<UsernameVoteDao>(relaxed = true) {
+            coEvery { getVotes("a1ice") } returns listOf(
+                UsernameVote("a1ice", "5DbLwAxGBzUzo81VewMUwn4b5P4bpv9FNFybi25XB5Bk", UsernameVote.APPROVE),
+                UsernameVote("a1ice", "null", UsernameVote.ABSTAIN)
+            )
+        }
+        val result = runWorker(
+            listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present"))),
+            voteDao = voteDao
+        )
+
+        assertTrue(result is ListenableWorker.Result.Success)
+        coVerify(exactly = 0) { voteDao.insert(any()) }
+    }
+
+    @Test
+    fun `an unconfirmed vote writes no record`() {
+        val voteDao = mockk<UsernameVoteDao>(relaxed = true)
+        val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed("vote is already present")
+        runWorker(
+            listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, unconfirmed)),
+            voteDao = voteDao
+        )
+
+        coVerify(exactly = 0) { voteDao.insert(any()) }
+    }
+
     private fun failedOutput(error: Exception): Data {
         val result = runWorker(listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, error)))
         assertTrue(result is ListenableWorker.Result.Failure)
@@ -277,7 +327,8 @@ class VoteFailureOutputTest {
         labels: Array<String> = arrayOf("Alice"),
         choices: Array<String> = arrayOf("Abstain"),
         analytics: AnalyticsService = mockk(relaxed = true),
-        thrown: Exception? = null
+        thrown: Exception? = null,
+        voteDao: UsernameVoteDao = mockk(relaxed = true)
     ): ListenableWorker.Result = runBlocking {
         val input = workDataOf(
             BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS to names,
@@ -298,7 +349,7 @@ class VoteFailureOutputTest {
         }
         val worker = BroadcastUsernameVotesWorker(
             RuntimeEnvironment.getApplication(), parameters, analytics, broadcaster,
-            mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true)
+            mockk(relaxed = true), mockk(relaxed = true), voteDao
         )
         worker.doWorkWithBaseProgress()
     }
