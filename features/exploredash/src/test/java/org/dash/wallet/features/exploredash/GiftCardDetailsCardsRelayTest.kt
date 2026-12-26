@@ -38,6 +38,7 @@ import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.repository.CardsRelayRefundChecker
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetailsViewModel
 import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardUIState
@@ -69,6 +70,7 @@ class GiftCardDetailsCardsRelayTest {
     private val orderId = "order-1"
     private val scheduler = TestCoroutineScheduler()
     private val viewModels = mutableListOf<GiftCardDetailsViewModel>()
+    private lateinit var giftCardDao: GiftCardDao
 
     @Before
     fun setUp() {
@@ -84,6 +86,7 @@ class GiftCardDetailsCardsRelayTest {
     private fun signedIn(answers: KStubbing<CardsRelayRepository>.() -> Unit): CardsRelayRepository = mock {
         onBlocking { isUserSignedIn() } doReturn true
         onBlocking { getAccountEmail() } doReturn "user@example.com"
+        onBlocking { currentSession() } doReturn 1
         answers()
     }
 
@@ -95,7 +98,7 @@ class GiftCardDetailsCardsRelayTest {
     ): GiftCardDetailsViewModel {
         // paid, not delivered yet: no number or link
         val pendingCard = GiftCard.fromHex(txId, merchantName = "Merchant", price = 10.0, note = note)
-        val giftCardDao = mock<GiftCardDao> {
+        giftCardDao = mock<GiftCardDao> {
             on { observeCardForTransaction(any()) } doReturn flowOf(listOf(pendingCard))
             onBlocking { getCardForTransaction(any()) } doReturn listOf(pendingCard)
         }
@@ -121,7 +124,8 @@ class GiftCardDetailsCardsRelayTest {
             mock(),
             cardsRelayRepository,
             mock(),
-            mock()
+            mock(),
+            CardsRelayRefundChecker(giftCardDao, { cardsRelayRepository }, mock())
         ).also { viewModels.add(it) }
     }
 
@@ -339,6 +343,7 @@ class GiftCardDetailsCardsRelayTest {
             // signed out on the first reads, then signed in
             onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
             onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { currentSession() } doReturn 1
             onBlocking { getGiftCardByTxId(txId) } doAnswer { throw notFound }
         }
         val viewModel = viewModel(cardsRelay, note = null)
@@ -442,6 +447,7 @@ class GiftCardDetailsCardsRelayTest {
             // signed out on the first reads, then signed in while CardsRelay is down
             onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
             onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { currentSession() } doReturn 1
             onBlocking { getGiftCard(orderId) } doAnswer { throw unavailable }
         }
         val viewModel = viewModel(cardsRelay)
@@ -494,5 +500,35 @@ class GiftCardDetailsCardsRelayTest {
 
         assertEquals(lookupsWhenStopped, lookups)
         assertTrue(viewModel.uiState.value.pollingStopped)
+    }
+
+    private fun openOrder(order: List<GiftCardInfo>) {
+        val viewModel = viewModel(signedIn { onBlocking { getGiftCard(orderId) } doReturn order })
+        viewModel.init(txId)
+        viewModel.awaitState { it.status == order.first().status }
+    }
+
+    @Test
+    fun namedRefund_isRecorded_ofAWholeOrderAndOfSomeOfItsCards() {
+        val whole = rejected("REFUNDED", "3F".repeat(32), "0.4999")
+        val partial = listOf(
+            GiftCardInfo(
+                id = orderId,
+                status = GiftCardStatus.FULFILLED,
+                partialRefundCards = 1,
+                partialRefundStatus = "REFUNDED",
+                partialRefundTxId = "3f".repeat(32)
+            )
+        )
+        for (order in listOf(whole, partial)) {
+            openOrder(order)
+            verifyBlocking(giftCardDao) { recordRefund(TxId.wrap(txId), TxId.wrap("3f".repeat(32))) }
+        }
+    }
+
+    @Test
+    fun namedRefund_withAnUnusableIdIsIgnored() {
+        openOrder(rejected("REFUNDED", "3f2a"))
+        verifyBlocking(giftCardDao, never()) { recordRefund(any(), any()) }
     }
 }

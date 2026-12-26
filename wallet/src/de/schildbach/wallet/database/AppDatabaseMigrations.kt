@@ -377,6 +377,16 @@ class AppDatabaseMigrations {
             }
         }
 
+        /** 25 → 26 adds `gift_card_refunds`: where each gift card order is refunded, and its refund. */
+        val migration25to26 = object : Migration(25, 26) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `gift_card_refunds` (`paymentTxId` BLOB NOT NULL, " +
+                        "`refundTxId` BLOB NOT NULL, `labeledTxId` BLOB, PRIMARY KEY(`paymentTxId`))"
+                )
+            }
+        }
+
         /**
          * CrowdNode was removed, so its transactions are no longer grouped. If the cache still
          * holds a "crowdnode" group, clear both caches when the database opens, before any query

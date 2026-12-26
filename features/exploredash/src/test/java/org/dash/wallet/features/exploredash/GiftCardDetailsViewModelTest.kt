@@ -119,7 +119,8 @@ class GiftCardDetailsViewModelTest {
         piggyCardsRepository,
         cardsRelayRepository,
         mockk(relaxed = true),
-        ctxSpendConfig
+        ctxSpendConfig,
+        mockk(relaxed = true)
     ).also { viewModels.add(it) }
 
     private fun answerWith(status: GiftCardStatus) {

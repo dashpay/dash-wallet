@@ -93,15 +93,16 @@ class TokenAuthenticator(
      *   [retryUnconfirmedRefresh], a failure that may have spent the token is retried once first.
      */
     suspend fun refreshAccessToken(staleAccessToken: String? = null): String? = tokenMutex.withLock {
-        val currentAccessToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)
+        // read once: tokens that arrive after this session ended (a wallet reset) must not bring it back, and
+        // a retry must resend the token whose outcome is unknown, not whatever the store holds by then
+        val tokens = config.sessionTokens()
+        val currentAccessToken = tokens.accessToken
 
         if (staleAccessToken != null && !currentAccessToken.isNullOrBlank() && currentAccessToken != staleAccessToken) {
             return@withLock currentAccessToken
         }
 
-        // read once: the retry must resend the token whose outcome is unknown, not whatever the
-        // store holds by then
-        val refreshToken = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN) ?: ""
+        val refreshToken = tokens.refreshToken ?: ""
 
         try {
             withContext(NonCancellable) {
@@ -119,7 +120,10 @@ class TokenAuthenticator(
                 val accessToken = tokenResponse?.accessToken?.takeIf { it.isNotBlank() }
                     ?: return@withContext null
 
-                config.saveTokenState(accessToken, tokenResponse.refreshToken)
+                if (!config.saveTokenState(accessToken, tokenResponse.refreshToken, ofSession = tokens.session)) {
+                    log.info("the session ended during its token refresh: tokens dropped")
+                    return@withContext null
+                }
                 accessToken
             }
         } catch (e: Exception) {
@@ -128,7 +132,7 @@ class TokenAuthenticator(
             // passthrough surfaces as an HttpException; any other failure is treated as
             // transient and the tokens are kept so the user stays signed in.
             if (e.isRefreshTokenRejected()) {
-                config.clearTokenState()
+                config.clearTokenState(ofSession = tokens.session)
             }
             null
         }

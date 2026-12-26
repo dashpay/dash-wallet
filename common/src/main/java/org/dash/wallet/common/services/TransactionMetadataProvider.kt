@@ -85,7 +85,20 @@ interface TransactionMetadataProvider {
      * category is filled from address metadata. Null when no row can be made.
      */
     suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata?
+    /**
+     * [getTransactionMetadata] for saving to Dash Platform. A gift card refund's Transfer In is left out unless
+     * the user chose it: it would come back as the user's choice, and stay if the provider later names another
+     * refund. An address mark's category is kept: it does not change, and a restored wallet has no marks.
+     */
+    suspend fun getTransactionMetadataToPublish(txId: TxId): TransactionMetadata?
     fun observeTransactionMetadata(txId: TxId): Flow<TransactionMetadata?>
+
+    /**
+     * The tax category [txId] has until the user chooses one: Transfer In for a gift card refund, else its
+     * address mark's. Null when neither applies, and its direction decides. [getTransactionMetadata] and
+     * [observeTransactionMetadata] already fill it in; this is for a transaction that has no row.
+     */
+    suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory?
 
     /**
      * Mark a transaction as DashSpend gift card expense with an icon.
@@ -125,6 +138,9 @@ interface TransactionMetadataProvider {
 
     /** Every address mark (the address_metadata table): a few rows. */
     suspend fun getAddressMarks(): List<AddressMetadata>
+
+    /** The transactions that refund a gift card order: Transfer In unless the user chose otherwise. */
+    suspend fun getGiftCardRefundTxIds(): Set<TxId> = emptySet()
 
     fun observePresentableMetadata(): Flow<Map<TxId, PresentableTxMetadata>>
     suspend fun getIcon(iconId: TxId): Bitmap?

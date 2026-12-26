@@ -91,8 +91,13 @@ abstract class TransactionExporter(
     /** The wallet's address marks, applied to every exported transaction ([taxCategory]). */
     private var addressMarks = AddressMarks(emptyList())
 
+    /** Gift card refunds, keyed like [metadataMap] ([taxCategory]). */
+    private var refundTxIds = emptySet<String>()
+
     suspend fun initMetadataMap() = withContext(Dispatchers.IO) {
         addressMarks = AddressMarks(transactionMetadataProvider.getAddressMarks())
+        refundTxIds = transactionMetadataProvider.getGiftCardRefundTxIds()
+            .mapTo(HashSet()) { it.toString().lowercase() }
         val list = transactionMetadataProvider.getAllTransactionMetadata()
 
         metadataMap = if (list.isNotEmpty()) {
@@ -142,11 +147,12 @@ abstract class TransactionExporter(
 
     /**
      * @return the tax category of the transaction, using [taxCategories]: the one the user chose,
-     * else an address mark's (also for a transaction with no metadata row, which after the
-     * cutover is most of them), else the default for its direction
+     * else Transfer In for a gift card refund, else an address mark's (also for a transaction with no
+     * metadata row, which after the cutover is most of them), else the default for its direction
      */
     val taxCategory: (TxInfo, TransactionMetadata?) -> String = { tx, metadata ->
         val taxCategory = metadata?.taxCategory
+            ?: TaxCategory.TransferIn.takeIf { tx.txId.lowercase() in refundTxIds }
             ?: addressMarks.markOf(tx)?.taxCategory
             ?: TaxCategory.getDefault(getTransactionValue(tx).isPositive, false)
 

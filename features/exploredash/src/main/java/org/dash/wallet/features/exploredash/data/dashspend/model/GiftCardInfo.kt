@@ -1,6 +1,7 @@
 package org.dash.wallet.features.exploredash.data.dashspend.model
 
 import com.google.zxing.BarcodeFormat
+import org.dash.wallet.common.data.TxId
 
 enum class GiftCardStatus {
     UNPAID,
@@ -42,7 +43,9 @@ data class GiftCardInfo(
     /** Cards of a multi-card order that could not be issued and are refunded, if any. */
     val partialRefundCards: Int? = null,
     /** REFUND_PENDING or REFUNDED for [partialRefundCards]. */
-    val partialRefundStatus: String? = null
+    val partialRefundStatus: String? = null,
+    /** The transaction that refunds [partialRefundCards], once the service has sent it. */
+    val partialRefundTxId: String? = null
 ) {
     override fun toString(): String {
         return "GiftCardInfo(id='$id', merchantName='$merchantName', status=$status, " +
@@ -57,3 +60,11 @@ data class GiftCardInfo(
             "redeemUrlChallenge=${if (redeemUrlChallenge != null) "[REDACTED]" else null})"
     }
 }
+
+/** The refund transaction the service names, of the whole order or some of its cards; null without a usable id. */
+fun GiftCardInfo.namedRefund(): TxId? = listOfNotNull(refundTxId, partialRefundTxId)
+    .map { it.trim() }
+    .firstOrNull { TX_ID.matches(it) }
+    ?.let { TxId.wrap(it.lowercase()) }
+
+private val TX_ID = Regex("[0-9a-fA-F]{64}")

@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.*
 import org.dash.wallet.common.BuildConfig
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.getTransactionHex
 import org.dash.wallet.common.money.TxIds
@@ -55,6 +56,7 @@ import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.CardsRelayOrderLookupError
+import org.dash.wallet.features.exploredash.repository.CardsRelayRefundChecker
 import org.dash.wallet.features.exploredash.repository.CardsRelayRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
@@ -117,7 +119,8 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val piggyCardsRepository: PiggyCardsRepository,
     private val cardsRelayRepository: CardsRelayRepository,
     private val walletData: WalletDataProvider,
-    private val ctxSpendConfig: CTXSpendConfig
+    private val ctxSpendConfig: CTXSpendConfig,
+    private val refundChecker: CardsRelayRefundChecker
 ) : ViewModel() {
     companion object {
         private val log = LoggerFactory.getLogger(GiftCardDetailsViewModel::class.java)
@@ -558,6 +561,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }
 
                 try {
+                    val question = if (isCardsRelay) refundChecker.nextQuestion() else null
                     // CardsRelay can also find an order by the transaction that paid it
                     val giftCards = if (orderId != null) {
                         repository.getGiftCard(orderId)
@@ -566,6 +570,9 @@ class GiftCardDetailsViewModel @Inject constructor(
                     }
                     txNotFoundReads = 0
                     val giftCard = giftCards.firstOrNull()
+                    if (question != null && giftCard != null) {
+                        refundChecker.record(TxId.wrap(txid), giftCard, question)
+                    }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {

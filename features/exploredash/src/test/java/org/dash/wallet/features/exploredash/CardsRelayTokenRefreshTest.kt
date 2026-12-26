@@ -114,6 +114,28 @@ class CardsRelayTokenRefreshTest {
     private suspend fun storedRefreshToken() = config.getSecuredData(CTXSpendConfig.PREFS_KEY_REFRESH_TOKEN)
 
     @Test
+    fun `tokens that arrive after a wallet reset are dropped`() = runTest {
+        val api = ScriptedTokenApi(fresh, duringFirstCall = { config.clearAll() })
+        assertNull(authenticator(api).refreshAccessToken())
+        assertNull(storedRefreshToken())
+        assertNull(config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN))
+    }
+
+    @Test
+    fun `the refresh of an ended session leaves the next sign-in alone`() = runTest {
+        val rejected = HttpException(Response.error<Unit>(401, "".toResponseBody()))
+        for (outcome in listOf(fresh, rejected)) {
+            config.saveTokenState("old-access", "old-refresh")
+            val api = ScriptedTokenApi(outcome, duringFirstCall = {
+                config.clearAll()
+                config.saveTokenState("other-access", "other-refresh")
+            })
+            assertNull(authenticator(api).refreshAccessToken())
+            assertEquals("other-refresh", storedRefreshToken())
+        }
+    }
+
+    @Test
     fun `the retry resends the token of the failed attempt, not a newer one`() = runTest {
         val api = ScriptedTokenApi(
             cardsRelay(503),
@@ -221,6 +243,19 @@ class CardsRelayTokenRefreshTest {
         assertNull(authenticator(api).authenticate(null, unauthorized("old-access")))
         assertFalse(signedIn())
         assertEquals(CardsRelayOrderError.SIGN_IN_AGAIN, CardsRelayOrderError.of(checkout401, isSignedIn = signedIn()))
+    }
+
+    @Test
+    fun `a sign-in and a sign-out start another session, a token refresh does not`() = runTest {
+        val first = config.currentSession()
+        config.saveTokenState("new-access", "new-refresh", ofSession = first)
+        assertEquals(first, config.currentSession())
+
+        config.clearAll()
+        val signedOut = config.currentSession()
+        assertTrue(signedOut != first)
+        config.saveTokenState("other-access", "other-refresh")
+        assertTrue(config.currentSession() != signedOut)
     }
 
     private object PlainTextEncryptionProvider : EncryptionProvider {

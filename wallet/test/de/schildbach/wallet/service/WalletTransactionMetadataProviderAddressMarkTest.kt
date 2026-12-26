@@ -25,8 +25,12 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.TxId
@@ -71,6 +75,9 @@ class WalletTransactionMetadataProviderAddressMarkTest {
         taxCategory = taxCategory
     )
 
+    private val refunds = mutableSetOf<TxId>()
+    private val refundChanges = MutableStateFlow(0)
+
     @Before
     fun setUp() {
         // Only the SDK holds these: the held dashj wallet has neither.
@@ -104,7 +111,13 @@ class WalletTransactionMetadataProviderAddressMarkTest {
             addressMetadataDao = addressDao,
             iconBitmapDao = mockk(relaxed = true),
             walletData = walletData,
-            giftCardDao = mockk(relaxed = true),
+            giftCardDao = mockk(relaxed = true) {
+                coEvery { isRefund(any()) } answers { firstArg<TxId>() in refunds }
+                every { observeIsRefund(any()) } answers {
+                    val txId = firstArg<TxId>()
+                    refundChanges.map { txId in refunds }
+                }
+            },
             transactionRecordsDao = mockk(relaxed = true),
             swapOrderDao = mockk(relaxed = true),
             transactionMetadataChangeCacheDao = mockk(relaxed = true),
@@ -157,5 +170,47 @@ class WalletTransactionMetadataProviderAddressMarkTest {
 
         exported.forEach { assertNull(it.taxCategory) }
         assertEquals(marks.toSet(), provider.getAddressMarks().toSet())
+    }
+
+    @Test
+    fun `an open sheet follows a refund that is recognized and withdrawn`() = runTest {
+        marks.clear()
+        val seen = mutableListOf<TaxCategory?>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            provider.observeTransactionMetadata(withdrawalTxId).collect { seen += it?.taxCategory }
+        }
+        refunds += withdrawalTxId
+        refundChanges.value++
+        refunds -= withdrawalTxId
+        refundChanges.value++
+
+        assertEquals(listOf(null, TaxCategory.TransferIn, null), seen)
+    }
+
+    @Test
+    fun `a gift card refund is Transfer In, unless the user chose otherwise`() = runTest {
+        marks.clear()
+        assertNull(provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
+
+        refunds += withdrawalTxId
+        assertEquals(TaxCategory.TransferIn, provider.observeTransactionMetadata(withdrawalTxId).first()?.taxCategory)
+        assertEquals(TaxCategory.TransferIn, provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
+
+        table[withdrawalTxId] = row(withdrawalTxId, sent = false, taxCategory = TaxCategory.Income)
+        assertEquals(TaxCategory.Income, provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
+    }
+
+    @Test
+    fun `a refund's category is not published as a choice, an address mark's still is`() = runTest {
+        refunds += withdrawalTxId
+        marks.removeAll { it.taxCategory == TaxCategory.TransferIn }
+
+        assertEquals(TaxCategory.TransferIn, provider.getTransactionMetadata(withdrawalTxId)?.taxCategory)
+        assertNull(provider.getTransactionMetadataToPublish(withdrawalTxId)?.taxCategory)
+        assertEquals(TaxCategory.TransferOut, provider.getTransactionMetadataToPublish(depositTxId)?.taxCategory)
+
+        // the user's own choice is published
+        table[withdrawalTxId] = row(withdrawalTxId, sent = false, taxCategory = TaxCategory.TransferIn)
+        assertEquals(TaxCategory.TransferIn, provider.getTransactionMetadataToPublish(withdrawalTxId)?.taxCategory)
     }
 }

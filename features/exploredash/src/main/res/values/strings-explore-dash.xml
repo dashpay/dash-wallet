@@ -226,6 +226,8 @@
     <string name="send_coins_error_msg">Problem sending coins!</string>
     <string name="gift_card_barcode_failed">Failed to load the barcode</string>
     <string name="gift_card_tx_title">Gift card · %s</string>
+    <string name="gift_card_refund_tx_title">Refund · %s</string>
+    <string name="gift_card_refund_tx_title_no_merchant">Gift card refund</string>
     <string name="select_amount">Select amount</string>
     <string name="select_fixed_amount">This merchant sells gift cards at fixed prices</string>
     <string name="purchase_gift_card_max_multiple_error">You can buy up to %s in gift cards per order</string>

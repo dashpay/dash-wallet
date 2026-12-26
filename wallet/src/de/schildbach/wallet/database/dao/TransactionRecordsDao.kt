@@ -23,7 +23,7 @@ import androidx.room.Transaction
 import org.dash.wallet.common.data.TxId
 
 /**
- * Erases every local record of a single transaction. The deletes span three tables, so they live
+ * Erases every local record of a single transaction. The deletes span four tables, so they live
  * on one DAO to run inside a single Room transaction: a partial cleanup would leave rows behind
  * with nothing left to retry them.
  *
@@ -38,6 +38,9 @@ interface TransactionRecordsDao {
     @Query("DELETE FROM gift_cards WHERE txId = :txId")
     suspend fun removeGiftCards(txId: TxId)
 
+    @Query("DELETE FROM gift_card_refunds WHERE paymentTxId = :txId")
+    suspend fun removeGiftCardRefund(txId: TxId)
+
     /** Queued Dash Platform changes; dropping these stops the metadata being published. */
     @Query("DELETE FROM transaction_metadata_cache WHERE txId = :txId")
     suspend fun removeQueuedMetadataChanges(txId: TxId)
@@ -46,7 +49,7 @@ interface TransactionRecordsDao {
     suspend fun removeMetadata(txId: TxId)
 
     /**
-     * Drops the gift cards, the queued platform changes and the metadata together.
+     * Drops the gift cards, their refund record, the queued platform changes and the metadata together.
      * Queued changes go before the metadata so a concurrent publish cannot re-add it.
      *
      * @return how many gift cards were removed
@@ -55,6 +58,7 @@ interface TransactionRecordsDao {
     suspend fun forgetTransaction(txId: TxId): Int {
         val cards = countGiftCards(txId)
         removeGiftCards(txId)
+        removeGiftCardRefund(txId)
         removeQueuedMetadataChanges(txId)
         removeMetadata(txId)
         return cards

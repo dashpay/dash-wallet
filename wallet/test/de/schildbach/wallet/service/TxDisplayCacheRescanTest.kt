@@ -103,6 +103,11 @@ class TxDisplayCacheRescanTest {
     /** Set by a test that stubs its own cutover state before [serviceWithWallet]. */
     private var cutoverStateStubbed = false
     private var service: TxDisplayCacheService? = null
+    private val noRefunds = mockk<GiftCardRefundReconciler> {
+        every { observeRefunds() } returns emptyFlow()
+        coEvery { titleRows(any(), any()) } returns false
+        coEvery { titleRowsLocked(any(), any()) } returns false
+    }
 
     /**
      * A real [TxDisplayCacheService] at [cutover] with every feed but the
@@ -138,7 +143,8 @@ class TxDisplayCacheRescanTest {
             displayCacheRefreshBus = DisplayCacheRefreshBus(),
             dashPayConfig = dashPayConfig,
             cutoverUiDataService = { cutoverUi },
-            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) }
+            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) },
+            giftCardRefunds = noRefunds
         ).also { service = it }
     }
 
@@ -235,7 +241,8 @@ class TxDisplayCacheRescanTest {
             displayCacheRefreshBus = DisplayCacheRefreshBus(),
             dashPayConfig = dashPayConfig,
             cutoverUiDataService = { cutoverUi },
-            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) }
+            l1SyncStatusService = { mockk<L1SyncStatusService>(relaxed = true) },
+            giftCardRefunds = noRefunds
         ).also { service = it }
     }
 
@@ -674,6 +681,7 @@ class TxDisplayCacheRescanTest {
         awaitTrue { cache.transactionsLoaded.value }
         // Rows and memberships in one transaction, through one DAO call.
         coVerify(timeout = 5_000) { displayDao.seedMissing(any(), any()) }
+        coVerify(timeout = 5_000) { noRefunds.titleRowsLocked(any(), any()) }
         coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }
         coVerify(exactly = 0) { groupDao.replaceAll(any()) }
         coVerify(exactly = 0) { groupDao.insertAll(any()) }
@@ -797,6 +805,8 @@ class TxDisplayCacheRescanTest {
         txStream.emit(tx)
         awaitTrue { insertedRows.isNotEmpty() }
         assertEquals(tx.txId.toString(), insertedRows.last().first().rowId)
+        // ...where dashj rendered it without its refund title, which is put back
+        coVerify(timeout = 5_000) { noRefunds.titleRowsLocked(any(), any()) }
         // ...and nothing was ever persisted from the failed emission's window.
         assertTrue(insertedRows.flatten().all { it.rowId == tx.txId.toString() })
         coVerify(exactly = 0) { displayDao.replaceAllWithMemberships(any(), any()) }

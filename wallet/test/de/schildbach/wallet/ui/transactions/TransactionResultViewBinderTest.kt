@@ -25,12 +25,14 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.L1TxUiDirection
 import de.schildbach.wallet.service.platform.sdk.L1TxUiStatus
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
+import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.TransactionResultContentBinding
 import io.mockk.mockk
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
 import org.bitcoinj.core.Transaction
+import org.bitcoinj.core.TransactionConfidence.ConfidenceType
 import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.script.ScriptBuilder
 import org.bitcoinj.wallet.Wallet
@@ -136,5 +138,64 @@ class TransactionResultViewBinderTest {
 
         binder.bindSdkDetail(resolvedDetail())
         assertEquals(giftCardTitle, contentBinding.transactionTitle.text.toString())
+    }
+
+    @Test
+    fun `a refund title survives a rebind, and taking it back restores the plain title`() {
+        val (binder, contentBinding) = newBinder()
+        val title = contentBinding.transactionTitle
+        binder.bindSdkDetail(withheldDetail())
+        val plain = title.text.toString()
+        val plainColor = title.currentTextColor
+
+        binder.setRefundTitle("Refund · Acme")
+        binder.bindSdkDetail(resolvedDetail())
+        assertEquals("Refund · Acme", title.text.toString())
+
+        binder.setRefundTitle(null)
+        assertEquals(plain, title.text.toString())
+        assertEquals(plainColor, title.currentTextColor)
+    }
+
+    @Test
+    fun `a transaction that is no refund keeps its gift-card title`() {
+        val (binder, contentBinding) = newBinder()
+        binder.bindSdkDetail(withheldDetail())
+        binder.setCustomTitle("Gift card")
+        binder.setRefundTitle(null)
+        assertEquals("Gift card", contentBinding.transactionTitle.text.toString())
+    }
+
+    /** A transaction the dashj wallet serves, failed ([ConfidenceType.DEAD]) or not. */
+    private fun dashjTransaction(confidence: ConfidenceType): Transaction {
+        Context.propagate(Context(TestNet3Params.get()))
+        return Transaction(TestNet3Params.get()).also { it.confidence.confidenceType = confidence }
+    }
+
+    @Test
+    fun `a failed transaction keeps its failure title when a refund or gift card title arrives`() {
+        val (binder, contentBinding) = newBinder()
+        val title = contentBinding.transactionTitle
+        binder.bind(dashjTransaction(ConfidenceType.DEAD), null)
+        val failed = title.context.getString(R.string.transaction_failed_details)
+        assertEquals(failed, title.text.toString())
+
+        binder.setRefundTitle("Refund · Acme")
+        assertEquals(failed, title.text.toString())
+        binder.setCustomTitle("Gift card")
+        assertEquals(failed, title.text.toString())
+        binder.setRefundTitle(null)
+        assertEquals(failed, title.text.toString())
+    }
+
+    @Test
+    fun `a title held back by a failure is shown once the transaction no longer fails`() {
+        val (binder, contentBinding) = newBinder()
+        binder.bind(dashjTransaction(ConfidenceType.DEAD), null)
+        binder.setRefundTitle("Refund · Acme")
+
+        binder.bind(dashjTransaction(ConfidenceType.PENDING), null)
+
+        assertEquals("Refund · Acme", contentBinding.transactionTitle.text.toString())
     }
 }

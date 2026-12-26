@@ -91,6 +91,14 @@ data class TransactionRowView(
             R.string.gift_card_tx_title
         }
 
+        /** The title of a payment that refunds a gift card order, by the order's [merchant]. */
+        @StringRes
+        fun refundTitleRes(merchant: String?): Int = if (merchant.isNullOrEmpty()) {
+            R.string.gift_card_refund_tx_title_no_merchant
+        } else {
+            R.string.gift_card_refund_tx_title
+        }
+
         fun fromTransactionWrapper(
             txWrapper: TransactionWrapper,
             bag: TransactionBag,

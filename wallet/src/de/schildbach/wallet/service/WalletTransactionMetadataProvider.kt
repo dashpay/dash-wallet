@@ -835,7 +835,17 @@ class WalletTransactionMetadataProvider @Inject constructor(
         }
     }
 
-    override suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata? {
+    override suspend fun getTransactionMetadata(txId: TxId): TransactionMetadata? =
+        loadOrImportMetadata(txId) { getDefaultTaxCategory(txId) }
+
+    override suspend fun getTransactionMetadataToPublish(txId: TxId): TransactionMetadata? =
+        loadOrImportMetadata(txId) { getAddressMetadata(txId)?.taxCategory }
+
+    /** The row for [txId], imported first when missing, with [defaultTaxCategory] if the user chose none. */
+    private suspend fun loadOrImportMetadata(
+        txId: TxId,
+        defaultTaxCategory: suspend () -> TaxCategory?
+    ): TransactionMetadata? {
         var transactionMetadata = transactionMetadataDao.load(txId)
         if (transactionMetadata == null) {
             insertTransactionMetadata(txId, false)
@@ -843,16 +853,18 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
         transactionMetadata = transactionMetadataDao.load(txId)
         if (transactionMetadata != null && transactionMetadata.taxCategory == null) {
-            transactionMetadata.taxCategory = getDefaultTaxCategory(txId)
+            transactionMetadata.taxCategory = defaultTaxCategory()
         }
         return transactionMetadata
     }
 
     /**
      * The tax category an address mark gives [txId] (a transfer to or from an exchange, a
-     * swap's receive address), or null. See [getAddressMetadata].
+     * swap's receive address), or null. See [getAddressMetadata]. A gift card refund is the
+     * user's own money coming back, so it is a Transfer In.
      */
-    private suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? = getAddressMetadata(txId)?.taxCategory
+    override suspend fun getDefaultTaxCategory(txId: TxId): TaxCategory? =
+        if (giftCardDao.isRefund(txId)) TaxCategory.TransferIn else getAddressMetadata(txId)?.taxCategory
 
     /**
      * The address mark for [txId] ([AddressMarks.markOf]). The addresses come from the SDK
@@ -871,6 +883,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override suspend fun getAddressMarks(): List<AddressMetadata> = addressMetadataDao.loadAll()
+
+    override suspend fun getGiftCardRefundTxIds(): Set<TxId> =
+        giftCardDao.getRefunds().mapTo(HashSet()) { it.refundTxId }
 
     override suspend fun getAllTransactionMetadata(): List<TransactionMetadata> = transactionMetadataDao.load()
     
@@ -960,15 +975,19 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override fun observeTransactionMetadata(txId: TxId): Flow<TransactionMetadata?> {
-        return transactionMetadataDao.observe(txId)
-            .distinctUntilChanged()
-            .map { transactionMetadata ->
-                // if there is no user specified tax category, then look at address_metadata
-                if (transactionMetadata != null && transactionMetadata.taxCategory == null) {
-                    transactionMetadata.taxCategory = getDefaultTaxCategory(txId)
-                }
+        return combine(
+            transactionMetadataDao.observe(txId).distinctUntilChanged(),
+            // a refund can be recognized, or withdrawn, without a change to the metadata
+            giftCardDao.observeIsRefund(txId).distinctUntilChanged()
+        ) { transactionMetadata, _ ->
+            // if there is no user specified tax category, then look at address_metadata
+            if (transactionMetadata != null && transactionMetadata.taxCategory == null) {
+                // a copy: the same instance comes again when only the refund changes
+                transactionMetadata.copy(taxCategory = getDefaultTaxCategory(txId))
+            } else {
                 transactionMetadata
             }
+        }
     }
 
     private fun updateIcon(txId: TxId, iconUrl: String) {
@@ -1060,6 +1079,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         transactionMetadataDao.clear()
         addressMetadataDao.clear()
         iconBitmapDao.clear()
+        giftCardDao.clearRefunds()
     }
 }
 

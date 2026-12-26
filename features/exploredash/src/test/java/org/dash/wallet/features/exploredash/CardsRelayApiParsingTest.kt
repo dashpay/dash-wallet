@@ -395,6 +395,7 @@ class CardsRelayApiParsingTest {
         assertEquals("TEST-6A3A-36D8-F87E", cards.single().cardNumber)
         assertEquals(1, cards.single().partialRefundCards)
         assertEquals("REFUNDED", cards.single().partialRefundStatus)
+        assertEquals("3f2a", cards.single().partialRefundTxId)
     }
 
     @Test

@@ -100,6 +100,7 @@ class GiftCardDetailsAccountRequiredTest {
             mock(),
             cardsRelayRepository,
             mock(),
+            mock(),
             mock()
         ).also { viewModels.add(it) }
     }

@@ -123,7 +123,8 @@ class TxDisplayCacheService @Inject constructor(
     private val cutoverUiDataService: dagger.Lazy<CutoverUiDataService>,
     // Lazy for the same reason: it pulls in the SDK sync graph, and only the
     // post-cutover completeness check reads it.
-    private val l1SyncStatusService: dagger.Lazy<L1SyncStatusService>
+    private val l1SyncStatusService: dagger.Lazy<L1SyncStatusService>,
+    private val giftCardRefunds: GiftCardRefundReconciler
 ) {
 
     companion object {
@@ -454,6 +455,7 @@ class TxDisplayCacheService @Inject constructor(
                 if (!reconcileSafely("swap rows") { reconcileSwapRows() }) metadataRetry.schedule()
                 // Gift-card rows and mixing-group memos the same way, for the same reason.
                 if (!reconcileSafely("gift card rows") { reconcileGiftCardRows() }) metadataRetry.schedule()
+                if (!reconcileSafely("refund rows") { reconcileRefundRows() }) metadataRetry.schedule()
 
                 // Against what the rows were last decorated with, not the previous
                 // emission, plus every row an emission that failed below had started on.
@@ -594,6 +596,7 @@ class TxDisplayCacheService @Inject constructor(
                             result
                         }
                         txDisplayCacheDao.insertAll(entries)
+                        titleRefundsAfterDashjWrite()
                         dashjRebuildWrote = true
                     }
                 }
@@ -732,6 +735,17 @@ class TxDisplayCacheService @Inject constructor(
             .catch { e -> log.error("blockchain state flow error (cache service)", e) }
             .launchIn(serviceScope)
 
+        // An order that names its refund, when its details are opened, writes no display row.
+        serviceScope.launch {
+            giftCardRefunds.observeRefunds()
+                .distinctUntilChanged()
+                .onEachSurviving("gift card refunds") {
+                    if (!reconcileSafely("refund rows") { reconcileRefundRows() }) metadataRetry.schedule()
+                }
+                .catch { e -> log.error("gift card refund flow error", e) }
+                .collect {}
+        }
+
         // Belt-and-suspenders home-list refresh: CutoverUiDataService signals the bus
         // immediately after every display-cache write (fresh SDK receive, direction/amount
         // correction, or a pending→confirmed IS-lock flip). Room's InvalidationTracker is
@@ -749,6 +763,7 @@ class TxDisplayCacheService @Inject constructor(
                 if (!reconcileSafely("swap rows") { reconcileSwapRows() }) metadataRetry.schedule()
                 // Nor of gift cards: a purchase it inserted is a plain send until now.
                 if (!reconcileSafely("gift card rows") { reconcileGiftCardRows() }) metadataRetry.schedule()
+                if (!reconcileSafely("refund rows") { reconcileRefundRows() }) metadataRetry.schedule()
                 // Nor of memos: a mixing group it just created has none.
                 if (!reconcileSafely("group memos") { reconcileGroupMemos(changedTxIds = null) }) {
                     metadataRetry.schedule()
@@ -1212,6 +1227,7 @@ class TxDisplayCacheService @Inject constructor(
                     DashjRebuildMode.SEED_MISSING -> txDisplayCacheDao.seedMissing(allEntries, groupEntries)
                     DashjRebuildMode.NONE -> Unit
                 }
+                if (current != DashjRebuildMode.NONE) titleRefundsAfterDashjWrite()
                 current
             }
             if (written != null) {
@@ -1473,6 +1489,7 @@ class TxDisplayCacheService @Inject constructor(
                     // "Received +change"/no-contact misread for a contact send the SDK already
                     // corrected — merge so contact identity and direction/shape are preserved.
                     txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(displayEntries))
+                    titleRefundsAfterDashjWrite()
                     val afterCount = txDisplayCacheDao.getCount()
                     if (afterCount != beforeCount) {
                         log.info(
@@ -1649,6 +1666,7 @@ class TxDisplayCacheService @Inject constructor(
         displayCacheRefreshBus.rowWrites.withLock {
             if (!dashjMayWriteDisplayRows(cutoverCommittedOrUnknown())) return@withLock
             txDisplayCacheDao.insertAll(mergeAllPreservingSdkStamped(entries))
+            titleRefundsAfterDashjWrite()
         }
     }
 
@@ -1811,6 +1829,30 @@ class TxDisplayCacheService @Inject constructor(
             decorated.joinToString { "${it.rowId.take(8)}→${it.title}" }
         )
     }
+
+    /** Titles the rows of gift card refunds ([GiftCardRefundReconciler]). */
+    private suspend fun reconcileRefundRows() {
+        if (giftCardRefunds.titleRows(::refundRowTitle, receivedRowTitle())) {
+            _currentPagingSource.value?.invalidate()
+        }
+    }
+
+    /**
+     * The same for rows dashj has just written: they are rendered from the transaction, which doesn't know it
+     * is a refund. Call it in the same hold of the row-write lock as the write.
+     */
+    private suspend fun titleRefundsAfterDashjWrite() {
+        val titled = reconcileSafely("refund rows") {
+            giftCardRefunds.titleRowsLocked(::refundRowTitle, receivedRowTitle())
+        }
+        if (!titled) metadataRetry.schedule()
+    }
+
+    private fun refundRowTitle(merchant: String?): String =
+        walletApplication.getString(TransactionRowView.refundTitleRes(merchant), merchant ?: "")
+
+    private fun receivedRowTitle(): String =
+        walletApplication.getString(R.string.transaction_row_status_received)
 
     /**
      * Re-apply the gift-card decoration to every already-cached row whose txid has
