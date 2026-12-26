@@ -15,14 +15,11 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-package de.schildbach.wallet.ui.more.connections
+package de.schildbach.wallet.ui.dashpay
 
 import android.app.Application
 import de.schildbach.wallet.service.platform.IdentityKeyChainBackfillException
-import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.PlatformService
-import de.schildbach.wallet.ui.dashpay.PlatformRepo
-import de.schildbach.wallet.ui.dashpay.testPlatformRepo
+import de.schildbach.wallet.ui.more.connections.AppConnectKeyStateTest
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -77,14 +74,15 @@ import java.util.concurrent.TimeUnit
  * DashConnect key lookups against a REAL dashj identity chain, in the state an identity created
  * by the Kotlin SDK reaches dashj in: its canonical keys (keyId == derivation index on the
  * identity-0 chain) are registered on Platform but none is issued on the chain, so
- * `findKeyFromPubKey` finds nothing until [AppConnectSession.readSigningIdentity] backfills them.
+ * `findKeyFromPubKey` finds nothing until [PlatformRepo.requireIdentityChainKeys] backfills them. DashPay's
+ * key registration still signs through dashj and needs it; DashConnect no longer does (it signs on the SDK).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(
     application = Application::class, sdk = [29], manifest = Config.NONE,
     shadows = [AppConnectKeyStateTest.ShadowSdkEnums::class]
 )
-class AppConnectSigningKeyTest {
+class IdentityChainBackfillTest {
     private val params = TestNet3Params.get()
     private val time = 1_790_000_000_000L
     private val identityId = Identifier.from(ByteArray(32) { 7 })
@@ -127,45 +125,25 @@ class AppConnectSigningKeyTest {
         return walletRepo
     }
 
-    private fun session(identity: Identity, walletRepo: PlatformRepo = platformRepo()): AppConnectSession {
-        val service = mockk<PlatformService>(relaxed = true)
-        every { service.platform.client.getIdentity(any(), true) } returns identity
-        val identities = mockk<IdentityRepository>(relaxed = true)
-        every { identities.blockchainIdentity?.uniqueIdentifier } returns identityId
-        return AppConnectSession(service, walletRepo, identities, mockk(relaxed = true))
-    }
-
-    @Test fun `SDK-created identity keys are unusable until the signing read issues them`() {
+    @Test fun `SDK-created identity keys are unusable until the backfill issues them`() {
         val identity = sdkIdentity(walletAuth)
-        val session = session(identity)
         // The post-SDK-creation state: registered on Platform, unknown to the dashj chain. A new
-        // chain holds only its index-0 and index-1 keys, so MASTER (keyId 0) and the SDK's
-        // CRITICAL key (keyId 1) happen to resolve already; HIGH (2) and TRANSFER (3) do not.
-        assertThrows(IllegalStateException::class.java) { session.signingKey(identity, SecurityLevel.HIGH, time) }
+        // chain holds only its index-0 and index-1 keys; HIGH (2) and TRANSFER (3) do not resolve.
         (2..3).forEach { keyId -> assertNull(chain.findKeyFromPubKey(identity.publicKeys[keyId].data)) }
 
-        assertSame(identity, session.readSigningIdentity(null))
+        assertEquals(2, platformRepo().requireIdentityChainKeys(identity, null))
 
-        assertEquals(0, session.signingKey(identity, SecurityLevel.MASTER, time).id)
-        assertEquals(1, session.signingKey(identity, SecurityLevel.CRITICAL, time).id)
-        assertEquals(2, session.signingKey(identity, SecurityLevel.HIGH, time).id)
-        // the token-purchase signer and WalletSignerCallback resolve the private key the same way
         identity.publicKeys.forEach { assertNotNull(chain.findKeyFromPubKey(it.data)) }
     }
 
-    @Test fun `keys from another seed stay unissued and every lookup still fails closed`() {
+    @Test fun `keys from another seed stay unissued`() {
         val foreignAuth = AuthenticationGroupExtension(params).apply {
             addKeyChains(params, seed(2), EnumSet.of(AuthenticationKeyChain.KeyChainType.BLOCKCHAIN_IDENTITY))
         }
         val identity = sdkIdentity(foreignAuth)
-        val session = session(identity)
 
-        session.readSigningIdentity(null)
+        platformRepo().requireIdentityChainKeys(identity, null)
 
-        listOf(SecurityLevel.MASTER, SecurityLevel.CRITICAL, SecurityLevel.HIGH).forEach { level ->
-            val error = assertThrows(IllegalStateException::class.java) { session.signingKey(identity, level, time) }
-            assertTrue(error.message!!.contains("Wallet-controlled unbound"))
-        }
         identity.publicKeys.forEach { assertNull(chain.findKeyFromPubKey(it.data)) }
     }
 
@@ -175,23 +153,18 @@ class AppConnectSigningKeyTest {
         val appKey = IdentityPublicKey(4, KeyType.ECDSA_HASH160, Purpose.AUTHENTICATION, SecurityLevel.CRITICAL,
             null, ByteArray(20) { 9 }, false)
         val identity = sdkIdentity(walletAuth, listOf(appKey))
-        val session = session(identity)
 
-        session.readSigningIdentity(null)
+        platformRepo().requireIdentityChainKeys(identity, null)
 
-        assertEquals(1, session.signingKey(identity, SecurityLevel.CRITICAL, time).id)
         assertNull(chain.findKeyFromPubKey(chainPublicKey(walletAuth, 4)))
     }
 
-    @Test fun `a backfill that cannot complete fails the signing read before any signing`() {
+    @Test fun `a backfill that cannot complete fails`() {
         val identity = sdkIdentity(walletAuth)
-        // no authentication extension: nothing can be issued, so signing would later find no key
-        val session = session(identity, platformRepo(auth = null))
-
-        val error = assertThrows(IllegalStateException::class.java) { session.readSigningIdentity(null) }
-
-        assertEquals("Unable to read this wallet's identity keys. Try again.", error.message)
-        assertTrue(error.cause is IdentityKeyChainBackfillException)
+        // no authentication extension: nothing can be issued
+        assertThrows(IdentityKeyChainBackfillException::class.java) {
+            platformRepo(auth = null).requireIdentityChainKeys(identity, null)
+        }
     }
 
     @Test fun `strict backfill fails on an encrypted wallet without its key, lenient returns 0`() {
@@ -286,7 +259,6 @@ class AppConnectSigningKeyTest {
 
         assertUnwrappedCancellation(cancellation) { walletRepo.requireIdentityChainKeys(identity, null) }
         assertUnwrappedCancellation(cancellation) { walletRepo.ensureIdentityChainKeys(identity, null) }
-        assertUnwrappedCancellation(cancellation) { session(identity, walletRepo).readSigningIdentity(null) }
         verify(exactly = 0) { auth.addNewKey(any(), any()) }
     }
 
@@ -301,53 +273,8 @@ class AppConnectSigningKeyTest {
 
         assertUnwrappedCancellation(cancellation) { walletRepo.requireIdentityChainKeys(identity, aesKey) }
         assertUnwrappedCancellation(cancellation) { walletRepo.ensureIdentityChainKeys(identity, aesKey) }
-        assertUnwrappedCancellation(cancellation) { session(identity, walletRepo).readSigningIdentity(aesKey) }
         verify(exactly = 0) { parent.deriveChildKey(any<ChildNumber>()) }
         verify(exactly = 0) { auth.addNewKey(any(), any()) }
-    }
-
-    @Test fun `revoking shared profile keys issues a replacement MASTER key before signing the update`() {
-        // The MASTER key at keyId 0 was replaced by one at keyId 2, an index a new chain has not issued;
-        // keyId 4 is an unlinked DashPay profile key (the DashPay contract id) to revoke.
-        val profileKey = IdentityPublicKey(4, KeyType.ECDSA_HASH160, Purpose.AUTHENTICATION, SecurityLevel.HIGH,
-            SingleContractDocumentType(Identifier.from("Bwr4WHCPz5rFVAD87RqTs3izo4zpzwsEdKPWUT1NS1C7"), "profile"), ByteArray(20) { 4 }, false)
-        val identity = Identity(
-            identityId,
-            listOf(
-                IdentityPublicKey(0, KeyType.ECDSA_SECP256K1, Purpose.AUTHENTICATION, SecurityLevel.MASTER, null,
-                    chainPublicKey(walletAuth, 0), false, disabledAt = 50),
-                key(1, Purpose.AUTHENTICATION, SecurityLevel.CRITICAL, chainPublicKey(walletAuth, 1)),
-                key(2, Purpose.AUTHENTICATION, SecurityLevel.MASTER, chainPublicKey(walletAuth, 2)),
-                key(3, Purpose.TRANSFER, SecurityLevel.CRITICAL, chainPublicKey(walletAuth, 3)),
-                profileKey
-            ),
-            1_000_000L, 1, 1
-        )
-        assertNull(chain.findKeyFromPubKey(identity.publicKeys[2].data))
-        val walletRepo = platformRepo()
-        val wallet = checkNotNull(walletRepo.walletApplication.wallet)
-        every { wallet.getKeyChainExtension(AuthenticationGroupExtension.EXTENSION_ID) } returns walletAuth
-        val service = mockk<PlatformService>(relaxed = true)
-        every { service.platform.client.getIdentity(any(), true) } returns identity
-        val identities = mockk<IdentityRepository>(relaxed = true)
-        every { identities.blockchainIdentity?.uniqueIdentifier } returns identityId
-        val config = mockk<DashConnectConfig>(relaxed = true)
-        coEvery { config.getGrants() } returns emptyList()
-        val session = AppConnectSession(service, walletRepo, identities, config)
-
-        // The update is authorized once more right before the native submission, i.e. only after its
-        // MASTER key resolved; stop there, since the native SDK is not loaded in unit tests.
-        var checks = 0
-        val reached = "reached the identity update submission"
-        val authorization = ConnectionAuthorization { if (++checks > 1) error(reached) else true }
-        val error = assertThrows(IllegalStateException::class.java) {
-            runBlocking(authorization) { session.revokeSharedProfileKeys(listOf(4), session.scope()) }
-        }
-
-        // compared by message: coroutines may rethrow a copy of the exception
-        assertEquals(reached, error.message)
-        assertEquals(2, checks)
-        assertEquals(2, session.signingKey(identity, SecurityLevel.MASTER, time).id)
     }
 
     @Test(timeout = 60_000)
@@ -464,9 +391,8 @@ class AppConnectSigningKeyTest {
         (2..3).forEach { assertNull(chainBefore.findKeyFromPubKey(identity.publicKeys[it].data)) }
         val keysBefore = chainBefore.numKeys()
 
-        // the signing read: decrypt the parent, derive 2 and 3, re-encrypt them and import them
-        val session = session(identity, platformRepo(wallet, auth))
-        assertSame(identity, session.readSigningIdentity(aesKey))
+        // the backfill: decrypt the parent, derive 2 and 3, re-encrypt them and import them
+        assertEquals(2, platformRepo(wallet, auth).requireIdentityChainKeys(identity, aesKey))
         assertEquals(keysBefore + 2, auth.identityKeyChain.numKeys())
         (0..3).forEach { assertEncryptedSigningKey(auth, identity.publicKeys[it], it) }
 
@@ -478,12 +404,8 @@ class AppConnectSigningKeyTest {
         assertEquals(keysBefore + 2, reloadedAuth.identityKeyChain.numKeys())
         (0..3).forEach { assertEncryptedSigningKey(reloadedAuth, identity.publicKeys[it], it) }
         val reloadedRepo = platformRepo(reloaded, reloadedAuth)
-        val reloadedSession = session(identity, reloadedRepo)
-        assertEquals(2, reloadedSession.signingKey(identity, SecurityLevel.HIGH, time).id)
-        assertEquals(1, reloadedSession.signingKey(identity, SecurityLevel.CRITICAL, time).id)
 
         // retry after the reload: everything resolves, nothing is imported again (strict and lenient)
-        assertSame(identity, reloadedSession.readSigningIdentity(aesKey))
         assertEquals(0, reloadedRepo.requireIdentityChainKeys(identity, aesKey))
         assertEquals(0, reloadedRepo.ensureIdentityChainKeys(identity, aesKey))
         // and a fully issued encrypted chain needs no key at all

@@ -266,9 +266,8 @@ class IdentityRepositorySdkReadsTest {
     }
 
     /**
-     * Devnet: the wallet gives the SDK no devnet quorum URL (nor a devnet name), so `Sdk.create`
-     * fails at bootstrap: rs-sdk-ffi cannot build the trusted context provider and returns an
-     * `InternalError`.
+     * Even with a configured devnet endpoint, native SDK bootstrap can reject the
+     * provider. Exercise how callers handle that SDK error.
      * Every read fails closed through the SDK and never reaches the legacy client.
      */
     @Test
@@ -355,7 +354,18 @@ class IdentityRepositorySdkReadsTest {
     }
 
     @Test
+    fun missingDevnetKeyCannotBypassDiscoveryOnResume() {
+        every { wallet.params } returns org.bitcoinj.params.OuzoDevNetParams.get()
+        every { platformRepo.getBlockchainIdentityKey(0, encryptionKey) } returns null
+        assertThrows(IdentityDiscoveryKeyUnavailableException::class.java) {
+            runBlocking { repository().getIdentityFromPublicKeyId() }
+        }
+        coVerify(exactly = 0) { source.identityJsonByPublicKeyHash(any()) }
+    }
+
+    @Test
     fun noFirstIdentityKeyIsNullWithoutAnyQuery() = runBlocking {
+        every { wallet.params } returns org.bitcoinj.params.MainNetParams.get()
         every { platformRepo.getBlockchainIdentityKey(0, encryptionKey) } returns null
         assertNull(repository().getIdentityFromPublicKeyId())
 

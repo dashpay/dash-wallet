@@ -17,43 +17,50 @@
 
 package de.schildbach.wallet.ui.main
 
-import android.app.Application
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
 /**
  * A restored MainActivity drops its intent's navigation request only when that request was
- * already navigated to: saved state alone does not prove it.
+ * already navigated to: saved state alone does not prove it. A request still to be navigated to
+ * is saved ([RequestedDestination]) and decided by [destinationToOpen].
  */
-@RunWith(RobolectricTestRunner::class)
-@Config(application = Application::class, sdk = [29])
 class LaunchNavigationReplayTest {
 
     @Test
     fun aFreshActivity_navigates() {
-        assertFalse(MainActivity.replaysNavigatedRequest(false, false, false))
+        assertEquals(
+            "payAlice",
+            destinationToOpen("payAlice", hasSavedState = false, deliveredWhileWaiting = false, restoredPending = null)
+        )
     }
 
     @Test
     fun aRestoredActivityWhoseRequestWasNavigated_dropsTheReplay() {
-        assertTrue(MainActivity.replaysNavigatedRequest(true, false, false))
+        assertNull(
+            destinationToOpen("payAlice", hasSavedState = true, deliveredWhileWaiting = false, restoredPending = null)
+        )
     }
 
     @Test
     fun aRestoredActivityWhoseNavigationFailedBeforeTheSave_navigatesNow() {
-        assertFalse(
-            MainActivity.replaysNavigatedRequest(restored = true, deliveredWhileWaiting = false, navigationPendingAtSave = true)
+        assertEquals(
+            "payAlice",
+            destinationToOpen(
+                "payAlice",
+                hasSavedState = true,
+                deliveredWhileWaiting = false,
+                restoredPending = "payAlice"
+            )
         )
     }
 
     @Test
     fun anIntentDeliveredWhileWaitingForTheWallet_isNew() {
-        assertFalse(
-            MainActivity.replaysNavigatedRequest(restored = true, deliveredWhileWaiting = true, navigationPendingAtSave = false)
+        assertEquals(
+            "payBob",
+            destinationToOpen("payBob", hasSavedState = true, deliveredWhileWaiting = true, restoredPending = null)
         )
     }
 }

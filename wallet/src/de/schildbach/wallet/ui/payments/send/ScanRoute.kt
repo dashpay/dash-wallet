@@ -48,6 +48,12 @@ sealed class ScanRoute {
     /** An address of another Dash network. */
     object WrongNetwork : ScanRoute()
 
+    /**
+     * A DashConnect code while DashConnect is off (before the cutover, or a build without it): an
+     * unrecognised QR code, refused before the legacy parser could take an address out of it.
+     */
+    object UnsupportedConnect : ScanRoute()
+
     /** Basic mode: an identity ID, paid through the contact payment flow as Basic mode always did. */
     data class PayToUser(val userId: String) : ScanRoute() {
         override fun toString(): String = "PayToUser(<redacted>)"
@@ -61,7 +67,9 @@ sealed class ScanRoute {
  * payment flow; plain destinations go to the external send flow, a wrong-network address shows
  * that error, and
  * everything else (BIP70/AnyPay requests, a contact's QR, private keys, raw transactions,
- * unrecognised input) keeps the legacy path, which reports its own errors.
+ * unrecognised input) keeps the legacy path, which reports its own errors. A DashConnect code is
+ * recognised whether or not DashConnect is on ([supportsConnect]): while it is off it is
+ * [ScanRoute.UnsupportedConnect], never the legacy path.
  */
 fun scanRoute(
     input: String,
@@ -69,7 +77,7 @@ fun scanRoute(
     network: AddressNetwork,
     supportsConnect: Boolean,
     isDashConnect: (String) -> Boolean
-): ScanRoute = when (
+): ScanRoute = if (!supportsConnect && isDashConnect(input)) ScanRoute.UnsupportedConnect else when (
     val action = AdvancedSendViewModel.scanActionFor(input, network, supportsConnect, isDashConnect, advancedMode)
 ) {
     is AdvancedScanAction.DashConnect -> ScanRoute.DashConnect(action.input)

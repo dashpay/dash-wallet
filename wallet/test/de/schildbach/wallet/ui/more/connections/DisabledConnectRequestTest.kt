@@ -44,13 +44,13 @@ class DisabledConnectRequestTest {
         Dispatchers.resetMain()
     }
 
-    private fun rejectsBeforeInitialization(openedFromUrl: Boolean, purchase: Boolean) {
+    private fun rejectsBeforeInitialization(openedFromUrl: Boolean) {
         // A network still below Platform protocol version 14, on any network or flavour.
         coEvery { repository.isAvailable() } returns false
         val current = ConnectionsViewModel(repository, identities, applicationScope, mockk(relaxed = true))
         model = current
         current.bindWalletUnlockCheck { true }
-        val uri = if (purchase) "dash-st:2?n=d&v=1" else "dash-key:2?n=d&v=2"
+        val uri = "dashpay://connect?v=2&n=d&r=AA"
         repeat(2) {
             current.resetScanOutcome()
             if (openedFromUrl) current.onUrlOpened(uri) else current.onQrScanned(uri)
@@ -58,25 +58,47 @@ class DisabledConnectRequestTest {
             assertTrue(current.uiState.value.featureUnavailable)
             assertFalse(current.uiState.value.isLoading)
             assertNull(current.uiState.value.pendingRequest)
-            assertNull(current.uiState.value.pendingPurchase)
             assertEquals("DashConnect requires Platform protocol version 14",
                 (current.scanOutcome.value as ConnectionsViewModel.ScanOutcome.Error).message)
         }
         verify(exactly = 0) { identities.initializationResult }
         coVerify(exactly = 0) { repository.parseQr(any()) }
         coVerify(exactly = 0) { repository.prepareLogin(any()) }
-        coVerify(exactly = 0) { repository.prepareTokenPurchase(any()) }
     }
 
     @Test fun `network below protocol 14 rejects scanned login before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = false, purchase = false)
+        rejectsBeforeInitialization(openedFromUrl = false)
 
     @Test fun `network below protocol 14 rejects login URL before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = true, purchase = false)
+        rejectsBeforeInitialization(openedFromUrl = true)
 
-    @Test fun `network below protocol 14 rejects scanned purchase before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = false, purchase = true)
+    private fun refusesLegacyCode(uri: String, openedFromUrl: Boolean) {
+        val current = ConnectionsViewModel(repository, identities, applicationScope, mockk(relaxed = true))
+        model = current
+        current.bindWalletUnlockCheck { true }
+        if (openedFromUrl) current.onUrlOpened(uri) else current.onQrScanned(uri)
+        // Refused synchronously: nothing is read, parsed or scheduled first.
+        assertEquals(ConnectionsViewModel.ScanOutcome.LegacyCodeRefused, current.scanOutcome.value)
+        assertFalse(current.uiState.value.isLoading)
+        dispatcher.scheduler.runCurrent()
+        assertNull(current.uiState.value.pendingRequest)
+        coVerify(exactly = 0) { repository.isAvailable() }
+        coVerify(exactly = 0) { repository.parseQr(any()) }
+        coVerify(exactly = 0) { repository.prepareLogin(any()) }
+        coVerify(exactly = 0) { repository.resolveWalletUsername() }
+        verify(exactly = 0) { identities.initializationResult }
+    }
 
-    @Test fun `network below protocol 14 rejects purchase URL before identity initialization`() =
-        rejectsBeforeInitialization(openedFromUrl = true, purchase = true)
+    @Test fun `scanned dash-key code is refused by its scheme alone`() =
+        refusesLegacyCode("dash-key:2fAANHHASdojyjV9?n=t&v=2", openedFromUrl = false)
+
+    @Test fun `opened dash-st link is refused by its scheme alone`() =
+        refusesLegacyCode("dash-st:2?n=m&v=1", openedFromUrl = true)
+
+    @Test fun `legacy schemes are refused in any case and on every network`() {
+        listOf("DASH-KEY:abc?n=m&v=2", "Dash-St:abc?n=t&v=1", "dash-key:", "dash-st:garbage").forEach {
+            refusesLegacyCode(it, openedFromUrl = false)
+            model?.viewModelScope?.cancel()
+        }
+    }
 }

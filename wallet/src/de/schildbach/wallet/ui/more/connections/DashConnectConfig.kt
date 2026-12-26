@@ -96,11 +96,16 @@ open class DashConnectConfig @Inject constructor(
         const val AUDIT_FILE_NAME = "$PREFERENCES_NAME.preferences_pb"
         val CONNECTIONS = stringPreferencesKey("connections")
         private val GRANTS = stringPreferencesKey("app_connect_grants_v2")
+        /**
+         * Receipts of dash-st: token purchases, which the wallet no longer makes (ADR-0080). Left in
+         * place, not cleared: a receipt of an unknown outcome is the user's only local record of it. Read
+         * only by [observeRetainedRecords], so a restore of the same seed still counts them.
+         */
         private val PURCHASES = stringPreferencesKey("dash_st_purchases")
         private val DISMISSED_PROFILE_KEYS = stringPreferencesKey("dismissed_shared_profile_keys")
     }
 
-    // Authorizations and unknown purchase outcomes survive a local wallet reset. Their
+    // Authorizations (and old purchase receipts) survive a local wallet reset. Their
     // network/wallet/identity scope makes them visible only when that same wallet returns.
     override suspend fun onWalletWiped() {
         set(CONNECTIONS, "[]")
@@ -147,37 +152,14 @@ open class DashConnectConfig @Inject constructor(
         }
     }
 
-    suspend fun purchaseWasSubmitted(id: String, canonicalTerms: JSONObject? = null): Boolean {
-        val records = purchaseReceipts()
-        return (0 until records.length()).any {
-            val record = records.getJSONObject(it)
-            record.getString("id") == id || (canonicalTerms != null && !record.optBoolean("canonicalPurchase", false) &&
-                listOf("scope", "ownerId", "contractId", "tokenId", "amount", "maximumCredits").all { field ->
-                    record.getString(field) == canonicalTerms.getString(field)
-                })
-        }
-    }
-
-    suspend fun savePurchase(receipt: JSONObject) {
+    /** Writes a receipt as the removed token purchase did, for tests of the records it leaves behind. */
+    @androidx.annotation.VisibleForTesting
+    internal suspend fun saveLegacyPurchaseReceiptForTest(receipt: JSONObject) {
         configContext.dataStore.edit { preferences ->
             val records = JSONArray(preferences[PURCHASES] ?: "[]")
-            val updated = (0 until records.length()).map { records.getJSONObject(it) }
-                .filter { it.getString("id") != receipt.getString("id") } + receipt
-            preferences[PURCHASES] = JSONArray(updated).toString()
+            preferences[PURCHASES] = records.put(receipt).toString()
         }
     }
-
-    internal suspend fun removeUnsubmittedPurchase(id: String) {
-        configContext.dataStore.edit { preferences ->
-            val records = JSONArray(preferences[PURCHASES] ?: "[]")
-            preferences[PURCHASES] = JSONArray((0 until records.length()).map { records.getJSONObject(it) }
-                .filter { it.getString("id") != id }).toString()
-        }
-    }
-
-    // Unlike ordinary preferences, unreadable debit receipts must never look like an empty store.
-    private suspend fun purchaseReceipts() =
-        JSONArray(configContext.dataStore.data.first()[PURCHASES] ?: "[]")
 
     /** Inserts or replaces the stored connection keyed by [StoredConnection.contractId]. */
     /** Unlinked DashPay profile keys the user chose not to be warned about, as "scope:keyId". */

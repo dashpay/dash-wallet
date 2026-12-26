@@ -42,6 +42,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.main.MainActivity
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
@@ -312,7 +313,7 @@ class ExternalSendFragment : Fragment() {
         val action = AdvancedSendViewModel.scanActionFor(
             input,
             AddressNetwork.fromId(Constants.NETWORK_PARAMETERS.id),
-            Constants.SUPPORTS_CONNECT,
+            ConnectAvailability.isEnabled,
             DashConnectUri::isConnectUri,
             viewModel.uiState.value.advancedMode == true
         )
@@ -381,7 +382,7 @@ class ExternalSendFragment : Fragment() {
                 requireActivity(),
                 Sha256Hash.wrap(txId),
                 false,
-                viewModel.uiState.value.payeeUserData
+                viewModel.uiState.value.resultPayee
             )
         )
         viewModel.onResultAcknowledged()

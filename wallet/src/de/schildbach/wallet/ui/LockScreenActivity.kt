@@ -137,15 +137,15 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     protected var skippedWalletSetup: Boolean = false
         private set
 
+    private val launchWalletLoadWait = LaunchWalletLoadWait()
+
     /**
-     * The intent was delivered while this screen waited for the wallet load
-     * ([LaunchWalletLoadWait.onNewIntent]): a new request, even when the
-     * screen itself was restored, never the launch intent Android redelivers.
+     * This screen's intent was delivered while it waited for the launch's
+     * wallet load ([handlesNewIntents]), after its saved state: new to it
+     * even when that state is restored, so not one it already handled.
      */
     protected var intentDeliveredWhileWaiting: Boolean = false
         private set
-
-    private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     /**
      * Without the lock-screen UI (see [lockScreenUiReady]) nothing is
@@ -154,6 +154,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
      */
     override val lockScreenDisplayed: Boolean
         get() = !lockScreenUiReady || binding.rootViewSwitcher.displayedChild == 0
+
+    override val lockCount: Long
+        get() = autoLogout.lockCount.value
 
     private val _walletLocked = MutableStateFlow(true)
     val walletLocked = _walletLocked.asStateFlow()
@@ -222,6 +225,25 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     }
 
     protected var isLocked: Boolean = false
+
+    /**
+     * Whether auto-logout locks the wallet now: [onStart] shows the lock screen for it, unless
+     * [keepUnlocked]. True from process start until the PIN is entered, after the lock screen's
+     * quick actions (Scan to Send, Receive), and once the auto-logout timeout has passed.
+     */
+    private val isLockedByAutoLogout: Boolean
+        get() = configuration.autoLogoutEnabled &&
+            (autoLogout.keepLockedUntilPinEntered || autoLogout.shouldLogout())
+
+    /**
+     * Whether this screen was reached without an unlocked session: what [onStart] would show the
+     * lock screen for if the screen did not [keepUnlocked] (the lock screen's Scan to Send, or a
+     * launcher shortcut or widget scan after the session timed out). False when the user has
+     * passed the lock screen and the session has not timed out since.
+     */
+    val isWalletLockedNow: Boolean
+        get() = isLockedByAutoLogout || !authenticationManager.getHealth().isHealthy
+
     private val shouldShowBackupReminder
         get() = configuration.remindBackupSeed && configuration.lastBackupSeedReminderMoreThan24hAgo()
     private val lockScreenDeactivatedListeners = arrayListOf<() -> Unit>()
@@ -432,8 +454,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
         autoLogout.setOnLogoutListener(onLogoutListener)
 
-        val showLockScreen = !keepUnlocked && configuration.autoLogoutEnabled &&
-                (autoLogout.keepLockedUntilPinEntered || autoLogout.shouldLogout()) ||
+        val showLockScreen = !keepUnlocked && isLockedByAutoLogout ||
                 !authenticationManager.getHealth().isHealthy
         log.info("show lock screen $showLockScreen = ![keepUnlocked=$keepUnlocked] && autologout=${configuration.autoLogoutEnabled} && (keepUnlockedUntilPenEntered=${autoLogout.keepLockedUntilPinEntered} || shouldLogout=${autoLogout.shouldLogout()}) || isHealthy=${authenticationManager.getHealth().isHealthy}")
         if (showLockScreen) {
@@ -810,6 +831,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     // Called once the lock screen is displayed (lockScreenDisplayed is true): handleWhenResumed
     // reads it when a dialog this dismisses reports no answer, to ask again on unlock.
     private fun handleLockScreenActivated() {
+        // Counted here only: an update of a lock screen that is already up (its fingerprint prompt
+        // was cancelled, say) is no new lock, and must not refuse a PIN being checked elsewhere.
+        autoLogout.countLock()
         markWalletLocked()
         if (this::alertDialog.isInitialized) {
             alertDialog.dismissDialog()

@@ -354,6 +354,14 @@ internal fun ApproveConnectionContent(
                 )
             }
 
+            if (request.administeredGroup) {
+                SystemMessage(
+                    title = stringResource(R.string.dash_connect_group_administered_warning),
+                    style = SystemMessageStyle.Yellow,
+                    icon = { Image(painterResource(R.drawable.ic_connect_warning), contentDescription = null) }
+                )
+            }
+
             if (request.requiresGroupReapproval) {
                 Text(
                     stringResource(R.string.dash_connect_group_scope_changed),

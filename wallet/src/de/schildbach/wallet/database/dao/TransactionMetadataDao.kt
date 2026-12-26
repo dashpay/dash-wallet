@@ -23,6 +23,8 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.PresentableTxMetadata
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
 
 /**
  * @author Eric Britten
@@ -78,6 +80,37 @@ interface TransactionMetadataDao {
 
     @Query("UPDATE transaction_metadata SET taxCategory = :taxCategory WHERE txid = :txId")
     suspend fun updateTaxCategory(txId: TxId, taxCategory: TaxCategory)
+
+    /**
+     * Merges the fields a platform metadata document supplies into the row for [txId], in one
+     * statement and never its value: a null (or empty [memo], zero [timestamp]) keeps the
+     * stored field. A whole-row update of a row read earlier would put back a value and type
+     * corrected since.
+     */
+    @Query(
+        "UPDATE transaction_metadata SET " +
+            "type = COALESCE(:type, type), " +
+            "taxCategory = COALESCE(:taxCategory, taxCategory), " +
+            "currencyCode = COALESCE(:currencyCode, currencyCode), " +
+            "rate = COALESCE(:rate, rate), " +
+            "memo = CASE WHEN :memo = '' THEN memo ELSE :memo END, " +
+            "service = COALESCE(:service, service), " +
+            "timestamp = CASE WHEN :timestamp = 0 THEN timestamp ELSE :timestamp END " +
+            "WHERE txid = :txId"
+    )
+    suspend fun mergePlatformFields(
+        txId: TxId,
+        type: TransactionCategory?,
+        taxCategory: TaxCategory?,
+        currencyCode: String?,
+        rate: String?,
+        memo: String,
+        service: String?,
+        timestamp: Long
+    )
+
+    @Query("UPDATE transaction_metadata SET value = :value, type = :type WHERE txid = :txId")
+    suspend fun updateValueAndType(txId: TxId, value: Coin, type: TransactionCategory)
 
     @Query("UPDATE transaction_metadata SET timestamp = :timestamp WHERE txid = :txId")
     suspend fun updateSentTime(txId: TxId, timestamp: Long)

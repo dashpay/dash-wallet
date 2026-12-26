@@ -35,6 +35,7 @@ import de.schildbach.wallet.ui.dashpay.ContactsScreenMode
 import de.schildbach.wallet.ui.dashpay.DashPayViewModel
 import de.schildbach.wallet.ui.dashpay.FrequentContactsAdapter
 import de.schildbach.wallet.ui.dashpay.OnContactItemClickListener
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet.ui.payments.PaymentsFragment.Companion.ARG_SOURCE
 import org.dash.wallet.common.payments.parsers.AddressNetwork
@@ -161,7 +162,7 @@ class PaymentsPayFragment : Fragment(R.layout.fragment_payments_pay), OnContactI
     }
 
     private fun handleString(input: String) {
-        if (Constants.SUPPORTS_CONNECT && DashConnectUri.isConnectUri(input)) {
+        if (ConnectAvailability.isEnabled && DashConnectUri.isConnectUri(input)) {
             // DashConnect QR, handled by the Connections screen. Where the feature is off
             // these URIs fall through to the normal unrecognised-QR error rather than opening a
             // screen that only reports the feature is unavailable.

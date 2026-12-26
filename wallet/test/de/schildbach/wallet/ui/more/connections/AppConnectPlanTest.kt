@@ -12,9 +12,8 @@ class AppConnectPlanTest {
     private fun plan() = AppConnectPlan("request", "scope", "identity", listOf(
         AuthBinding(2, 1, ByteArray(32), BigInteger("500000000000"), time + 365 * day),
         AuthBinding(1, 2, ByteArray(32), BigInteger("1000000000"), time + 7 * day, "profile")
-    ), "Consent", blockTime = time, groupScopes = org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32)).let { id ->
-        mapOf(id.toString() to org.dashj.platform.dpp.contract.VerifiedContractGroup(id, id, emptySet(), null, null,
-            emptySet(), emptySet(), emptySet()))
+    ), "Consent", blockTime = time, groupScopes = ByteArray(32).let { id ->
+        mapOf(org.bitcoinj.core.Base58.encode(id) to ConnectGroup(id, id, emptyList()))
     })
 
     private val dashPay = org.bitcoinj.core.Base58.decode("Bwr4WHCPz5rFVAD87RqTs3izo4zpzwsEdKPWUT1NS1C7")
@@ -99,9 +98,7 @@ class AppConnectPlanTest {
     @Test fun `consent accepts any preset and checks only the wallet maximums`() {
         val requested = plan().grants.map { it.copy(totalBudget = null) }
         val original = plan().copy(grants = requested, proposedGrants = requested)
-        val uri = com.google.gson.JsonParser.parseReader(javaClass.getResourceAsStream("/app-connect-vectors.json")!!.reader())
-            .asJsonObject.getAsJsonObject("request")["uri"].asString
-        val decoded = de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri.parseKeyRequest(uri)
+        val decoded = ConnectVectors.request()
         val request = decoded.copy(appConnect = decoded.appConnect!!.copy(auth = requested))
         for (budget in AppConnectPresets.budgets) for (days in AppConnectPresets.lifetimeDays) {
             val chosen = original.withLimits(budget, time + days * day)

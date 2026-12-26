@@ -61,6 +61,7 @@ import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.InsufficientMoneyException
+import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 import org.bitcoinj.evolution.AssetLockTransaction
 import org.bitcoinj.script.Script
@@ -158,7 +159,8 @@ class SendCoinsViewModel @Inject constructor(
         abstract val autoAcceptContactRequest: Boolean
 
         data class Sent(
-            val transaction: Transaction,
+            /** The sent transaction's id: after the cutover there is no dashj transaction. */
+            val txId: Sha256Hash,
             override val autoAcceptContactRequest: Boolean
         ) : SendOutcome()
 
@@ -420,6 +422,9 @@ class SendCoinsViewModel @Inject constructor(
     /** The last value posted to [dryRunSuccessful]; guarded by [dryRunLock]. */
     private var dryRunPostedSuccess = false
 
+    /** [isCurrentPaymentUnaffordable] when [dryRunSuccessful] was last posted; guarded by [dryRunLock]. */
+    private var dryRunPostedShortfall = false
+
     /** The request of [currentDryRun], if any. */
     val dryrunSendRequest: SendRequest?
         get() = currentDryRun()?.request
@@ -435,6 +440,13 @@ class SendCoinsViewModel @Inject constructor(
      */
     val isInsufficientFunds: Boolean
         get() = dryRunException is InsufficientMoneyException
+
+    /**
+     * Whether the dry run of the payment the screen shows now (its payee and [currentAmount],
+     * as [currentDryRun]) failed for lack of funds; false while it is not checked yet.
+     */
+    val isCurrentPaymentUnaffordable: Boolean
+        get() = currentOutcome()?.exception is InsufficientMoneyException
 
     private val _dryRunSuccessful = MutableLiveData(false)
     val dryRunSuccessful: LiveData<Boolean>
@@ -731,7 +743,7 @@ class SendCoinsViewModel @Inject constructor(
         editedAmount: Coin,
         exchangeRate: ExchangeRate?,
         confirmed: DryRunResult? = null
-    ): Transaction {
+    ): Sha256Hash {
         if (paymentOutcomeUnknown.value) {
             throw SendRefusedException("an earlier send's outcome is unknown; nothing was sent")
         }
@@ -770,7 +782,7 @@ class SendCoinsViewModel @Inject constructor(
         exchangeRate: ExchangeRate?,
         submitted: AtomicBoolean,
         confirmed: DryRunResult?
-    ): Transaction = withContext(Dispatchers.IO) {
+    ): Sha256Hash = withContext(Dispatchers.IO) {
         Context.propagate(wallet.context)
         _state.postValue(State.SENDING)
         // One consistent snapshot of what was resolved: its intent and its
@@ -783,7 +795,7 @@ class SendCoinsViewModel @Inject constructor(
 
         // The contact payment this send pays, once known (inside the try).
         var contactPayment: ContactPaymentAddress? = null
-        val transaction = try {
+        val txId = try {
             // A resolution is pending (or failed): the UI cannot confirm
             // (isPayeePlausible), and nothing is sent.
             if (resolved == null) {
@@ -950,13 +962,14 @@ class SendCoinsViewModel @Inject constructor(
         }
 
         _state.postValue(State.SENT)
-        transaction
+        txId
     }
 
 
-    fun allowBiometric(): Boolean {
+    /** Whether biometrics may authorize [amount]: by default what the screen shows now. */
+    fun allowBiometric(amount: Coin = currentAmount): Boolean {
         val thresholdAmount = Coin.parseCoin(configuration.biometricLimit.toString())
-        return currentAmount.isLessThan(thresholdAmount)
+        return amount.isLessThan(thresholdAmount)
     }
 
     suspend fun getPendingBalance(): Coin = withContext(Dispatchers.IO) {
@@ -1145,11 +1158,15 @@ class SendCoinsViewModel @Inject constructor(
 
     /**
      * Tells the screen (via [dryRunSuccessful]) that it cannot continue when
-     * the dry run it last saw succeed is no longer for the current payment;
-     * the screen re-reads [currentDryRun].
+     * the dry run it last saw succeed is no longer for the current payment,
+     * or that the shortfall it last saw ([isCurrentPaymentUnaffordable]) no
+     * longer is: a shortfall hidden behind the PIN leaves Send enabled, so the
+     * screen must re-read the gate when it stops being the current payment's.
      */
     private fun invalidateDryRunForUi() = synchronized(dryRunLock) {
-        if (dryRunPostedSuccess && currentDryRun() == null) {
+        if ((dryRunPostedSuccess && currentDryRun() == null) ||
+            (dryRunPostedShortfall && !isCurrentPaymentUnaffordable)
+        ) {
             postDryRunSuccessful(false)
         }
     }
@@ -1165,6 +1182,9 @@ class SendCoinsViewModel @Inject constructor(
     private fun revalidateDryRunForUi() = synchronized(dryRunLock) {
         if (!dryRunPostedSuccess && currentDryRun() != null) {
             postDryRunSuccessful(true)
+        } else if (!dryRunPostedShortfall && isCurrentPaymentUnaffordable) {
+            // Likewise a shortfall: the screen shows it (or, behind the PIN, enables Send).
+            postDryRunSuccessful(false)
         }
     }
 
@@ -1174,6 +1194,7 @@ class SendCoinsViewModel @Inject constructor(
      */
     private fun postDryRunSuccessful(success: Boolean) {
         dryRunPostedSuccess = success
+        dryRunPostedShortfall = isCurrentPaymentUnaffordable
         _dryRunSuccessful.postValue(success)
     }
 
@@ -1271,6 +1292,9 @@ class SendCoinsViewModel @Inject constructor(
             log.info("a send is in progress; its dry run is kept, and checked again on return to input")
             return
         }
+        // The outcome the screen last saw is gone until this one publishes (a re-check after a
+        // balance, engine or sync move): Send must not stay enabled on it meanwhile.
+        invalidateDryRunForUi()
         // The payee this dry run checks — read after clearing: a resolution
         // that publishes later clears again and runs its own dry run.
         val resolved = payee.get()
@@ -1494,19 +1518,32 @@ class SendCoinsViewModel @Inject constructor(
     }
 
     private suspend fun checkIdentity(paymentIntent: PaymentIntent): ResolvedPayee {
-        var isDashUserOrNotMe = identityRepository.hasIdentity()
+        if (!paymentIntent.isIdentityPaymentRequest) {
+            return ResolvedPayee(paymentIntent, contactPayment = null)
+        }
+        // Not hasIdentity, which reads a stored id it cannot read as absent: that would pay the
+        // link's address instead of the contact's. An unreadable one resolves nothing, so
+        // nothing can be sent (the screen says the identity could not be loaded).
+        val hasIdentity = try {
+            identityRepository.hasIdentityPreservingErrors()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error("could not read our identity to resolve the payee", e)
+            throw SendException("could not read our identity to resolve the payee", e)
+        }
+        var isDashUserOrNotMe = hasIdentity
 
         // make sure that this payment intent is not to me
-        if (paymentIntent.isIdentityPaymentRequest &&
-            paymentIntent.payeeUsername != null &&
-            identityRepository.hasIdentity() &&
+        if (paymentIntent.payeeUsername != null &&
+            hasIdentity &&
             identityRepository.hasUsername() &&
             paymentIntent.payeeUsername == identityRepository.getUsername()
         ) {
             isDashUserOrNotMe = false
         }
 
-        if (isDashUserOrNotMe && paymentIntent.isIdentityPaymentRequest) {
+        if (isDashUserOrNotMe) {
             if (paymentIntent.payeeUsername != null) {
                 val searchResult = loadUserDataByUsername(paymentIntent.payeeUsername!!)
 

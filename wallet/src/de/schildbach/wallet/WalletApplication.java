@@ -125,7 +125,6 @@ import de.schildbach.wallet.service.platform.sdk.PaidContactAddressStore;
 import de.schildbach.wallet.transactions.MasternodeObserver;
 import de.schildbach.wallet.transactions.WalletBalanceObserver;
 import de.schildbach.wallet.ui.OnboardingActivityKt;
-import de.schildbach.wallet.ui.buy_sell.LiquidClient;
 import org.dash.wallet.integrations.uphold.api.UpholdClient;
 import org.dash.wallet.integrations.uphold.data.UpholdConstants;
 import de.schildbach.wallet.payments.MaxOutputAmountCoinSelector;
@@ -371,6 +370,9 @@ public class WalletApplication extends MultiDexApplication
     de.schildbach.wallet.service.platform.sdk.WalletSecretWriteFence walletSecretWriteFence;
     @Inject
     CutoverCoordinator cutoverCoordinator;
+    // DashConnect's cutover gate (temporary: goes with the cutover)
+    @Inject
+    de.schildbach.wallet.ui.more.connections.ConnectCutoverGate connectCutoverGate;
     @Inject
     CutoverEvidenceCollector cutoverEvidenceCollector;
     @Inject
@@ -675,6 +677,9 @@ public class WalletApplication extends MultiDexApplication
 
         // resume status polling for any DEX swaps still in flight
         runStartupStage(-1, "SWAP_TRACKING", swapTrackingService::start);
+
+        // DashConnect runs only after the cutover; follow its state (temporary, goes with the cutover)
+        runStartupStage(-1, "CONNECT_CUTOVER_GATE", connectCutoverGate::bind);
 
         // THE LAUNCH-COMPLETE MILESTONE. Everything that can crash-loop the app
         // is behind us, so this launch counts as a SUCCESS right now and the
@@ -1541,6 +1546,7 @@ public class WalletApplication extends MultiDexApplication
             initCoinbase();
             initDashSpend();
             WalletApplicationExt.INSTANCE.clearCachedAddresses(this);
+            WalletApplicationExt.INSTANCE.deleteLiquidPrefs(this);
         });
         log.info("STARTUP finalizeInit: integrations done in {}ms", System.currentTimeMillis() - _t);
     }
@@ -1554,8 +1560,8 @@ public class WalletApplication extends MultiDexApplication
         UpholdConstants.CLIENT_ID = BuildConfig.UPHOLD_CLIENT_ID;
         UpholdConstants.CLIENT_SECRET = BuildConfig.UPHOLD_CLIENT_SECRET;
         UpholdConstants.INSTANCE.initialize(Constants.NETWORK_PARAMETERS.getId().contains("test"));
-        UpholdClient.init(getApplicationContext(), authenticationHash, upholdConfig);
-        LiquidClient.Companion.init(getApplicationContext(), authenticationHash);
+        UpholdClient upholdClient = UpholdClient.init(getApplicationContext(), authenticationHash, upholdConfig);
+        WalletApplicationExt.INSTANCE.warmUpUpholdPrefs(upholdClient);
     }
 
     private void initPlatform() {

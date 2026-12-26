@@ -314,7 +314,7 @@ platform :android do
   #   fastlane qa flavor:_testNet3 keystore:.deploy/dash-wallet.keystore keyalias:android-apps
   #
   # Options: flavor (prod|_testNet3|staging|devnet|all), type, comment,
-  #          testgroup, versioncode, storepass, keypass, keyalias, keystore,
+  #          testgroup, versioncode, versionname, storepass, keypass, keyalias, keystore,
   #          appid, clean, refresh_explore
   desc "Build locally and distribute to Firebase, skipping CI"
   lane :qa do |options|
@@ -330,6 +330,13 @@ platform :android do
 
     type = (options[:type] || "release").to_s
     group = (options[:testgroup] || "qa").to_s
+
+    # wallet/build.gradle names the R8 mapping file after the version name, so a "/" (a branch name)
+    # would fail the build only after R8 has run
+    version_name = options[:versionname]&.to_s
+    if version_name && !version_name.match?(/\A[A-Za-z0-9._+-]+\z/)
+      UI.user_error!("Invalid versionname '#{version_name}': use only letters, digits, '.', '_', '+' and '-'")
+    end
 
     if options[:appid] && flavors.size > 1
       UI.user_error!("appid: cannot be combined with flavor:all — every flavor has its own Firebase app")
@@ -394,8 +401,10 @@ platform :android do
         "BUILD_PROD" => build_prod
       }
       properties["versionCode"] = version_code.to_i if version_code
+      properties["versionName"] = version_name if version_name
 
-      UI.header("Building #{flavor} #{type}#{version_code ? " (versionCode #{version_code})" : ''}")
+      version_label = [version_name, version_code && "versionCode #{version_code}"].compact.join(", ")
+      UI.header("Building #{flavor} #{type}#{version_label.empty? ? '' : " (#{version_label})"}")
       gradle(task: task, properties: properties, print_command: false)
 
       apk = lane_context[SharedValues::GRADLE_APK_OUTPUT_PATH]

@@ -350,7 +350,7 @@ class WalletFragment : Fragment(R.layout.home_content) {
             input,
             advancedMode,
             AddressNetwork.fromId(de.schildbach.wallet.Constants.NETWORK_PARAMETERS.id),
-            de.schildbach.wallet.Constants.SUPPORTS_CONNECT,
+            de.schildbach.wallet.ui.more.connections.ConnectAvailability.isEnabled,
             DashConnectUri::isConnectUri
         )
         when (route) {
@@ -363,6 +363,14 @@ class WalletFragment : Fragment(R.layout.home_content) {
                 getString(R.string.button_dismiss)
             ).show(requireActivity())
             is ScanRoute.PayToUser -> openContactPayment(requireContext(), route.userId, source = "")
+            // The legacy parser's own unrecognised-input error, without the parser.
+            ScanRoute.UnsupportedConnect -> AdaptiveDialog.create(
+                R.drawable.ic_error,
+                getString(R.string.button_scan),
+                getString(R.string.input_parser_cannot_classify, input),
+                getString(R.string.button_close),
+                null
+            ).show(requireActivity())
             ScanRoute.Legacy -> handleString(input, R.string.button_scan, R.string.input_parser_cannot_classify)
         }
     }

@@ -2688,7 +2688,7 @@ internal class DashSdkCutoverUiSource(
     )
 
     /**
-     * Re-emits on every `txos`/`transactions` table invalidation (Room count
+     * Re-emits on every invalidation of the tables the walker reads (Room count
      * flows re-run per invalidation whether or not the value changed — that
      * non-dedup is load-bearing: a context-only UPDATE keeps the count but
      * must still refresh the snapshot for the status/confidence consumers).
@@ -2706,8 +2706,11 @@ internal class DashSdkCutoverUiSource(
             // after the spender's tx row was already drained changes neither of
             // the two tables above, so without this trigger the corrected shape
             // would wait for the 60s reconcile.
-            db.documentDao().countPendingInputs()
-        ) { _, _, _ -> }
+            db.documentDao().countPendingInputs(),
+            // The wallet's own figures can land with no other change (Rust's
+            // backfill at the first load after the upgrade).
+            db.invalidationTracker.createFlow("transaction_accounting")
+        ) { _, _, _, _ -> }
 
     /**
      * Contains-only view over the wallet's TXO outpoint set — one indexed
@@ -2884,11 +2887,11 @@ private fun <T> Flow<T>.sampleLatest(periodMs: Long): Flow<T> =
  *
  * ## Self-authored sends
  *
- * [de.schildbach.wallet.payments.SendCoinsTaskRunner] still commits
- * self-authored SDK sends into the dashj wallet synchronously (rollback
- * coherence). That commit produces the initial "Sending" display row via
- * the dashj pipeline; THIS service flips it to "Sent" when the SDK
- * records the IS-lock — the UI no longer depends on dashj confidence.
+ * Nothing commits a self-authored SDK send into the dashj wallet once the
+ * cutover is committed: the engine's `TransactionDetected` for the send
+ * inserts its "Sending" display row here, and THIS service flips it to
+ * "Sent" when the SDK records the IS-lock — the UI does not depend on
+ * dashj confidence.
  */
 @Singleton
 class CutoverUiDataService internal constructor(
@@ -3817,7 +3820,16 @@ class CutoverUiDataService internal constructor(
      * established — off-main callers only, which every caller of this already is.
      */
     @JvmOverloads
-    fun cutoverOwnershipCommittedBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean {
+    fun cutoverOwnershipCommittedBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean =
+        cutoverOwnershipCommittedOrNullBlocking(timeoutMs) ?: true
+
+    /**
+     * [cutoverOwnershipCommittedBlocking] for a caller that can wait and ask again: null, not
+     * "committed", when the persisted state cannot be read or is not resolved within
+     * [timeoutMs]. BLOCKS likewise; off-main callers only.
+     */
+    @JvmOverloads
+    fun cutoverOwnershipCommittedOrNullBlocking(timeoutMs: Long = OWNERSHIP_WAIT_MS): Boolean? {
         if (_cutoverActive.value) return true
         if (observedCutoverOwnership == true) return true
         return try {
@@ -3826,14 +3838,12 @@ class CutoverUiDataService internal constructor(
             }
             if (resolved == null) {
                 log.warn("cutover ownership unresolved after {}ms; failing closed", timeoutMs)
-                true
-            } else {
-                resolved
             }
+            resolved
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("the persisted cutover state could not be read; failing closed", t)
-            true
+            null
         }
     }
 
@@ -6566,7 +6576,9 @@ class CutoverUiDataService internal constructor(
                         grouped += groupedMeanwhile
                         val ungrouped = mixingRecords.filter { it.txidHex !in groupedMeanwhile }
                         if (ungrouped.isEmpty()) return@withLock emptyList()
-                        val existingGroupRows = txDisplayCacheDao.getEntriesByIds(groupIds).associateBy { it.rowId }
+                        val existingGroupRows = groupIds.chunked(500)
+                            .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
+                            .associateBy { it.rowId }
                         val planned = planMixingGroupUpdates(
                             ungrouped,
                             existingGroupRows,

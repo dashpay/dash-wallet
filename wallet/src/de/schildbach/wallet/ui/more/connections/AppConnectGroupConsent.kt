@@ -2,50 +2,47 @@
 package de.schildbach.wallet.ui.more.connections
 
 import org.bitcoinj.core.Base58
-import org.dashj.platform.dpp.contract.ContractGroupDocumentMember
-import org.dashj.platform.dpp.contract.ContractGroupTokenMember
-import org.dashj.platform.dpp.contract.VerifiedContractGroup
-import org.dashj.platform.dpp.identifier.Identifier
 import org.json.JSONArray
 import org.json.JSONObject
 
-private fun <T> JSONArray.uniqueSet(decode: (Int) -> T): Set<T> {
-    val entries = (0 until length()).map(decode)
-    return entries.toSet().also { check(it.size == entries.size) { "Duplicate stored group members" } }
+private fun JSONArray.uniqueIds(): Set<String> {
+    val entries = (0 until length()).map { index ->
+        getString(index).also { check(Base58.decode(it).size == 32) { "Invalid stored group identifier" } }
+    }
+    return entries.toSet().also { check(it.size == entries.size) { "Duplicate stored group admins" } }
 }
 
-/** Missing legacy metadata requires new consent; malformed metadata is never treated as missing. */
-internal fun readApprovedGroupScopes(record: JSONObject?): Map<String, VerifiedContractGroup>? {
+/**
+ * The scopes of the contract groups a grant was approved for. Missing legacy metadata requires new
+ * consent; malformed metadata is never treated as missing.
+ *
+ * Under the iOS consent model only the owner and the admins are read and compared. A record written
+ * before it also lists the group's members (`contracts`, `documentTypes`, `tokens`); those are no
+ * longer part of the approved scope and are ignored.
+ */
+internal fun readApprovedGroupScopes(record: JSONObject?): Map<String, ConnectGroup>? {
     if (record == null || !record.has("groupScopes")) return null
     val scopes = record.getJSONObject("groupScopes")
     return scopes.keys().asSequence().associateWith { id ->
         val group = scopes.getJSONObject(id)
-        fun ids(field: String): Set<Identifier> = group.getJSONArray(field).let { values ->
-            values.uniqueSet { Identifier.from(values.getString(it)) }
-        }
-        val documents = group.getJSONArray("documentTypes")
-        val tokens = group.getJSONArray("tokens")
-        VerifiedContractGroup(Identifier.from(id), Identifier.from(group.getString("ownerId")), ids("adminIds"),
-            null, null, ids("contracts"), documents.uniqueSet { index ->
-                documents.getJSONObject(index).let {
-                    ContractGroupDocumentMember(Identifier.from(it.getString("contractId")), it.getString("documentType"))
-                }
-            }, tokens.uniqueSet { index ->
-                tokens.getJSONObject(index).let {
-                    val raw = it.get("tokenPosition")
-                    check(raw is Int || raw is Long) { "Invalid stored token position" }
-                    val position = (raw as Number).toLong()
-                    check(position in 0L..65535L) { "Invalid stored token position" }
-                    ContractGroupTokenMember(Identifier.from(it.getString("contractId")), position.toInt())
-                }
-            })
+        val owner = group.getString("ownerId")
+        ConnectGroup(Base58.decode(id), Base58.decode(owner), group.getJSONArray("adminIds").uniqueIds().map { Base58.decode(it) })
+            .also { check(it.id.size == 32 && it.ownerId.size == 32) { "Invalid stored group identifier" } }
     }
 }
 
-internal fun VerifiedContractGroup?.authorizationScope() = this?.copy(name = null, description = null)
+/** What a group grant was approved for: the owner and the admins (sorted), not the members. */
+internal data class GroupAuthorizationScope(val ownerId: String, val adminIds: List<String>)
+
+internal fun ConnectGroup?.authorizationScope(): GroupAuthorizationScope? =
+    this?.let { group -> GroupAuthorizationScope(Base58.encode(group.ownerId), group.adminIds.map { Base58.encode(it) }.sorted()) }
 
 private fun AppConnectPlan.selectedGroups() = selectedAuth.map { grants[it] }.filter { it.kind == 2 }
     .map { Base58.encode(it.id) }.toSet()
+
+/** A selected key is bound to a group whose admins can add contracts without asking (the sheet warns). */
+internal val AppConnectPlan.administeredGroupSelected: Boolean
+    get() = selectedGroups().any { groupScopes[it]?.administered != false }
 
 internal val AppConnectPlan.requiresGroupReapproval: Boolean
     get() = recovering && selectedGroups().any {

@@ -39,7 +39,8 @@ class DashConnectConfigTest {
         every { provider.attachOnWalletWipedListener(capture(listener)) } just Runs
         val config = config(files, provider)
         config.saveGrant(JSONObject().put("id", "same-seed:grant").put("scope", "same-seed").put("app", "app").put("state", "active"))
-        config.savePurchase(JSONObject().put("id", "same-seed:purchase").put("scope", "same-seed").put("status", "outcome-unknown"))
+        // Its own scope, so only the receipt can keep it among the retained scopes.
+        config.saveLegacyPurchaseReceiptForTest(JSONObject().put("id", "receipt-seed:purchase").put("scope", "receipt-seed").put("status", "outcome-unknown"))
         config.upsertConnection(StoredConnection("old", "Old app", "", "approved", 1))
         val ordinary = File(files, "datastore/ordinary.preferences_pb").apply { writeText("settings") }
         val app = spyk(de.schildbach.wallet.WalletApplication())
@@ -50,8 +51,19 @@ class DashConnectConfigTest {
         assertFalse(ordinary.exists())
         assertTrue(File(files, "datastore/${DashConnectConfig.AUDIT_FILE_NAME}").isFile)
         assertEquals("same-seed:grant", config.getGrants().single().getString("id"))
-        assertTrue(config.purchaseWasSubmitted("same-seed:purchase"))
-        assertFalse(config.purchaseWasSubmitted("different-seed:purchase"))
+        // The old purchase receipts are left in place: still counted as this seed's retained records.
+        val retained = config.observeRetainedRecords().first().scopes
+        assertTrue(retained.contains("receipt-seed"))
+        assertTrue(retained.contains("same-seed"))
+        // The receipt itself is intact, not only its scope: same purchase, outcome still unknown.
+        val stored = config.getPreservingErrors(stringPreferencesKey("dash_st_purchases"))
+        assertNotNull("the wipe cleared the purchase receipts", stored)
+        val receipts = org.json.JSONArray(checkNotNull(stored))
+        assertEquals(1, receipts.length())
+        val receipt = receipts.getJSONObject(0)
+        assertEquals("receipt-seed:purchase", receipt.getString("id"))
+        assertEquals("receipt-seed", receipt.getString("scope"))
+        assertEquals("outcome-unknown", receipt.getString("status"))
         assertTrue(config.getConnections().isEmpty())
     }
 
@@ -70,20 +82,20 @@ class DashConnectConfigTest {
 
     @Test fun `restored audit is visible only in its original wallet scope`() = runBlocking {
         val config = config(temporaryFolder.newFolder())
-        val service = mockk<de.schildbach.wallet.service.platform.PlatformService>(relaxed = true)
-        val wallet = mockk<de.schildbach.wallet.ui.dashpay.PlatformRepo>(relaxed = true)
+        val platform = FakeConnectPlatform(identityId = id32(7))
+        val wallet = mockk<de.schildbach.wallet.data.WalletData>(relaxed = true)
         val identities = mockk<de.schildbach.wallet.service.platform.IdentityRepository>(relaxed = true)
         val identity = mockk<org.dashj.platform.dashpay.BlockchainIdentity>(relaxed = true)
-        every { identity.uniqueIdentifier } returns org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 7 })
+        every { identity.uniqueIdString } returns org.bitcoinj.core.Base58.encode(id32(7))
         every { identities.blockchainIdentity } returns identity
         every { identities.blockchainIdentityFlow } returns kotlinx.coroutines.flow.MutableStateFlow(identity)
         var watchingKey = ByteArray(33) { 1 }
-        every { wallet.walletApplication.wallet!!.watchingKey.pubKey } answers { watchingKey }
-        val session = AppConnectSession(service, wallet, identities, config)
+        every { wallet.wallet!!.watchingKey.pubKey } answers { watchingKey }
+        val session = AppConnectSession(platform, { wallet.wallet }, { identities.blockchainIdentity?.uniqueIdString }, config)
         val scope = session.scope()
         config.saveGrant(JSONObject().put("id", "$scope:grant").put("scope", scope).put("app", "app")
             .put("state", "active").put("keys", org.json.JSONArray()))
-        val repository = PlatformDashConnectRepository(service, wallet, identities, config)
+        val repository = PlatformDashConnectRepository(platform, wallet, identities, config)
         assertEquals(listOf("app"), repository.observeConnections().first().map { it.id })
         watchingKey = ByteArray(33) { 2 }
         assertTrue(repository.observeConnections().first().isEmpty())
@@ -106,16 +118,16 @@ class DashConnectConfigTest {
 
     @Test fun `request revocation cannot erase partial history or display a disconnected app`() = runBlocking {
         val config = config(temporaryFolder.newFolder())
-        val service = mockk<de.schildbach.wallet.service.platform.PlatformService>(relaxed = true)
-        val wallet = mockk<de.schildbach.wallet.ui.dashpay.PlatformRepo>(relaxed = true)
+        val platform = FakeConnectPlatform(identityId = id32(7))
+        val wallet = mockk<de.schildbach.wallet.data.WalletData>(relaxed = true)
         val identities = mockk<de.schildbach.wallet.service.platform.IdentityRepository>(relaxed = true)
         val identity = mockk<org.dashj.platform.dashpay.BlockchainIdentity>(relaxed = true)
-        every { identity.uniqueIdentifier } returns org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 7 })
+        every { identity.uniqueIdString } returns org.bitcoinj.core.Base58.encode(id32(7))
         every { identities.blockchainIdentity } returns identity
         every { identities.blockchainIdentityFlow } returns kotlinx.coroutines.flow.MutableStateFlow(identity)
-        every { wallet.walletApplication.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
-        val scope = AppConnectSession(service, wallet, identities, config).scope()
-        val repository = PlatformDashConnectRepository(service, wallet, identities, config)
+        every { wallet.wallet!!.watchingKey.pubKey } returns ByteArray(33) { 1 }
+        val scope = AppConnectSession(platform, { wallet.wallet }, { identities.blockchainIdentity?.uniqueIdString }, config).scope()
+        val repository = PlatformDashConnectRepository(platform, wallet, identities, config)
         val grant = JSONObject().put("id", "$scope:grant").put("scope", scope).put("app", "app")
             .put("state", "active").put("keys", org.json.JSONArray())
         config.saveGrant(settleConfirmedRevocation(grant, listOf(77)))

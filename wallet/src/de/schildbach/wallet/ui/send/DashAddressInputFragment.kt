@@ -23,6 +23,7 @@ import androidx.navigation.fragment.findNavController
 import com.google.common.base.Preconditions
 import org.dash.wallet.common.payments.parsers.AddressNetwork
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import de.schildbach.wallet_test.R
 import org.dash.wallet.common.payments.parsers.DashPaymentParsers
@@ -42,7 +43,7 @@ class DashAddressInputFragment : AddressInputFragment() {
     }
 
     override fun handleSpecialInput(input: String): Boolean {
-        if (Constants.SUPPORTS_CONNECT && DashConnectUri.isConnectUri(input)) {
+        if (ConnectAvailability.isEnabled && DashConnectUri.isConnectUri(input)) {
             // DashConnect QR, handled by the Connections screen. Where the feature is off
             // these URIs fall through to the normal unrecognised-QR error.
             safeNavigate(DashAddressInputFragmentDirections.addressInputToConnections(input))

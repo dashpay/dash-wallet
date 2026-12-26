@@ -21,7 +21,9 @@ import androidx.room.Room
 import de.schildbach.wallet_test.R
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.persistence.DashDatabase
 import org.junit.After
@@ -238,15 +240,15 @@ class SdkTxStoreWalkerTest {
         // First drain establishes the fingerprint (and emits the bounded tail).
         assertTrue(w.drainChanges { })
 
-        // UNCHANGED store: the drain must confirm and skip with the five
+        // UNCHANGED store: the drain must confirm and skip with the seven
         // fingerprint queries — no row queries, no pages, no records.
         queryLog.clear()
         var pages = 0
         val drained = w.drainChanges { pages++ }
         assertFalse(drained)
         assertEquals(0, pages)
-        assertEquals("expected exactly the 5 fingerprint queries", 5, queryLog.size)
-        assertTrue(queryLog.all { it.startsWith("SELECT COUNT(*)") || it.startsWith("SELECT COALESCE(SUM(context)") })
+        assertEquals("expected exactly the 7 fingerprint queries", 7, queryLog.size)
+        assertTrue(queryLog.all { it.startsWith("SELECT COUNT(*)") || it.startsWith("SELECT COALESCE(SUM(") })
     }
 
     // ── incremental drain: new rows + bounded tail, never the table ───
@@ -353,10 +355,10 @@ class SdkTxStoreWalkerTest {
         // Fresh reads — no caching layer to go stale.
         assertEquals(displayHexOf(spender), w.spenderOf(displayHex(3), 0))
         // The spender is wallet-relevant purely through spendingTxid. Its
-        // stored −500 is a per-account slice of the real spend — the #4387
-        // heal recomputes the whole-wallet net from the mirror (it spent the
-        // 1000-duff output and funded nothing back).
-        assertEquals(-1000L, requireNotNull(w.recordFor(displayHexOf(spender))).netAmountDuffs)
+        // payload is empty, so the #4387 heal cannot verify that the mirror
+        // holds its change, and the stored OUTGOING net is served as is (see
+        // reattribution_outgoingWithoutPayloadFacts_missingChangeRow_keepsTheStoredNet).
+        assertEquals(-500L, requireNotNull(w.recordFor(displayHexOf(spender))).netAmountDuffs)
     }
 
     @Test
@@ -434,7 +436,14 @@ class SdkTxStoreWalkerTest {
         vout: Int,
         amount: Long,
         address: String,
-        spendingTxid: ByteArray? = null
+        // Defaults to [address] — every caller but the parity test wants the
+        // pre-existing fixture shape (coreAddressId == address); the parity
+        // test overrides it to exercise the one case the two classifiers
+        // could disagree on (DW-1658 round 2 finding 1).
+        coreAddressId: String? = address,
+        spendingTxid: ByteArray? = null,
+        accountId: Long? = null,
+        owner: ByteArray = walletId
     ): ByteArray {
         val outpoint = ByteArray(36).also {
             it[0] = (outpointSeed and 0xff).toByte()
@@ -445,17 +454,18 @@ class SdkTxStoreWalkerTest {
             "INSERT INTO txos (outpoint, vout, amount, address, scriptPubKey, height, isCoinbase, " +
                 "isConfirmed, isInstantLocked, isLocked, isSpent, createdAt, lastUpdated, walletId, " +
                 "txid, spendingTxid, spendingInputIndex, accountId, coreAddressId) " +
-                "VALUES (?, ?, ?, ?, ?, 0, 0, 1, 0, 0, ?, 0, 0, ?, ?, ?, NULL, NULL, ?)",
+                "VALUES (?, ?, ?, ?, ?, 0, 0, 1, 0, 0, ?, 0, 0, ?, ?, ?, NULL, ?, ?)",
             outpoint,
             vout,
             amount,
             address,
             ByteArray(0),
             if (spendingTxid != null) 1 else 0,
-            walletId,
+            owner,
             txid,
             spendingTxid,
-            address
+            accountId,
+            coreAddressId
         )
         return outpoint
     }
@@ -835,6 +845,101 @@ class SdkTxStoreWalkerTest {
         }
     }
 
+    /**
+     * [isForeignTxo] and [txoIsForeignSql] must classify every row the same
+     * way. [txoIsForeignSql] now expresses [isForeignTxo]'s own precedence
+     * in SQL BY CONSTRUCTION (`accountId` first, else `coreAddressId ?:
+     * address` via `core_addresses`), so the two cannot silently split apart
+     * — see [txoIsForeignSql]'s KDoc. Six row shapes, covering every
+     * combination the two signals can take, including the two the SQL
+     * fragment used to get wrong when it only ever consulted `address`
+     * (DW-1658 round 2 finding 1):
+     * - `accountId`-classified: `accountId` resolves to the external
+     *   account; `address` ALSO does;
+     * - address-classified: `accountId` NULL (the only shape ever observed
+     *   on Android for a DIP-15 friendship send), `address` resolves;
+     * - both: `accountId` and `address` both resolve, to the same account;
+     * - neither: an ordinary owned row, `accountId` points at the wallet's
+     *   own BIP44 account and `address` does not resolve externally;
+     * - `coreAddressId`-diverges-from-address: `accountId` NULL,
+     *   `coreAddressId` resolves externally but the row's OWN `address`
+     *   does not resolve at all — the shape the old address-only SQL
+     *   fragment could never classify as foreign;
+     * - `accountId`-populated-directly: `accountId` itself names the
+     *   external account and `address` does not resolve at all — the shape
+     *   the old SQL fragment, which never looked at `accountId`, could
+     *   never classify as foreign either.
+     */
+    @Test
+    fun isForeignTxo_and_txoIsForeignSql_agreeAcrossAccountIdAndAddressSignals() = runBlocking {
+        insertAccount(bip44Account, 0)
+        insertAccount(extAccount, 13)
+
+        insertCoreAddress("acctid_and_addr", extAccount)
+        insertCoreAddress("addr_only", extAccount)
+        insertCoreAddress("both_signals", extAccount)
+        insertCoreAddress("owned_addr", bip44Account)
+        insertCoreAddress("divergent_core_addr", extAccount)
+
+        for (n in 20..25) {
+            insertTx(txid(n), direction = 0, netAmount = 1_000, payload = ByteArray(0), firstSeen = 1_700_000_000L + n)
+        }
+
+        val rows = listOf(
+            "accountId-classified" to insertTxo(txid(20), 0, 1_000, "acctid_and_addr", accountId = extAccount),
+            "address-classified" to insertTxo(txid(21), 0, 1_000, "addr_only", accountId = null),
+            "both" to insertTxo(txid(22), 0, 1_000, "both_signals", accountId = extAccount),
+            "neither" to insertTxo(txid(23), 0, 1_000, "owned_addr", accountId = bip44Account),
+            "coreAddressId-diverges-from-address" to insertTxo(
+                txid(24), 0, 1_000, "divergent_own_address",
+                coreAddressId = "divergent_core_addr", accountId = null
+            ),
+            "accountId-populated-directly" to insertTxo(
+                txid(25), 0, 1_000, "unregistered_address_for_accountid_row",
+                coreAddressId = null, accountId = extAccount
+            )
+        )
+
+        val (externalAccountIds, externalAddresses) = foreignTxoExclusionSets(db, walletId)
+
+        fun sqlSaysForeign(outpoint: ByteArray): Boolean =
+            db.openHelper.readableDatabase.query(
+                androidx.sqlite.db.SimpleSQLiteQuery(
+                    "SELECT CASE WHEN ${txoIsForeignSql("t")} THEN 1 ELSE 0 END FROM txos t WHERE t.outpoint = ?",
+                    arrayOf<Any?>(outpoint)
+                )
+            ).use { c -> assertTrue(c.moveToFirst()); c.getInt(0) != 0 }
+
+        fun kotlinSaysForeign(outpoint: ByteArray): Boolean =
+            db.openHelper.readableDatabase.query(
+                androidx.sqlite.db.SimpleSQLiteQuery(
+                    "SELECT accountId, coreAddressId, address FROM txos WHERE outpoint = ?",
+                    arrayOf<Any?>(outpoint)
+                )
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                val accountId = if (c.isNull(0)) null else c.getLong(0)
+                val coreAddressId = if (c.isNull(1)) null else c.getString(1)
+                val address = if (c.isNull(2)) null else c.getString(2)
+                isForeignTxo(accountId, coreAddressId, address, externalAccountIds, externalAddresses)
+            }
+
+        for ((label, outpoint) in rows) {
+            val sql = sqlSaysForeign(outpoint)
+            val kotlin = kotlinSaysForeign(outpoint)
+            assertEquals("$label: txoIsForeignSql vs isForeignTxo disagree", sql, kotlin)
+        }
+        // Five external shapes are foreign, the owned one is not — proving
+        // the fixture actually exercises both outcomes, including the two
+        // divergent shapes the old address-only SQL fragment misclassified.
+        assertTrue(sqlSaysForeign(rows[0].second))
+        assertTrue(sqlSaysForeign(rows[1].second))
+        assertTrue(sqlSaysForeign(rows[2].second))
+        assertFalse(sqlSaysForeign(rows[3].second))
+        assertTrue(sqlSaysForeign(rows[4].second))
+        assertTrue(sqlSaysForeign(rows[5].second))
+    }
+
     @Test
     fun reattribution_pointLookup_servesTheCorrectedShape() = runBlocking {
         val ids = seedS22Shape()
@@ -1005,6 +1110,30 @@ class SdkTxStoreWalkerTest {
         assertEquals(listOf(1), reported)
     }
 
+    /**
+     * Seed [count] co-funded receives stored with their gross amount: each
+     * spends a 0.4 coin of ours and pays us 1.0, stored INCOMING +1.0 where
+     * the wallet net is +0.6. The walker repairs the net from the mirror
+     * alone (no payload facts needed) and stores it. Returns their txids.
+     */
+    private fun seedCoFundedReceives(count: Int): List<ByteArray> {
+        insertAccount(bip44Account, 0)
+        return (0 until count).map { i ->
+            val coinAddress = "bip44_cf$i"
+            val payAddress = "bip44_cp$i"
+            insertCoreAddress(coinAddress, bip44Account)
+            insertCoreAddress(payAddress, bip44Account)
+            val coin = txid(80 + 2 * i)
+            insertTx(coin, direction = 0, netAmount = 40_000_000, payload = ByteArray(0), firstSeen = 1_700_000_100L + i)
+            insertTxo(coin, 0, 40_000_000, coinAddress)
+            val coFunded = txid(81 + 2 * i)
+            insertTx(coFunded, direction = 0, netAmount = 100_000_000, payload = ByteArray(0), firstSeen = 1_700_000_200L + i)
+            insertTxo(coFunded, 0, 100_000_000, payAddress)
+            exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", coFunded, coin)
+            coFunded
+        }
+    }
+
     /** A [DashSdkService] whose manager has this test's wallet as its only one. */
     private fun boundSdkService(): DashSdkService {
         val manager = mockk<org.dashfoundation.dashsdk.wallet.PlatformWalletManager> {
@@ -1017,17 +1146,19 @@ class SdkTxStoreWalkerTest {
     fun detailSheetPointLookup_reportsTheStoredNetItRepaired() = runBlocking {
         // The tx-detail sheet reads one record through a walker of its own
         // ([boundWalletRecordOrNull]); that read reattributes, and so writes.
-        val ids = seedS22Shape()
+        // The production walker parses real payloads only, so the repaired
+        // row is one whose correction needs no payload facts.
+        val coFunded = seedCoFundedReceives(1).single()
         val reported = mutableListOf<Int>()
-        val drainBefore = storedShape(ids.drain).second
-        val record = boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(ids.drain)) { reported += it }
-        val drainAfter = storedShape(ids.drain).second
-        assertNotEquals(drainBefore, drainAfter)
-        assertEquals(drainAfter, record?.netAmountDuffs)
+        val before = storedShape(coFunded).second
+        val record = boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(coFunded)) { reported += it }
+        val after = storedShape(coFunded).second
+        assertNotEquals(before, after)
+        assertEquals(after, record?.netAmountDuffs)
         assertEquals(listOf(1), reported)
 
         // Read again: the store is already right, so nothing is reported.
-        boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(ids.drain)) { reported += it }
+        boundWalletRecordOrNull(boundSdkService(), db, displayHexOf(coFunded)) { reported += it }
         assertEquals(listOf(1), reported)
     }
 
@@ -1035,18 +1166,312 @@ class SdkTxStoreWalkerTest {
     fun metadataBatchLookup_reportsTheStoredNetsItRepaired() = runBlocking {
         // The metadata import reads many records in one walker pass
         // ([boundWalletRecordsOrEmpty]); its write-back is reported as one count.
-        val ids = seedS22Shape()
+        val repaired = seedCoFundedReceives(2)
         val reported = mutableListOf<Int>()
-        val hexes = listOf(ids.receive, ids.sweep, ids.drain, ids.faucet).map(::displayHexOf)
-        val before = listOf(ids.sweep, ids.drain).map { storedShape(it).second }
+        val hexes = repaired.map(::displayHexOf)
+        val before = repaired.map { storedShape(it).second }
         val records = boundWalletRecordsOrEmpty(boundSdkService(), db, hexes) { reported += it }
-        val after = listOf(ids.sweep, ids.drain).map { storedShape(it).second }
+        val after = repaired.map { storedShape(it).second }
         assertTrue(before.zip(after).all { (b, a) -> b != a })
-        assertEquals(after, listOf(ids.sweep, ids.drain).map { records[displayHexOf(it)]?.netAmountDuffs })
+        assertEquals(after, repaired.map { records[displayHexOf(it)]?.netAmountDuffs })
         assertEquals(listOf(2), reported)
 
         boundWalletRecordsOrEmpty(boundSdkService(), db, hexes) { reported += it }
         assertEquals(listOf(2), reported)
+    }
+
+    // ── The wallet's own accounting row (platform#7456) ───────────────
+    //
+    // `transactions` holds one amount, direction and fee per txid, written by
+    // whichever wallet came last. The walker starts from this wallet's
+    // `transaction_accounting` row and falls back to the shared columns only
+    // when it has none.
+
+    private val otherWalletId = requireNotNull(walletIdFromHex("22".repeat(32)))
+
+    private fun insertOtherWallet() = exec(
+        "INSERT INTO wallets (walletId, walletGroupId, birthHeight, syncedHeight, lastSynced, " +
+            "isImported, createdAt, lastUpdated) VALUES (?, ?, 0, 0, 0, 0, 0, 0)",
+        otherWalletId,
+        otherWalletId
+    )
+
+    private fun insertAccounting(
+        id: ByteArray,
+        direction: Int,
+        netAmount: Long,
+        fee: Long? = null,
+        owner: ByteArray = walletId
+    ) = exec(
+        "INSERT INTO transaction_accounting (walletId, txid, netAmount, direction, fee, lastUpdated) " +
+            "VALUES (?, ?, ?, ?, ?, 0)",
+        owner, id, netAmount, direction, fee
+    )
+
+    /** Raw (direction, netAmount, fee) of [owner]'s accounting row, or null when it has none. */
+    private fun accountingShape(id: ByteArray, owner: ByteArray = walletId): Triple<Int, Long, Long?>? =
+        db.openHelper.readableDatabase.query(
+            androidx.sqlite.db.SimpleSQLiteQuery(
+                "SELECT direction, netAmount, fee FROM transaction_accounting WHERE txid = ? AND walletId = ?",
+                arrayOf<Any?>(id, owner)
+            )
+        ).use { c ->
+            if (!c.moveToFirst()) return@use null
+            Triple(c.getInt(0), c.getLong(1), if (c.isNull(2)) null else c.getLong(2))
+        }
+
+    /** The three figures [walletFigureSql] picks, as one comparable value. */
+    private fun figures(record: L1TxUiRecord?) = record?.let { Triple(it.direction, it.netAmountDuffs, it.feeDuffs) }
+
+    @Test
+    fun accounting_winsOverADifferingSharedRow_onEveryReadPath() = runBlocking {
+        val w = walker()
+        w.primeWatermarks()
+        // The shared row carries another wallet's side: a send with a fee.
+        val ours = txid(1)
+        insertTx(ours, direction = 1, netAmount = -9_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        exec("UPDATE transactions SET fee = 226 WHERE txid = ?", ours)
+        insertTxo(ours, 0, 5_000, "a", coreAddressId = null)
+        insertAccounting(ours, direction = 0, netAmount = 5_000)
+        // No accounting row yet: the shared row, as before.
+        val unaccounted = txid(2)
+        insertTx(unaccounted, direction = 0, netAmount = 7_000, payload = ByteArray(0), firstSeen = 1_700_000_002)
+        insertTxo(unaccounted, 0, 7_000, "b", coreAddressId = null)
+
+        // The NULL fee is unknown: never the shared 226.
+        val expected = mapOf(
+            displayHexOf(ours) to Triple(L1TxUiDirection.INCOMING, 5_000L, null),
+            displayHexOf(unaccounted) to Triple(L1TxUiDirection.INCOMING, 7_000L, null)
+        )
+        val drained = HashMap<String, L1TxUiRecord>()
+        assertTrue(w.drainChanges { page -> page.forEach { drained[it.txidHex] = it } })
+        assertEquals("incremental", expected, drained.mapValues { figures(it.value) })
+        assertEquals("full walk", expected, walkRecords(w).mapValues { figures(it.value) })
+        assertEquals("by hex", expected, w.recordsByHex(expected.keys).mapValues { figures(it.value) })
+        assertEquals("point", expected, expected.keys.associateWith { figures(w.recordFor(it)) })
+    }
+
+    @Test
+    fun accounting_twoWalletsOnOneTransaction_eachSeeTheirOwnSide() = runBlocking {
+        insertOtherWallet()
+        val funding = txid(1)
+        insertTx(funding, direction = 0, netAmount = 10_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        // This wallet spends its coin to pay the other one; the payee's view was stored last.
+        val payment = txid(2)
+        insertTx(payment, direction = 0, netAmount = 9_774, payload = ByteArray(0), firstSeen = 1_700_000_002)
+        insertTxo(funding, 0, 10_000, "a", coreAddressId = null, spendingTxid = payment)
+        insertTxo(payment, 0, 9_774, "b", coreAddressId = null, owner = otherWalletId)
+        insertAccounting(payment, direction = 1, netAmount = -10_000, fee = 226)
+        insertAccounting(payment, direction = 0, netAmount = 9_774, owner = otherWalletId)
+
+        val hex = displayHexOf(payment)
+        assertEquals(Triple(L1TxUiDirection.OUTGOING, -10_000L, 226L), figures(walker().recordFor(hex)))
+        val theirs = SdkTxStoreWalker(db, otherWalletId, pageThrottleMs = 0L)
+        assertEquals(Triple(L1TxUiDirection.INCOMING, 9_774L, null), figures(theirs.recordFor(hex)))
+    }
+
+    @Test
+    fun accounting_replayedChangeOnlyRow_isCorrectedInPlace_andSilentOnTheNextPass() = runBlocking {
+        val ids = seedS22Shape()
+        insertOtherWallet()
+        // The replayed shapes, now in the wallet's own rows too, beside another wallet's row.
+        insertAccounting(ids.sweep, direction = 0, netAmount = 49_999_774)
+        insertAccounting(ids.drain, direction = 0, netAmount = 49_999_138)
+        insertAccounting(ids.drain, direction = 0, netAmount = 49_999_138, owner = otherWalletId)
+        val sharedBefore = listOf(ids.sweep, ids.drain).map(::storedShape)
+        val nets = mutableListOf<Int>()
+        val txids = mutableListOf<Set<String>>()
+        fun pass() = SdkTxStoreWalker(
+            db = db,
+            walletId = walletId,
+            pageThrottleMs = 0L,
+            onQuery = { queryLog += it },
+            payloadFacts = markerPayloadFacts,
+            onStoredNetsRepaired = { nets += it },
+            onCorrectionsPersisted = { txids += it }
+        )
+
+        val records = walkRecords(pass())
+        assertEquals(
+            Triple(L1TxUiDirection.OUTGOING, -49_999_774L, 636L),
+            figures(records[displayHexOf(ids.drain)])
+        )
+        assertEquals(Triple(2, -226L, 226L), accountingShape(ids.sweep))
+        assertEquals(Triple(1, -49_999_774L, 636L), accountingShape(ids.drain))
+        assertEquals("shared rows untouched", sharedBefore, listOf(ids.sweep, ids.drain).map(::storedShape))
+        assertEquals("another wallet's row", Triple(0, 49_999_138L, null), accountingShape(ids.drain, otherWalletId))
+        assertEquals(listOf(2), nets)
+        assertEquals(listOf(setOf(displayHexOf(ids.sweep), displayHexOf(ids.drain))), txids)
+
+        queryLog.clear()
+        assertEquals(records, walkRecords(pass()))
+        assertTrue("a second pass writes nothing", queryLog.none { it.startsWith("UPDATE") })
+        assertEquals("and reports nothing", 1, nets.size)
+        assertEquals(1, txids.size)
+    }
+
+    @Test
+    fun accounting_recoveredFee_isStoredInTheWalletsRowOnly() = runBlocking {
+        val ids = seedS22Shape()
+        insertOtherWallet()
+        exec("UPDATE transactions SET direction = 1, netAmount = -1, fee = 5 WHERE txid = ?", ids.drain)
+        insertAccounting(ids.drain, direction = 1, netAmount = -49_999_774)
+        insertAccounting(ids.drain, direction = 1, netAmount = -1, owner = otherWalletId)
+
+        val record = walkRecords(walker(payloadFacts = markerPayloadFacts))[displayHexOf(ids.drain)]
+
+        assertEquals(Triple(L1TxUiDirection.OUTGOING, -49_999_774L, 636L), figures(record))
+        assertEquals(Triple(1, -49_999_774L, 636L), accountingShape(ids.drain))
+        assertEquals(Triple(1, -1L, 5L), storedShape(ids.drain))
+        assertNull(accountingShape(ids.drain, otherWalletId)?.third)
+    }
+
+    @Test
+    fun accounting_landingAfterAWalk_isNoticed_andOnlyForThisWallet() = runBlocking {
+        seedWalletTxs(200)
+        insertOtherWallet()
+        val w = walker(tailRows = 8)
+        w.primeWatermarks()
+        assertTrue(w.drainChanges { })
+        assertFalse(w.drainChanges { })
+
+        insertAccounting(txid(0), direction = 0, netAmount = 1_234, owner = otherWalletId)
+        assertFalse("another wallet's row is not a change here", w.drainChanges { })
+
+        // One in the recent tail, one far behind it; `transactions` does not change.
+        insertAccounting(txid(199), direction = 0, netAmount = 1_234)
+        insertAccounting(txid(0), direction = 0, netAmount = 4_321)
+        val drained = HashMap<String, L1TxUiRecord>()
+        assertTrue("accounting arrived", w.drainChanges { page -> page.forEach { drained[it.txidHex] = it } })
+        assertEquals(1_234L, drained[displayHex(199)]?.netAmountDuffs)
+        // The 60s full walk re-reads the older row.
+        assertEquals(4_321L, walkRecords(w)[displayHex(0)]?.netAmountDuffs)
+        assertFalse(w.drainChanges { })
+    }
+
+    private suspend fun upsertAccountingAsSdk(id: ByteArray, netAmount: Long, direction: Int, fee: Long?, at: Long) =
+        db.transactionDao().upsertAccounting(
+            listOf(
+                org.dashfoundation.dashsdk.persistence.entities.TransactionAccountingEntity(
+                    walletId = walletId, txid = id, netAmount = netAmount, direction = direction, fee = fee,
+                    lastUpdated = java.util.Date(at)
+                )
+            )
+        )
+
+    @Test
+    fun accounting_updatedInPlaceByTheSdk_isNoticedAndServed() = runBlocking {
+        seedWalletTxs(3)
+        // Two rows, so that figures which merely swap between them are covered too.
+        upsertAccountingAsSdk(txid(1), netAmount = 1_000, direction = 0, fee = null, at = 1_000)
+        upsertAccountingAsSdk(txid(2), netAmount = 2_000, direction = 0, fee = null, at = 1_000)
+        val w = walker()
+        w.primeWatermarks()
+        assertTrue(w.drainChanges { })
+        assertFalse("unchanged store", w.drainChanges { })
+
+        suspend fun drained(): Map<String, L1TxUiRecord> {
+            val out = HashMap<String, L1TxUiRecord>()
+            assertTrue("the update was missed", w.drainChanges { page -> page.forEach { out[it.txidHex] = it } })
+            assertFalse("one update, one drain", w.drainChanges { })
+            return out
+        }
+
+        upsertAccountingAsSdk(txid(1), netAmount = 2_000, direction = 0, fee = null, at = 2_000)
+        upsertAccountingAsSdk(txid(2), netAmount = 1_000, direction = 0, fee = null, at = 2_000)
+        drained().let {
+            assertEquals(2_000L, it[displayHex(1)]?.netAmountDuffs)
+            assertEquals(1_000L, it[displayHex(2)]?.netAmountDuffs)
+        }
+        // Direction alone, then fee alone.
+        upsertAccountingAsSdk(txid(1), netAmount = 2_000, direction = 1, fee = null, at = 3_000)
+        assertEquals(L1TxUiDirection.OUTGOING, drained()[displayHex(1)]?.direction)
+        upsertAccountingAsSdk(txid(1), netAmount = 2_000, direction = 1, fee = 226, at = 4_000)
+        assertEquals(226L, drained()[displayHex(1)]?.feeDuffs)
+    }
+
+    @Test
+    fun accounting_drainThatPersistsACorrection_settles() = runBlocking {
+        val ids = seedS22Shape()
+        upsertAccountingAsSdk(ids.drain, netAmount = 49_999_138, direction = 0, fee = null, at = 1_000)
+        val w = walker(payloadFacts = markerPayloadFacts)
+        w.primeWatermarks()
+
+        // The SDK writes the wrong shape again: each write costs one drain, which corrects it.
+        for (at in listOf(1_000L, 2_000L)) {
+            upsertAccountingAsSdk(ids.drain, netAmount = 49_999_138, direction = 0, fee = null, at = at)
+            queryLog.clear()
+            assertTrue(w.drainChanges { })
+            assertTrue(queryLog.any { it.startsWith("UPDATE transaction_accounting") })
+            assertEquals(Triple(1, -49_999_774L, 636L), accountingShape(ids.drain))
+            queryLog.clear()
+            assertFalse("our own write is not a change", w.drainChanges { })
+            assertTrue(queryLog.none { it.startsWith("UPDATE") })
+        }
+    }
+
+    @Test
+    fun fingerprint_accountingTail_readsBackwardsByRowid_withoutSorting() {
+        walker().fingerprint()
+        val sql = queryLog.single { "SUM(lastUpdated)" in it }
+        val plan = db.openHelper.readableDatabase.query(
+            androidx.sqlite.db.SimpleSQLiteQuery("EXPLAIN QUERY PLAN $sql", arrayOf<Any?>(walletId))
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getString(c.getColumnIndexOrThrow("detail"))) } }
+        assertTrue("$plan", plan.any { it.startsWith("SCAN") && "transaction_accounting" in it && "INDEX" !in it })
+        assertTrue("$plan", plan.none { "TEMP B-TREE" in it })
+    }
+
+    @Test
+    fun accounting_landingAlone_wakesTheHistoryFeed() = runBlocking {
+        seedWalletTxs(1)
+        val service = mockk<DashSdkService> {
+            io.mockk.coEvery { ensureStarted() } returns Unit
+            every { databaseOrNull() } returns db
+        }
+        val nets = kotlinx.coroutines.channels.Channel<Long>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val feed = launch(kotlinx.coroutines.Dispatchers.IO) {
+            DashSdkCutoverUiSource(service, onStoredNetsRepaired = {})
+                .observeWalletTxRecords(walletIdHex)
+                .collect { page -> nets.send(page.single().netAmountDuffs) }
+        }
+        try {
+            kotlinx.coroutines.withTimeout(20_000) {
+                // The first emission and the first drain.
+                assertEquals(1_000L, nets.receive())
+                assertEquals(1_000L, nets.receive())
+                upsertAccountingAsSdk(txid(0), netAmount = 1_234, direction = 0, fee = null, at = 0)
+                assertEquals(1_234L, nets.receive())
+            }
+        } finally {
+            feed.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun accounting_listAndDetailSheetShowTheSameFigures() = runBlocking {
+        val ids = seedS22Shape()
+        // A correct row, one only the walker corrects, and one with no accounting at all.
+        exec("UPDATE transactions SET direction = 1, netAmount = -1 WHERE txid = ?", ids.faucet)
+        insertAccounting(ids.faucet, direction = 0, netAmount = 100_000_000)
+        insertAccounting(ids.drain, direction = 0, netAmount = 49_999_138)
+        val service = boundSdkService()
+        io.mockk.coEvery { service.ensureStarted() } returns Unit
+        every { service.databaseOrNull() } returns db
+        val noCache = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
+            io.mockk.coEvery { getEntriesByIds(any()) } returns emptyList()
+        }
+        val kinds = mockk<AssetLockKindResolver> { io.mockk.coEvery { kindFor(any()) } returns null }
+        val provider = SdkTxDetailProvider(service, noCache, kinds)
+
+        // The sheet first, so it cannot lean on what the list's walk persisted.
+        for (id in listOf(ids.faucet, ids.drain, ids.receive)) {
+            val hex = displayHexOf(id)
+            val sheet = requireNotNull(provider.load(hex))
+            val listed = requireNotNull(walkRecords(walker())[hex])
+            assertEquals(figures(listed), Triple(sheet.direction, sheet.netAmountDuffs, sheet.feeDuffs))
+        }
+        assertEquals(100_000_000L, provider.load(displayHexOf(ids.faucet))?.netAmountDuffs)
+        assertEquals(-49_999_774L, provider.load(displayHexOf(ids.drain))?.netAmountDuffs)
     }
 
     // ── Incomplete-TXO-mirror guard: no born-wrong durable stamps ─────
@@ -1561,6 +1986,167 @@ class SdkTxStoreWalkerTest {
         assertEquals(L1TxUiDirection.INTERNAL, healed.direction)
         assertEquals(-226L, healed.netAmountDuffs)
         assertEquals(Triple(2, -226L, 226L), storedShape(sweep))
+    }
+
+    @Test
+    fun reattribution_outgoingWithoutPayloadFacts_missingChangeRow_keepsTheStoredNet() = runBlocking {
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_k0", bip44Account)
+        insertCoreAddress("chg_k", bip44Account)
+
+        val receive = txid(67)
+        insertTx(receive, direction = 0, netAmount = 100_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receive, 0, 100_000_000, "bip44_k0")
+
+        // A small external payment (0.05 + 226 fee) funded from a 1.0 coin,
+        // stored correctly by the engine as OUTGOING −0.05000226. Its change
+        // row (0.94999774 to chg_k) has not been mirrored yet, and its
+        // payload does not parse, so the completeness guard cannot run.
+        val send = txid(68)
+        insertTx(send, direction = 1, netAmount = -5_000_226, payload = byteArrayOf(36), firstSeen = 1_700_000_002)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receive)
+
+        queryLog.clear()
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+
+        // The mirror alone says −1.0 (the whole input): neither served nor stored.
+        val served = requireNotNull(byHex[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, served.direction)
+        assertEquals(-5_000_226L, served.netAmountDuffs)
+        assertEquals(Triple(1, -5_000_226L, null), storedShape(send))
+        assertTrue(queryLog.none { it.startsWith("UPDATE transactions SET direction") })
+
+        // Once the change row lands and the payload parses, the stored net
+        // matches the mirror and the fee is recovered.
+        insertTxo(send, 1, 94_999_774, "chg_k")
+        val facts: (ByteArray) -> TxPayloadFacts? = { payload ->
+            if (payload.firstOrNull()?.toInt() == 36) {
+                TxPayloadFacts(
+                    outputsTotalDuffs = 99_999_774,
+                    outputCount = 2,
+                    inputCount = 1,
+                    outputAddresses = listOf("yTheirExternalAddress", "chg_k")
+                )
+            } else {
+                null
+            }
+        }
+        val byHex2 = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = facts).walkAll { page -> page.forEach { byHex2[it.txidHex] = it } }
+        val healed = requireNotNull(byHex2[displayHexOf(send)])
+        assertEquals(-5_000_226L, healed.netAmountDuffs)
+        assertEquals(226L, healed.feeDuffs)
+        assertEquals(Triple(1, -5_000_226L, 226L), storedShape(send))
+    }
+
+    @Test
+    fun reattribution_outgoingWithoutPayloadFacts_staggeredSpentMarks_neverStoresAPositiveNet() = runBlocking {
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_s0", bip44Account)
+        insertCoreAddress("bip44_s1", bip44Account)
+        insertCoreAddress("chg_s", bip44Account)
+
+        val receiveA = txid(72)
+        insertTx(receiveA, direction = 0, netAmount = 40_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receiveA, 0, 40_000_000, "bip44_s0")
+        val receiveB = txid(73)
+        insertTx(receiveB, direction = 0, netAmount = 60_000_000, payload = ByteArray(0), firstSeen = 1_700_000_002)
+        insertTxo(receiveB, 0, 60_000_000, "bip44_s1")
+
+        // A send of 0.1 (fee included) spending 0.4 + 0.6 with 0.9 change,
+        // stored correctly as OUTGOING −0.1. Its payload never parses. The
+        // change row has landed but only the 0.4 input's spent mark has, so
+        // the mirror says +0.5.
+        val send = txid(74)
+        insertTx(send, direction = 1, netAmount = -10_000_000, payload = byteArrayOf(38), firstSeen = 1_700_000_003)
+        insertTxo(send, 1, 90_000_000, "chg_s")
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receiveA)
+
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+        assertEquals(-10_000_000L, requireNotNull(byHex[displayHexOf(send)]).netAmountDuffs)
+        assertEquals(Triple(1, -10_000_000L, null), storedShape(send))
+
+        // The second spent mark lands: the row is still −0.1, served and stored.
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receiveB)
+        val byHex2 = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex2[it.txidHex] = it } }
+        val served = requireNotNull(byHex2[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, served.direction)
+        assertEquals(-10_000_000L, served.netAmountDuffs)
+        assertEquals(-10_000_000L, storedShape(send).second)
+    }
+
+    @Test
+    fun reattribution_incomingWithoutPayloadFacts_missingChangeRow_isServedButNotStored() = runBlocking {
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_r0", bip44Account)
+        insertCoreAddress("chg_r", bip44Account)
+
+        val receive = txid(75)
+        insertTx(receive, direction = 0, netAmount = 100_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receive, 0, 100_000_000, "bip44_r0")
+
+        // A replayed 0.05 send stored INCOMING +change. Its payload never
+        // parses and its change row has not landed, so the mirror says −1.0.
+        val send = txid(76)
+        insertTx(send, direction = 0, netAmount = 94_999_774, payload = byteArrayOf(39), firstSeen = 1_700_000_002)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid = ?", send, receive)
+
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+        // Served sign-correct from the current mirror, but nothing is stored.
+        assertEquals(L1TxUiDirection.OUTGOING, requireNotNull(byHex[displayHexOf(send)]).direction)
+        assertEquals(Triple(0, 94_999_774L, null), storedShape(send))
+
+        // The change row lands: the row heals, still without a payload.
+        insertTxo(send, 1, 94_999_774, "chg_r")
+        val byHex2 = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = { null }).walkAll { page -> page.forEach { byHex2[it.txidHex] = it } }
+        val healed = requireNotNull(byHex2[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, healed.direction)
+        assertEquals(-5_000_226L, healed.netAmountDuffs)
+    }
+
+    @Test
+    fun reattribution_outgoingWithPayloadFacts_stillHealsAnAccountSlice() = runBlocking {
+        // The #4387 heal is unchanged when the guard can run: a two-input
+        // send stored with one account's slice is recomputed to the
+        // whole-wallet net once the payload proves the mirror is complete.
+        insertAccount(bip44Account, 0)
+        insertCoreAddress("bip44_m0", bip44Account)
+        insertCoreAddress("bip44_m1", bip44Account)
+
+        val receiveA = txid(69)
+        insertTx(receiveA, direction = 0, netAmount = 30_000_000, payload = ByteArray(0), firstSeen = 1_700_000_001)
+        insertTxo(receiveA, 0, 30_000_000, "bip44_m0")
+        val receiveB = txid(70)
+        insertTx(receiveB, direction = 0, netAmount = 20_000_000, payload = ByteArray(0), firstSeen = 1_700_000_002)
+        insertTxo(receiveB, 0, 20_000_000, "bip44_m1")
+
+        val send = txid(71)
+        insertTx(send, direction = 1, netAmount = -20_000_000, payload = byteArrayOf(37), firstSeen = 1_700_000_003)
+        exec("UPDATE txos SET spendingTxid = ?, isSpent = 1 WHERE txid IN (?, ?)", send, receiveA, receiveB)
+
+        val facts: (ByteArray) -> TxPayloadFacts? = { payload ->
+            if (payload.firstOrNull()?.toInt() == 37) {
+                TxPayloadFacts(
+                    outputsTotalDuffs = 49_999_774,
+                    outputCount = 1,
+                    inputCount = 2,
+                    outputAddresses = listOf("yTheirExternalAddress")
+                )
+            } else {
+                null
+            }
+        }
+        val byHex = HashMap<String, L1TxUiRecord>()
+        walker(payloadFacts = facts).walkAll { page -> page.forEach { byHex[it.txidHex] = it } }
+        val healed = requireNotNull(byHex[displayHexOf(send)])
+        assertEquals(L1TxUiDirection.OUTGOING, healed.direction)
+        assertEquals(-50_000_000L, healed.netAmountDuffs)
+        assertEquals(-50_000_000L, storedShape(send).second)
     }
 
     @Test

@@ -264,6 +264,17 @@ class TxDisplayCacheRescanTest {
         return field.get(this) as CoinJoinTxWrapperFactory?
     }
 
+    /** The wallet and hydration flag carried by _txDataSource, or null while it is Empty. */
+    private fun TxDisplayCacheService.roomLive(): Pair<Wallet, Boolean>? {
+        val field = TxDisplayCacheService::class.java.getDeclaredField("_txDataSource")
+        field.isAccessible = true
+        val source = (field.get(this) as StateFlow<*>).value ?: return null
+        if (!source.javaClass.simpleName.startsWith("RoomLive")) return null
+        val wallet = source.javaClass.getDeclaredMethod("getWallet").invoke(source) as Wallet
+        val hydrated = source.javaClass.getDeclaredMethod("getHydrated").invoke(source) as Boolean
+        return wallet to hydrated
+    }
+
     /**
      * A real (non-mock) PagingSource so Paging3's own invalidate()/refresh machinery runs.
      * Remembers the [filterFlag] it was queried with, so tests can assert a recreated
@@ -841,6 +852,84 @@ class TxDisplayCacheRescanTest {
         hydrationBlocked.complete(Unit)
         awaitTrue { cache.coinJoinWrapperFactory()?.wallet === walletB }
         assertSame(walletB, cache.coinJoinWrapperFactory()?.wallet)
+    }
+
+    /**
+     * DW-1667: RoomLive carries the wallet its pipeline runs for. A replacement wallet is
+     * published immediately but un-hydrated; it is marked hydrated only once its hydration
+     * finishes, and a direction change cancelling a suspended hydration keeps it un-hydrated
+     * so the retry runs.
+     */
+    @Test
+    fun roomLiveCarriesTheWalletAndIsHydratedOnlyAfterItsHydration() = runBlocking {
+        val walletA = mockk<WalletEx>(relaxed = true)
+        val walletB = mockk<WalletEx>(relaxed = true)
+        val walletFlow = MutableStateFlow<Wallet?>(walletA)
+        val hydrationBlocked = CompletableDeferred<Unit>()
+        val bHydrationAttempts = AtomicInteger(0)
+        val cache = serviceWithWallet(walletFlow)
+
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+        awaitTrue { cache.roomLive() == walletA to true }
+
+        coEvery { groupDao.getActiveGroups(any()) } coAnswers {
+            if (walletFlow.value === walletB && bHydrationAttempts.incrementAndGet() == 1) {
+                hydrationBlocked.await()
+            }
+            emptyList()
+        }
+
+        walletFlow.value = walletB
+        awaitTrue { bHydrationAttempts.get() == 1 }
+        assertEquals(walletB to false, cache.roomLive())
+
+        cache.setFilter(TxDisplayCacheEntry.FLAG_SENT)
+        awaitTrue { bHydrationAttempts.get() == 2 }
+        awaitTrue { cache.roomLive() == walletB to true }
+
+        // Same wallet, hydrated: a further direction change takes the flag-only fast path.
+        cache.setFilter(TxDisplayCacheEntry.FLAG_RECEIVED)
+        delay(200)
+        assertEquals(2, bHydrationAttempts.get())
+        assertEquals(walletB to true, cache.roomLive())
+        hydrationBlocked.complete(Unit)
+        Unit
+    }
+
+    /**
+     * DW-1667: the final hydrated flip is conditional. If a rebuild set Empty while the warm
+     * hydration was suspended, finishing the hydration must not resurrect a RoomLive.
+     */
+    @Test
+    fun hydrationFinishingDoesNotOverwriteAnEmptySetMeanwhile() = runBlocking {
+        val walletA = mockk<WalletEx>(relaxed = true)
+        val walletB = mockk<WalletEx>(relaxed = true)
+        val walletFlow = MutableStateFlow<Wallet?>(walletA)
+        val hydrationBlocked = CompletableDeferred<Unit>()
+        val cache = serviceWithWallet(walletFlow)
+
+        collectJob = CoroutineScope(Dispatchers.IO).launch { cache.transactions.collect {} }
+        awaitTrue { cache.roomLive() == walletA to true }
+
+        coEvery { groupDao.getActiveGroups(any()) } coAnswers {
+            if (walletFlow.value === walletB) hydrationBlocked.await()
+            emptyList()
+        }
+        walletFlow.value = walletB
+        awaitTrue { cache.roomLive() == walletB to false }
+
+        val field = TxDisplayCacheService::class.java.getDeclaredField("_txDataSource")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val flow = field.get(cache) as MutableStateFlow<Any>
+        val empty = Class.forName("${TxDisplayCacheService::class.java.name}\$TxDataSource\$Empty")
+            .getDeclaredField("INSTANCE").get(null)
+        flow.value = empty
+
+        hydrationBlocked.complete(Unit)
+        delay(300)
+        assertEquals(null, cache.roomLive())
+        Unit
     }
 
     /**
