@@ -86,6 +86,7 @@ class GiftCardDetailsCardsRelayTest {
     private fun signedIn(answers: KStubbing<CardsRelayRepository>.() -> Unit): CardsRelayRepository = mock {
         onBlocking { isUserSignedIn() } doReturn true
         onBlocking { getAccountEmail() } doReturn "user@example.com"
+        onBlocking { currentSession() } doReturn 1
         answers()
     }
 
@@ -342,6 +343,7 @@ class GiftCardDetailsCardsRelayTest {
             // signed out on the first reads, then signed in
             onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
             onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { currentSession() } doReturn 1
             onBlocking { getGiftCardByTxId(txId) } doAnswer { throw notFound }
         }
         val viewModel = viewModel(cardsRelay, note = null)
@@ -445,6 +447,7 @@ class GiftCardDetailsCardsRelayTest {
             // signed out on the first reads, then signed in while CardsRelay is down
             onBlocking { isUserSignedIn() } doReturnConsecutively listOf(false, false, true)
             onBlocking { getAccountEmail() } doReturn "user@example.com"
+            onBlocking { currentSession() } doReturn 1
             onBlocking { getGiftCard(orderId) } doAnswer { throw unavailable }
         }
         val viewModel = viewModel(cardsRelay)

@@ -66,6 +66,9 @@ open class CTXSpendConfig protected constructor(
     /** Identifies the signed-in session: another one after a sign-in, a sign-out or a wallet reset. */
     private var session: Int = 0
 
+    /** For work whose result is not to be used once the session it began in has ended. */
+    suspend fun currentSession(): Int = sessionMutex.withLock { session }
+
     /** The tokens and the session they belong to. */
     class SessionTokens(val session: Int, val accessToken: String?, val refreshToken: String?)
 

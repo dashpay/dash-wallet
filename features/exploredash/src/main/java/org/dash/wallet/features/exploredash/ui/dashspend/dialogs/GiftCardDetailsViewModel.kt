@@ -556,7 +556,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }
 
                 try {
-                    val question = refundChecker.nextQuestion()
+                    val question = if (isCardsRelay) refundChecker.nextQuestion() else null
                     // CardsRelay can also find an order by the transaction that paid it
                     val giftCards = if (orderId != null) {
                         repository.getGiftCard(orderId)
@@ -565,7 +565,9 @@ class GiftCardDetailsViewModel @Inject constructor(
                     }
                     txNotFoundReads = 0
                     val giftCard = giftCards.firstOrNull()
-                    if (isCardsRelay && giftCard != null) refundChecker.record(TxId.wrap(txid), giftCard, question)
+                    if (question != null && giftCard != null) {
+                        refundChecker.record(TxId.wrap(txid), giftCard, question)
+                    }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {

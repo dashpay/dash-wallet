@@ -105,6 +105,9 @@ class CardsRelayRepository(
     override suspend fun isUserSignedIn() =
         config.getSecuredData(CTXSpendConfig.PREFS_KEY_ACCESS_TOKEN)?.isNotEmpty() ?: false
 
+    /** @see CTXSpendConfig.currentSession */
+    suspend fun currentSession(): Int = config.currentSession()
+
     override suspend fun logout() {
         config.clearAll()
     }

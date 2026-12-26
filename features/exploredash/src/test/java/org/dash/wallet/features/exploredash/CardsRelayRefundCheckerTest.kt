@@ -51,7 +51,11 @@ class CardsRelayRefundCheckerTest {
     private val dao = mockk<GiftCardDao>(relaxed = true) {
         every { observePaidOrders(ServiceName.CardsRelay, any()) } returns orders
     }
-    private val repository = mockk<CardsRelayRepository> { coEvery { isUserSignedIn() } returns true }
+    private var session = 1
+    private val repository = mockk<CardsRelayRepository> {
+        coEvery { isUserSignedIn() } returns true
+        coEvery { currentSession() } answers { session }
+    }
 
     private fun TestScope.checker() = CardsRelayRefundChecker(dao, { repository }, backgroundScope)
 
@@ -169,6 +173,60 @@ class CardsRelayRefundCheckerTest {
         coVerify(exactly = 3) { dao.recordRefund(payment, refund) }
 
         nextCheck()
+        coVerify(exactly = 3) { dao.recordRefund(payment, refund) }
+    }
+
+    @Test
+    fun aLaterAnswerWithNoRefund_cancelsTheOneStillToBeSaved() = runTest {
+        answer(refunded())
+        coEvery { dao.recordRefund(any(), any()) } throws IllegalStateException("database locked")
+        val checker = checker()
+        checker.start()
+        runCurrent()
+        coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
+
+        checker.record(payment, delivered(), checker.nextQuestion())
+        nextCheck()
+        coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
+    }
+
+    @Test
+    fun anAnswerThatArrivesAfterASignOut_isDropped_andTheNextSessionAsksAgain() = runTest {
+        val slow = CompletableDeferred<Unit>()
+        coEvery { repository.getGiftCard("order-1") } coAnswers {
+            slow.await()
+            listOf(refunded())
+        }
+        checker().start()
+        runCurrent()
+
+        session++
+        slow.complete(Unit)
+        runCurrent()
+        coVerify(exactly = 0) { dao.recordRefund(any(), any()) }
+
+        nextCheck()
+        coVerify(exactly = 1) { dao.recordRefund(payment, refund) }
+    }
+
+    @Test
+    fun aRefundStillToBeSavedAtASignOut_isDropped_andTheNextSessionAsksAgain() = runTest {
+        val locked = IllegalStateException("database locked")
+        answer(refunded())
+        coEvery { dao.recordRefund(any(), any()) } throws locked andThenThrows locked andThen Unit
+        checker().start()
+        runCurrent()
+        coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
+
+        session++
+        coEvery { repository.isUserSignedIn() } returns false
+        advanceTimeBy(CardsRelayRefundChecker.SAVE_RETRY_PERIOD)
+        runCurrent()
+        coVerify(exactly = 2) { dao.recordRefund(payment, refund) }
+
+        coEvery { repository.isUserSignedIn() } returns true
+        nextCheck()
+        coVerify(exactly = 2) { repository.getGiftCard("order-1") }
         coVerify(exactly = 3) { dao.recordRefund(payment, refund) }
     }
 

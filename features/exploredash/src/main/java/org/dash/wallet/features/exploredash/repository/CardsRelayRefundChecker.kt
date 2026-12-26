@@ -71,11 +71,16 @@ class CardsRelayRefundChecker @Inject constructor(
         internal val SAVE_RETRY_PERIOD = 1.minutes
     }
 
+    /** When CardsRelay was asked, and in which signed-in session. */
+    class Question internal constructor(internal val number: Long, internal val session: Int)
+
+    private class UnsavedRefund(val refundTxId: TxId, val session: Int)
+
     /** Orders with nothing left to ask, by the transaction that paid them. */
     private val done = ConcurrentHashMap.newKeySet<TxId>()
 
     /** Refunds that could not be saved, by payment: saved later without asking again, however old the order is. */
-    private val unsaved = ConcurrentHashMap<TxId, TxId>()
+    private val unsaved = ConcurrentHashMap<TxId, UnsavedRefund>()
     private val saveFailed = Channel<Unit>(Channel.CONFLATED)
 
     // The open details and the check can ask for the same order at once. The answer to the later question wins
@@ -112,24 +117,30 @@ class CardsRelayRefundChecker @Inject constructor(
     }
 
     /** Take it before asking CardsRelay for an order, for [record]. */
-    fun nextQuestion(): Long = questions.incrementAndGet()
+    suspend fun nextQuestion(): Question {
+        val session = repository.currentSession()
+        return Question(questions.incrementAndGet(), session)
+    }
 
     /**
      * Keeps the refund [order] names, CardsRelay's answer to [question] about the order paid by [txId]. One
-     * that can't be saved is retried.
+     * that can't be saved is retried. An answer that arrives after its session ended is dropped.
      */
-    suspend fun record(txId: TxId, order: GiftCardInfo, question: Long) {
+    suspend fun record(txId: TxId, order: GiftCardInfo, question: Question) {
         val failed = recording.withLock {
-            if (question < (lastRecorded[txId] ?: 0L)) {
+            if (question.session != repository.currentSession()) return
+            if (question.number < (lastRecorded[txId] ?: 0L)) {
                 // asked before the answer already recorded: neither is known to be the newer, so ask again
                 done.remove(txId)
                 return
             }
-            lastRecorded[txId] = question
+            lastRecorded[txId] = question.number
             val refundTxId = order.namedRefund()
             if (refundTxId != null) {
-                !save(txId, refundTxId)
+                !save(txId, refundTxId, question.session)
             } else {
+                // an earlier refund still to be saved is no longer CardsRelay's answer
+                unsaved.remove(txId)
                 if (order.canStillBeRefunded()) done.remove(txId) else done.add(txId)
                 false
             }
@@ -138,7 +149,7 @@ class CardsRelayRefundChecker @Inject constructor(
     }
 
     /** @return whether it was saved; if not, it is kept in [unsaved] */
-    private suspend fun save(txId: TxId, refundTxId: TxId): Boolean = try {
+    private suspend fun save(txId: TxId, refundTxId: TxId, session: Int): Boolean = try {
         giftCardDao.recordRefund(txId, refundTxId)
         unsaved.remove(txId)
         done.add(txId)
@@ -147,7 +158,7 @@ class CardsRelayRefundChecker @Inject constructor(
         throw e
     } catch (e: Exception) {
         log.warn("could not record the refund of the order paid by {}", txId, e)
-        unsaved[txId] = refundTxId
+        unsaved[txId] = UnsavedRefund(refundTxId, session)
         // nothing to ask: the refund is known
         done.add(txId)
         false
@@ -155,7 +166,16 @@ class CardsRelayRefundChecker @Inject constructor(
 
     private suspend fun saveUnsaved() {
         for (txId in unsaved.keys.toList()) {
-            recording.withLock { unsaved[txId]?.let { save(txId, it) } }
+            recording.withLock {
+                val refund = unsaved[txId] ?: return@withLock
+                if (refund.session == repository.currentSession()) {
+                    save(txId, refund.refundTxId, refund.session)
+                } else {
+                    // the session it was asked in has ended: the next one asks for itself
+                    unsaved.remove(txId)
+                    done.remove(txId)
+                }
+            }
         }
     }
 

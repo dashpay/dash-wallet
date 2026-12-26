@@ -245,6 +245,19 @@ class CardsRelayTokenRefreshTest {
         assertEquals(CardsRelayOrderError.SIGN_IN_AGAIN, CardsRelayOrderError.of(checkout401, isSignedIn = signedIn()))
     }
 
+    @Test
+    fun `a sign-in and a sign-out start another session, a token refresh does not`() = runTest {
+        val first = config.currentSession()
+        config.saveTokenState("new-access", "new-refresh", ofSession = first)
+        assertEquals(first, config.currentSession())
+
+        config.clearAll()
+        val signedOut = config.currentSession()
+        assertTrue(signedOut != first)
+        config.saveTokenState("other-access", "other-refresh")
+        assertTrue(config.currentSession() != signedOut)
+    }
+
     private object PlainTextEncryptionProvider : EncryptionProvider {
         override fun encrypt(keyAlias: String, textToEncrypt: String): ByteArray = textToEncrypt.toByteArray()
 
