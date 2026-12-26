@@ -602,7 +602,7 @@ class UnconfirmedTxRemovalService @Inject constructor(
         val wireTxid = wireTxidBytesOrNull(txId) ?: return UnconfirmedTxRemovalEligibility.NOT_FOUND to null
         val locked = instantSendLockDao.getLockedTxIds(listOf(txId)).isNotEmpty()
         return withContext(Dispatchers.IO) {
-            val row = readUnconfirmedTxRemovalRow(store, wireTxid)
+            val row = readUnconfirmedTxRemovalRow(store, wireTxid, walletId)
             val touchesWallet = row != null && countWalletCoinsTouchedBy(store, walletId, wireTxid) > 0
             val eligibility = unconfirmedTxRemovalEligibility(row, locked, touchesWallet)
             eligibility to row?.takeIf { eligibility == UnconfirmedTxRemovalEligibility.ELIGIBLE }

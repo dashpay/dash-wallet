@@ -2684,7 +2684,7 @@ internal class DashSdkCutoverUiSource(
     )
 
     /**
-     * Re-emits on every `txos`/`transactions` table invalidation (Room count
+     * Re-emits on every invalidation of the tables the walker reads (Room count
      * flows re-run per invalidation whether or not the value changed — that
      * non-dedup is load-bearing: a context-only UPDATE keeps the count but
      * must still refresh the snapshot for the status/confidence consumers).
@@ -2702,8 +2702,11 @@ internal class DashSdkCutoverUiSource(
             // after the spender's tx row was already drained changes neither of
             // the two tables above, so without this trigger the corrected shape
             // would wait for the 60s reconcile.
-            db.documentDao().countPendingInputs()
-        ) { _, _, _ -> }
+            db.documentDao().countPendingInputs(),
+            // The wallet's own figures can land with no other change (Rust's
+            // backfill at the first load after the upgrade).
+            db.invalidationTracker.createFlow("transaction_accounting")
+        ) { _, _, _, _ -> }
 
     /**
      * Contains-only view over the wallet's TXO outpoint set — one indexed

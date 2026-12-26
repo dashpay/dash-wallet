@@ -465,7 +465,8 @@ internal fun parityBreakdownLog(
 
 /**
  * Every distinct SDK txid of wallet [walletId] (wire bytes) with its
- * `transactions.blockHeight` (0 = none: unconfirmed, or no transactions row),
+ * `transactions.blockHeight` (0 = none: unconfirmed, or no transactions row)
+ * and its net for this wallet ([walletFigureSql], the net the walker repairs),
  * keyed the way dashj keys its transactions. Blocking: call off the main
  * thread.
  *
@@ -504,14 +505,15 @@ private inline fun forEachSdkTxRow(
 ) {
     db.query(
         SimpleSQLiteQuery(
-            "SELECT u.t, tx.blockHeight, tx.netAmount FROM (" +
+            "SELECT u.t, tx.blockHeight, ${walletFigureSql("netAmount")} FROM (" +
                 "SELECT txid AS t FROM txos WHERE walletId = ? AND txid IS NOT NULL " +
                 "UNION " +
                 "SELECT spendingTxid AS t FROM txos WHERE walletId = ? AND spendingTxid IS NOT NULL " +
                 "UNION " +
                 "SELECT spendingTxid AS t FROM pending_inputs WHERE walletId = ?) u " +
-                "LEFT JOIN transactions tx ON tx.txid = u.t",
-            arrayOf<Any?>(walletId, walletId, walletId)
+                "LEFT JOIN transactions tx ON tx.txid = u.t " +
+                WALLET_ACCOUNTING_JOIN_SQL,
+            arrayOf<Any?>(walletId, walletId, walletId, walletId)
         )
     ).use { cursor ->
         onCount(cursor.count)

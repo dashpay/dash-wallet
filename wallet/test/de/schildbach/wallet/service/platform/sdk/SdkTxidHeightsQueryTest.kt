@@ -172,6 +172,28 @@ class SdkTxidHeightsQueryTest {
     }
 
     @Test
+    fun theNetIsTheWalletsOwnAccounting_elseTheSharedRows() {
+        fun account(owner: ByteArray, n: Int, net: Long) = exec(
+            "INSERT INTO transaction_accounting (walletId, txid, netAmount, direction, fee, lastUpdated) " +
+                "VALUES (?, ?, ?, 0, NULL, 0)",
+            owner, wire(n), net
+        )
+        for (n in 1..2) {
+            insertTx(n, 900 + n, netAmount = -5L)
+            insertTxo(walletId, funding = n)
+            account(otherWalletId, n, net = -7L)
+        }
+        val before = querySdkTxStoreFingerprint(readable, walletId)
+        account(walletId, 1, net = 1_000L)
+
+        assertEquals(
+            mapOf(key(1) to SdkTxFacts(901, 1_000L), key(2) to SdkTxFacts(902, -5L)),
+            querySdkTxidHeights(db.openHelper.readableDatabase, walletId)
+        )
+        assertNotEquals("findings go stale", before, querySdkTxStoreFingerprint(readable, walletId))
+    }
+
+    @Test
     fun anEmptyWallet_hasNoTxids() {
         assertEquals(
             emptyMap<Sha256Hash, SdkTxFacts>(),
