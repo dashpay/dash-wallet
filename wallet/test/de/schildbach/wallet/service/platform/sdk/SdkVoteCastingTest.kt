@@ -97,6 +97,11 @@ class SdkVoteCastingTest {
         var choice: UsernameVoteChoice? = null
         var proTxHashWireOrder: ByteArray? = null
         var votingPrivateKey: ByteArray? = null
+        var starts = 0
+
+        override suspend fun ensureStarted() {
+            starts++
+        }
 
         override suspend fun castVote(
             contractId: String,
@@ -117,6 +122,16 @@ class SdkVoteCastingTest {
 
     private fun casting(source: FakeSource, contract: Identifier? = dpnsContract) =
         SdkVoteCasting(source) { contract }
+
+    @Test
+    fun startingTheSdk_isAskedOfTheSource_andCastsNothing() = runBlocking {
+        val source = FakeSource()
+
+        casting(source).ensureSdkStarted()
+
+        assertEquals(1, source.starts)
+        assertEquals(0, source.calls)
+    }
 
     @Test
     fun aVote_goesToTheDpnsContest_withTheChoiceAndTheKey() = runBlocking {

@@ -102,6 +102,9 @@ data class CastVoteResult(
  * the host JVM: the real call needs `libdash_sdk`.
  */
 interface SdkVoteCastingSource {
+    /** Brings the SDK up if it is not running. Throws when it cannot start. */
+    suspend fun ensureStarted()
+
     /**
      * Casts one masternode vote on the DPNS contest `(contractId, "domain", "parentNameAndLabel",
      * ["dash", indexLabel])` and returns once Platform accepted it. Throws otherwise.
@@ -124,6 +127,8 @@ interface SdkVoteCastingSource {
 
 /** Production [SdkVoteCastingSource]: boots the SDK on demand. */
 internal class DashSdkVoteCastingSource(private val service: DashSdkService) : SdkVoteCastingSource {
+    override suspend fun ensureStarted() = service.ensureStarted()
+
     override suspend fun castVote(
         contractId: String,
         indexLabel: String,
@@ -176,6 +181,15 @@ class SdkVoteCasting internal constructor(
         source = DashSdkVoteCastingSource(sdkService),
         dpnsContractId = { systemContractIds.contractId(SystemContractIds.DPNS) }
     )
+
+    /**
+     * Brings the SDK up before a batch of votes. The lookup of the masternodes a voting key
+     * controls reads the SDK's masternode list and does not start the SDK itself, so vote work
+     * that resumes in a fresh process would otherwise find no masternode and fail for good.
+     *
+     * @throws Exception when the SDK cannot start; nothing was looked up or cast.
+     */
+    suspend fun ensureSdkStarted() = source.ensureStarted()
 
     /**
      * Casts [choice] on the poll for [normalizedLabel] as the masternode [proTxHash], signed with

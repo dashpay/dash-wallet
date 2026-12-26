@@ -28,6 +28,7 @@ import io.mockk.coVerify
 import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.bitcoinj.core.ECKey
@@ -60,7 +61,9 @@ class BroadcastUsernameVotesTest {
         every { system } throws IllegalStateException("dashj sync is held")
     }
     private val masternodes = mockk<SdkMasternodeQueries>()
-    private val voteCasting = mockk<SdkVoteCasting>()
+    private val voteCasting = mockk<SdkVoteCasting> {
+        coEvery { ensureSdkStarted() } returns Unit
+    }
 
     private fun service() = PlatformDocumentBroadcastService(
         dashSystemService = dashSystemService,
@@ -155,6 +158,38 @@ class BroadcastUsernameVotesTest {
         val results = service().broadcastUsernameVotes(listOf("a11ce"), listOf(UsernameVoteChoice.Lock), listOf(keyBytes))
 
         assertTrue(results.isEmpty())
+        coVerify(exactly = 0) { voteCasting.castVote(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun theSdkIsStarted_beforeTheMasternodesOfTheKeyAreLookedUp() = runBlocking {
+        // The lookup answers "none" while the SDK is down. Vote work that resumes in a fresh
+        // process must not read that as a key that controls no masternode.
+        masternodesOfTheKey(firstMasternode)
+        everyVoteIsAccepted()
+
+        service().broadcastUsernameVotes(listOf("a11ce"), listOf(UsernameVoteChoice.Lock), listOf(keyBytes))
+
+        coVerifyOrder {
+            voteCasting.ensureSdkStarted()
+            masternodes.proTxHashesByVotingKey(any())
+            voteCasting.castVote(any(), any(), any(), any())
+        }
+    }
+
+    @Test
+    fun anSdkThatCannotStart_isThrown_notReportedAsNoMasternode() {
+        val failure = IllegalStateException("SDK bootstrap failed")
+        coEvery { voteCasting.ensureSdkStarted() } throws failure
+
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                service().broadcastUsernameVotes(listOf("a11ce"), listOf(UsernameVoteChoice.Lock), listOf(keyBytes))
+            }
+        }
+
+        assertSame(failure, thrown)
+        verify(exactly = 0) { masternodes.proTxHashesByVotingKey(any()) }
         coVerify(exactly = 0) { voteCasting.castVote(any(), any(), any(), any()) }
     }
 

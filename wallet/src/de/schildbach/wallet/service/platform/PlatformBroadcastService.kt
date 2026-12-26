@@ -336,6 +336,9 @@ class PlatformDocumentBroadcastService @Inject constructor(
         masternodeKeys: List<ByteArray>
     ): List<CastVoteResult> {
         Preconditions.checkArgument(normalizedLabels.size == voteChoices.size)
+        // Before the masternode lookup: after the cutover that lookup reads the SDK's list and
+        // answers "none" while the SDK is down, which this work would report as a final failure.
+        sdkVoteCasting.ensureSdkStarted()
         val votes = arrayListOf<CastVoteResult>()
         masternodeKeys.forEach { masternodeKeyBytes ->
             val masternodeKey = ECKey.fromPrivate(masternodeKeyBytes)
