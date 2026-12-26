@@ -84,7 +84,7 @@ class WalletTransactionMetadataProviderSdkStoreTest {
             val m = firstArg<TransactionMetadata>()
             store[m.txId] = m
         }
-        // The merge statement's semantics: a null, empty or zero field keeps the stored one.
+        // The merge statement's semantics: a null field or zero timestamp keeps the stored one.
         coEvery { metadataDao.mergePlatformFields(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
             val id = firstArg<TxId>()
             store[id]?.let { row ->
@@ -93,7 +93,7 @@ class WalletTransactionMetadataProviderSdkStoreTest {
                     taxCategory = thirdArg<TaxCategory?>() ?: row.taxCategory,
                     currencyCode = arg<String?>(3) ?: row.currencyCode,
                     rate = arg<String?>(4) ?: row.rate,
-                    memo = arg<String>(5).ifEmpty { row.memo },
+                    memo = arg<String?>(5) ?: row.memo,
                     service = arg<String?>(6) ?: row.service,
                     timestamp = arg<Long>(7).takeIf { it != 0L } ?: row.timestamp
                 )
@@ -239,6 +239,20 @@ class WalletTransactionMetadataProviderSdkStoreTest {
     }
 
     @Test
+    fun `historical repair only fills gaps and later incremental updates still apply`() = runTest {
+        val local = sdkRow.copy(memo = "local", taxCategory = TaxCategory.Income, rate = "23.50", currencyCode = "EUR")
+        store[sdkOnlyTxId] = local
+        val remote = sdkRow.copy(
+            memo = "remote", service = "restored", taxCategory = TaxCategory.Expense,
+            rate = "20.00", currencyCode = "USD", timestamp = 1L
+        )
+        provider.syncPlatformMetadata(sdkOnlyTxId, remote, null, fillMissingOnly = true)
+        assertEquals(local.copy(service = "restored"), store[sdkOnlyTxId])
+        provider.syncPlatformMetadata(sdkOnlyTxId, remote, null)
+        assertEquals(remote, store[sdkOnlyTxId])
+    }
+
+    @Test
     fun `should resolve a platform sync batch with one SDK lookup`() = runTest {
         val existingTxId = TxId.wrap("00000000000000000000000000000000000000000000000000000000000000bb")
         store[existingTxId] = sdkRow.copy(txId = existingTxId)
@@ -252,8 +266,8 @@ class WalletTransactionMetadataProviderSdkStoreTest {
 
         // What PlatformSyncService does: one batch around the per-item imports.
         provider.withBatchedImport(listOf(sdkOnlyTxId, unknownTxId, existingTxId)) {
-            provider.syncPlatformMetadata(sdkOnlyTxId, platformRow, null, null)
-            provider.syncPlatformMetadata(unknownTxId, platformRow.copy(txId = unknownTxId), null, null)
+            provider.syncPlatformMetadata(sdkOnlyTxId, platformRow, null)
+            provider.syncPlatformMetadata(unknownTxId, platformRow.copy(txId = unknownTxId), null)
         }
 
         // Only the txids with no metadata row were looked up, in one batch.

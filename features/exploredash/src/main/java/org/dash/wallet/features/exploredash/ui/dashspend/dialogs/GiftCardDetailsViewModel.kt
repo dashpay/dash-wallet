@@ -32,10 +32,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import org.dash.wallet.common.BuildConfig
-import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.entity.GiftCard
-import org.dash.wallet.common.getTransactionHex
 import org.dash.wallet.common.money.TxIds
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
@@ -92,7 +90,6 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val analyticsService: AnalyticsService,
     private val ctxSpendRepository: CTXSpendRepository,
     private val piggyCardsRepository: PiggyCardsRepository,
-    private val walletData: WalletDataProvider,
     private val ctxSpendConfig: CTXSpendConfig
 ) : ViewModel() {
     companion object {
@@ -264,7 +261,6 @@ class GiftCardDetailsViewModel @Inject constructor(
                             GiftCardStatus.FULFILLED -> {
                                 if (!giftCard.cardNumber.isNullOrEmpty()) {
                                     updateGiftCard(0, giftCard.cardNumber, giftCard.cardPin)
-                                    log.info("CTXSpend: saving barcode for: ${giftCard.barcodeUrl}")
                                     saveBarcode(giftCard, 0)
                                     val startPurchaseTime =
                                         ctxSpendConfig.get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) ?: -1
@@ -281,10 +277,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                                 AnalyticsConstants.Parameter.TIME to (
                                                     System.currentTimeMillis() - startPurchaseTime
                                                     ).toDouble() / 1000,
-                                                AnalyticsConstants.Parameter.ARG1 to "CTX",
-                                                AnalyticsConstants.Parameter.ARG2 to (
-                                                    giftCard.merchantName ?: "unknown merchant"
-                                                    )
+                                                AnalyticsConstants.Parameter.ARG1 to "CTX"
                                             )
                                         )
                                         ctxSpendConfig.set(CTXSpendConfig.PREFS_LAST_PURCHASE_START, -1L)
@@ -315,17 +308,12 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 }
                             }
 
-                            // The order is over and will not produce a card: stop polling and say why
                             GiftCardStatus.REJECTED, GiftCardStatus.EXPIRED -> {
                                 val expired = giftCard.status == GiftCardStatus.EXPIRED
                                 val outcome = if (expired) "expired" else "rejected"
-                                log.error("CTXSpend returned error: $outcome")
-                                analyticsService.logError(
-                                    CTXSpendException("CTXSpend returned error: $outcome", giftCard, ""),
-                                    "CTX returned error: $outcome ${
-                                    giftCard.merchantName
-                                    } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
-                                )
+                                val message = "CTXSpend returned error: $outcome"
+                                log.error(message)
+                                analyticsService.logError(IllegalStateException(message))
                                 val state = uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
@@ -384,7 +372,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                         return@withContext
                     }
                     cancelTicker()
-                    log.error("Failed to fetch gift card info", ex)
+                    log.error("Failed to fetch gift card info ({})", ex.javaClass.simpleName)
                     _uiState.update { it.copy(error = ex) }
                 }
             }
@@ -407,11 +395,6 @@ class GiftCardDetailsViewModel @Inject constructor(
                     log.error("piggycards order # is missing for $txid")
                     return@withContext
                 }
-                log.info(
-                    "piggycard tx: {} and order: {}",
-                    walletData.getTransactionHex(txid),
-                    orderId
-                )
 
                 try {
                     val giftCards = piggyCardsRepository.getGiftCard(orderId)
@@ -459,10 +442,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                             AnalyticsConstants.Parameter.TIME to (
                                                 System.currentTimeMillis() - startPurchaseTime
                                                 ).toDouble() / 1000,
-                                            AnalyticsConstants.Parameter.ARG1 to "PiggyCards",
-                                            AnalyticsConstants.Parameter.ARG2 to (
-                                                giftCard.merchantName ?: "unknown merchant"
-                                                )
+                                            AnalyticsConstants.Parameter.ARG1 to "PiggyCards"
                                         )
                                     )
                                     ctxSpendConfig.set(CTXSpendConfig.PREFS_LAST_PURCHASE_START, -1L)
@@ -511,7 +491,6 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     }
                                     if (!giftCard.cardNumber.isNullOrEmpty()) {
                                         updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
-                                        log.info("PiggyCards: saving barcode for: ${giftCard.barcodeUrl}")
                                         giftCard.barcodeUrl?.let {
                                             if (!saveBarcodeUrl(it, cardIndex)) {
                                                 saveBarcode(giftCard, cardIndex)
@@ -535,12 +514,7 @@ class GiftCardDetailsViewModel @Inject constructor(
 
                             GiftCardStatus.REJECTED -> {
                                 log.error("PiggyCards returned error: rejected")
-                                analyticsService.logError(
-                                    CTXSpendException("PiggyCards returned error: rejected", giftCard, ""),
-                                    "PiggyCards returned error: rejected ${
-                                    giftCard.merchantName
-                                    } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
-                                )
+                                analyticsService.logError(IllegalStateException("PiggyCards returned error: rejected"))
                                 val newState = uiState.value.copy(
                                     status = giftCard.status,
                                     queries = uiState.value.queries + 1,
@@ -599,7 +573,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                         return@withContext
                     }
                     cancelTicker()
-                    log.error("Failed to fetch gift card info", ex)
+                    log.error("Failed to fetch gift card info ({})", ex.javaClass.simpleName)
                     _uiState.update { it.copy(error = ex) }
                 }
             }
@@ -619,7 +593,7 @@ class GiftCardDetailsViewModel @Inject constructor(
             )
         }.join()
 
-        logOnPurchaseEvents(giftCard)
+        logPurchaseSuccess()
     }
 
     private suspend fun updateGiftCardWithURL(index: Int, redeemUrl: String, redeemUrlChallenge: String?) {
@@ -634,7 +608,7 @@ class GiftCardDetailsViewModel @Inject constructor(
             )
         }.join()
 
-        logOnPurchaseEvents(giftCard)
+        logPurchaseSuccess()
     }
 
     private suspend fun saveBarcode(giftCard: GiftCardInfo, index: Int) {
@@ -655,7 +629,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 )
             }.join()
         } catch (ex: Exception) {
-            log.error("Failed to save barcode for card $index", ex)
+            log.error("Failed to save barcode ({})", ex.javaClass.simpleName)
         }
     }
 
@@ -705,11 +679,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }.join()
                 true
             } else {
-                log.error("ScanBarcode returned null: $barcodeUrl")
+                log.error("No readable barcode found")
                 false
             }
         } catch (ex: Exception) {
-            log.error("Failed to resize and decode barcode: $barcodeUrl", ex)
+            log.error("Failed to decode barcode ({})", ex.javaClass.simpleName)
             false
         }
     }
@@ -718,12 +692,8 @@ class GiftCardDetailsViewModel @Inject constructor(
         analyticsService.logEvent(event, mapOf())
     }
 
-    private fun logOnPurchaseEvents(giftCard: GiftCard) {
+    private fun logPurchaseSuccess() {
         analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, mapOf())
-        analyticsService.logEvent(
-            AnalyticsConstants.DashSpend.MERCHANT_NAME,
-            mapOf(AnalyticsConstants.Parameter.VALUE to giftCard.merchantName)
-        )
     }
 
     private fun cancelTicker() {

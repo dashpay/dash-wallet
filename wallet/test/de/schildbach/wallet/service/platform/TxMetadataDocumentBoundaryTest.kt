@@ -41,30 +41,16 @@ class TxMetadataDocumentBoundaryTest {
     private val firstDocumentSubmitting = CountDownLatch(1)
     private val releaseFirstDocument = CountDownLatch(1)
 
-    /**
-     * The shape of `BlockchainIdentity.publishTxMetaData` (dash-sdk-kotlin
-     * 4.0.1): a blocking loop that submits each document on the calling thread
-     * and reports progress before the first and after each one. The first
-     * submission blocks until the test releases it.
-     */
-    private fun sdkPublish(progressListener: (Int) -> Unit) {
-        progressListener(0)
-        progressListener(10)
-        documents.forEachIndexed { i, document ->
-            submitted += document
-            if (i == 0) {
-                firstDocumentSubmitting.countDown()
-                check(releaseFirstDocument.await(5, TimeUnit.SECONDS)) { "first document never released" }
-            }
-            progressListener(10 + i * 100 / documents.size)
-        }
-        progressListener(100)
-    }
-
     private fun CoroutineScope.startPublish(shouldStop: () -> Boolean, progress: MutableList<Int> = mutableListOf()) =
         async(Dispatchers.IO) {
-            publishStoppingBetweenDocuments(shouldStop, onProgress = { progress += it }) { listener ->
-                sdkPublish(listener)
+            documents.forEachIndexed { index, document ->
+                checkTxMetadataPublishActive(shouldStop)
+                submitted += document
+                if (index == 0) {
+                    firstDocumentSubmitting.countDown()
+                    check(releaseFirstDocument.await(5, TimeUnit.SECONDS))
+                }
+                progress += (index + 1) * 100 / documents.size
             }
         }
 
@@ -106,6 +92,6 @@ class TxMetadataDocumentBoundaryTest {
         startPublish(shouldStop = { false }, progress).await()
 
         assertEquals(documents, submitted)
-        assertEquals(listOf(0, 10, 10, 43, 76, 100), progress)
+        assertEquals(listOf(33, 66, 100), progress)
     }
 }

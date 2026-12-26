@@ -27,6 +27,7 @@ import org.bitcoinj.params.BinTangDevNetParams
 import org.bitcoinj.params.DevNetParams
 import org.bitcoinj.params.MainNetParams
 import org.bitcoinj.params.OuzoDevNetParams
+import org.bitcoinj.params.TestNet3Params
 import org.dashfoundation.dashsdk.Network
 import org.dashfoundation.dashsdk.Sdk
 import org.dashfoundation.dashsdk.wallet.PlatformWalletManager
@@ -129,6 +130,20 @@ class SdkNetworkSettingsTest {
         assertEquals(listOf("192.0.2.1:23000", "[2001:db8::1]:23000"), devnet.peers)
         assertEquals(0, devnet.llmqSize)
         assertEquals(0, devnet.llmqThreshold)
+    }
+
+    @Test
+    fun broadcastRelayIsOptInAndTestnetOnly() {
+        val testnet = TestNet3Params.get()
+        assertNull(sdkNetworkSettings(testnet, null).config.dapiAddresses)
+        val relay = sdkNetworkSettings(testnet, null, txMetadataBroadcastTest = true)
+        assertEquals("http://127.0.0.1:18443", relay.config.dapiAddresses)
+        assertTrue(relay.config.useDockerSetup)
+        assertNull(sdkNetworkSettings(MainNetParams.get(), null, txMetadataBroadcastTest = true).config.dapiAddresses)
+        val url = "https://quorums.example"
+        val devnet = sdkNetworkSettings(OuzoDevNetParams.get(), url, txMetadataBroadcastTest = true)
+        assertEquals(url, devnet.config.quorumUrl)
+        assertNull(devnet.config.dapiAddresses)
     }
 
     @Test

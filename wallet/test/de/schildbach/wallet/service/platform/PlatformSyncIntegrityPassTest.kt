@@ -18,10 +18,13 @@ package de.schildbach.wallet.service.platform
 
 import de.schildbach.wallet.database.dao.DashPayContactRequestDao
 import de.schildbach.wallet.database.dao.DashPayProfileDao
+import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.SdkTxMetadataQueries
+import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -117,6 +120,10 @@ class PlatformSyncIntegrityPassTest {
         coEvery { getProfileDocumentsOrNull(any()) } returns emptyList()
     }
 
+    private val metadataReader = mockk<SdkTxMetadataQueries>(relaxed = true)
+    private val registration = mockk<BlockchainIdentityConfig>(relaxed = true)
+    private val metadataConfig = mockk<DashPayConfig>(relaxed = true)
+
     private fun service() = PlatformSynchronizationService(
         platform = platform,
         platformRepo = platformRepo,
@@ -131,17 +138,19 @@ class PlatformSyncIntegrityPassTest {
         },
         dashPayProfileDao = profileDao,
         dashPayContactRequestDao = contactRequestDao,
-        dashPayConfig = mockk(relaxed = true),
+        dashPayConfig = metadataConfig,
         giftCardDao = mockk(relaxed = true),
         invitationsDao = mockk(relaxed = true),
         usernameRequestDao = mockk(relaxed = true),
         usernameVoteDao = mockk(relaxed = true),
-        identityConfig = mockk(relaxed = true),
+        identityConfig = registration,
         topUpRepository = mockk(relaxed = true),
         identityRepository = identityRepository,
         walletDataProvider = mockk(relaxed = true),
         walletSeam = mockk(relaxed = true),
         sdkProfileQueries = sdkProfileQueries,
+        sdkTxMetadataQueries = metadataReader,
+        sdkTxMetadataPublisher = mockk(relaxed = true),
         sdkUsernameQueries = mockk(relaxed = true),
         sdkIdentityVerifyQueries = mockk(relaxed = true),
         sdkWalletBinder = mockk(relaxed = true),
@@ -159,6 +168,23 @@ class PlatformSyncIntegrityPassTest {
         shieldedHistoryRowSync = dagger.Lazy { mockk<de.schildbach.wallet.service.platform.sdk.ShieldedHistoryRowSync>(relaxed = true) },
         transparentUsernameCreation = javax.inject.Provider { mockk(relaxed = true) }
     )
+
+    @Test
+    fun metadataRestoresWithoutLegacyContactsAndRetriesFailureOnNextTick() = runBlocking {
+        every { identityRepository.hasBlockchainIdentity } returns false
+        coEvery { registration.getPreservingErrors(BlockchainIdentityConfig.IDENTITY_ID) } returns ownId
+        coEvery { registration.getPreservingErrors(BlockchainIdentityConfig.CREATION_STATE) } returns IdentityCreationState.DONE.name
+        coEvery { metadataConfig.getPreservingErrors<Any>(any()) } returns null
+        coEvery { metadataReader.fetch(ownId, 0L, any()) } throws IllegalStateException("unavailable") andThen emptyMap()
+        val sync = service()
+        sync.updateContactRequests()
+        assertTrue(sync.txMetadataRestoreStatus.value.result == TxMetadataRestoreStatus.Result.FAILED)
+        sync.updateContactRequests()
+        assertTrue(sync.txMetadataRestoreStatus.value.result == TxMetadataRestoreStatus.Result.COMPLETE)
+        sync.updateContactRequests()
+        coVerify(exactly = 2) { metadataReader.fetch(ownId, 0L, any()) }
+        verify(exactly = 0) { identityRepository.blockchainIdentity }
+    }
 
     @Test
     fun integrityPass_loadsTheContract_andRetriesTheSkippedContact() = runBlocking {

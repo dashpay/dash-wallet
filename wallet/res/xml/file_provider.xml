@@ -3,7 +3,7 @@
 
     <files-path
         name="log"
-        path="log/" />
+        path="log/v2/" />
 
     <cache-path
         name="report"

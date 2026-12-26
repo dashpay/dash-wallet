@@ -510,7 +510,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
 
                 val dashPaymentUrl = data.first().paymentUrls?.get("DASH.DASH")
                 if (dashPaymentUrl == null) {
-                    log.error("paymentUrls missing DASH.DASH for gift card ${data.first().id}")
+                    log.error("Missing gift card payment URL")
                     hideLoading()
                     if (isAdded) {
                         AdaptiveDialog.create(
@@ -564,14 +564,14 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             viewModel.payAndRecordOrder(url, giftCards)
         } catch (x: InsufficientFundsException) {
             hideLoading()
-            log.error("purchaseGiftCard InsufficientMoneyException", x)
+            log.error("purchaseGiftCard InsufficientMoneyException ({})", x.javaClass.simpleName)
             showInsufficientFunds()
             null
         } catch (ex: PaymentSubmissionPendingException) {
             // The payment left the device but the merchant's answer was lost. The wallet keeps
             // checking the network in the background; the transaction shows up as sent once it is
             // found, and its inputs are released if it never appears. Don't let the user retry now.
-            log.warn("purchaseGiftCard submission result unknown for {}", ex.txId, ex)
+            log.warn("purchaseGiftCard submission result unknown ({})", ex.javaClass.simpleName)
             // payAndRecordOrder has already recorded the order against this transaction id.
             enterAmountViewModel.clearSavedState()
             showPaymentPending()
@@ -580,7 +580,10 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             // An earlier payment's outcome is still unknown and its inputs could not be kept out
             // of this one. Nothing was sent; the order rows recorded for it are discarded by
             // payAndRecordOrder like any other unsent payment.
-            log.warn("purchaseGiftCard refused, an earlier payment is still being confirmed", ex)
+            log.warn(
+                "purchaseGiftCard refused, an earlier payment is still being confirmed ({})",
+                ex.javaClass.simpleName
+            )
             hideLoading()
             if (isAdded) {
                 AdaptiveDialog.create(
@@ -595,7 +598,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             // The wallet has not caught up with the chain. Nothing was sent, payAndRecordOrder
             // discards the order rows, and the same purchase works once the sync finishes: say
             // that, not "contact support".
-            log.warn("purchaseGiftCard refused, the wallet is not synced yet", ex)
+            log.warn("purchaseGiftCard refused, the wallet is not synced yet ({})", ex.javaClass.simpleName)
             hideLoading()
             if (isAdded) {
                 AdaptiveDialog.create(
@@ -612,7 +615,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             hideLoading()
             null
         } catch (ex: DirectPayException) {
-            log.error("purchaseGiftCard DirectPayException", ex)
+            log.error("purchaseGiftCard DirectPayException ({})", ex.javaClass.simpleName)
             hideLoading()
             if (isAdded) {
                 AdaptiveDialog.create(
@@ -636,7 +639,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             }
             null
         } catch (ex: Exception) {
-            log.error("purchaseGiftCard error", ex)
+            log.error("purchaseGiftCard error ({})", ex.javaClass.simpleName)
             hideLoading()
             if (isAdded) {
                 val message = getString(

@@ -36,6 +36,8 @@ data class GiftCard(
     var index: Int = 0,
     var redeemUrlChallenge: String? = null
 ) {
+    override fun toString(): String = "GiftCard(redacted)"
+
     companion object {
         /**
          * Builds a GiftCard from a hex transaction id.

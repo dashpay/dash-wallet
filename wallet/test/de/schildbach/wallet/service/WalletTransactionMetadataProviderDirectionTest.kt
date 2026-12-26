@@ -365,7 +365,7 @@ class WalletTransactionMetadataProviderDirectionTest {
         table[sdkSendId] = sdkRow.copy()
         val platformRow = TransactionMetadata(sdkSendId, 0L, Coin.ZERO, TransactionCategory.Invalid, memo = "rent")
 
-        provider.syncPlatformMetadata(sdkSendId, platformRow, null, null)
+        provider.syncPlatformMetadata(sdkSendId, platformRow, null)
         provider.markGiftCardTransaction(sdkSendId, "piggycards", null)
 
         // Whole-row writes of a row read earlier would put back a value corrected meanwhile.

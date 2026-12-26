@@ -284,8 +284,8 @@ class MayaBlockchainApiImpl @Inject constructor(
             // past the limit — fail with a real error the UI can surface.
             if (memoBytes.size > SdkL1SendService.MAX_MAYA_MEMO_BYTES) {
                 log.error(
-                    "maya swap memo too long: {} bytes (max {}): {}",
-                    memoBytes.size, SdkL1SendService.MAX_MAYA_MEMO_BYTES, memo
+                    "maya swap memo too long: {} bytes (max {})",
+                    memoBytes.size, SdkL1SendService.MAX_MAYA_MEMO_BYTES
                 )
                 return ResponseResource.Failure(
                     MayaException(
@@ -297,7 +297,6 @@ class MayaBlockchainApiImpl @Inject constructor(
                     null
                 )
             }
-            log.info("memo: {}", memo)
 
             // Vault amount per https://docs.mayaprotocol.com/mayachain-dev-docs/concepts/sending-transactions:
             // the swap fee rides on top of the sell amount for a normal
