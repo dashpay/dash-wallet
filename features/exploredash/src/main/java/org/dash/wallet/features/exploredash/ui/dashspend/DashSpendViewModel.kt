@@ -1184,12 +1184,13 @@ class DashSpendViewModel @Inject constructor(
     fun createEmailIntent(
         subject: String,
         sendToService: Boolean,
-        ex: CTXSpendException?
+        ex: CTXSpendException?,
+        orderedCards: List<GiftCard> = emptyList()
     ) = Intent(Intent.ACTION_SEND).apply {
         setType("message/rfc822")
         putExtra(Intent.EXTRA_EMAIL, getSupportEmail(sendToService, ex?.serviceName ?: ""))
         putExtra(Intent.EXTRA_SUBJECT, subject)
-        putExtra(Intent.EXTRA_TEXT, createReportEmail(ex))
+        putExtra(Intent.EXTRA_TEXT, createReportEmail(ex, orderedCards))
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
@@ -1201,23 +1202,20 @@ class DashSpendViewModel @Inject constructor(
         return savedStateHandle.get<String>(SELECTED_PROVIDER_KEY)
     }
 
+    /**
+     * The support report. [orderedCards] are the saved cards of an order opened from the transaction history:
+     * its merchant and amounts come from them, not from the purchase screen, which has none or another's.
+     */
     @VisibleForTesting
-    internal fun createReportEmail(ex: CTXSpendException?): String {
+    internal fun createReportEmail(ex: CTXSpendException?, orderedCards: List<GiftCard> = emptyList()): String {
         val report = StringBuilder()
         report.append("${ex?.serviceName ?: "DashSpend"} Issue Report").append("\n")
-        _giftCardMerchant.value?.let { merchant ->
+        val savedCard = orderedCards.firstOrNull()
+        if (savedCard != null) {
             report.append("Merchant details").append("\n")
-                .append("name: ").append(merchant.name).append("\n")
-                .append("id: ").append(merchant.merchantId).append("\n")
-                .append("min: ").append(merchant.minCardPurchase).append("\n")
-                .append("max: ").append(merchant.maxCardPurchase).append("\n")
-                .append("discount: ").append(merchant.savingsFraction).append("\n")
-                .append("denominations type: ").append(merchant.denominationsType).append("\n")
-                .append("denominations: ").append(merchant.denominations).append("\n")
-                .append("quantities: ").append(merchant.quantities).append("\n")
-                .append("\n")
-        } ?: run {
-            report.append("No merchant selected").append("\n")
+                .append("name: ").append(savedCard.merchantName.ifBlank { "N/A" }).append("\n")
+        } else {
+            appendSelectedMerchant(report)
         }
 
         ex?.txId?.let {
@@ -1227,9 +1225,16 @@ class DashSpendViewModel @Inject constructor(
 
         report.append("\n")
         report.append("Purchase Details").append("\n")
-        report.append("amount(s) entered: ").append(giftCardOrderInfo.value.keys.joinToString(", ")).append("\n")
-        report.append("quantity: ").append(giftCardOrderInfo.value.values.joinToString(", ")).append("\n")
-        report.append("order: ").append(ex?.orderId).append("\n")
+        // amount to number of cards, as the purchase screen holds them
+        val amounts = if (savedCard != null) {
+            // a card restored without its price has 0
+            orderedCards.groupingBy { if (it.price > 0) it.price.toString() else "N/A" }.eachCount()
+        } else {
+            giftCardOrderInfo.value
+        }
+        report.append("amount(s) entered: ").append(amounts.keys.joinToString(", ")).append("\n")
+        report.append("quantity: ").append(amounts.values.joinToString(", ")).append("\n")
+        report.append("order: ").append(ex?.orderId ?: savedCard?.note).append("\n")
         report.append("\n")
         ex?.let { exception ->
             exception.message?.let {
@@ -1276,6 +1281,23 @@ class DashSpendViewModel @Inject constructor(
             }
         }
         return report.toString()
+    }
+
+    private fun appendSelectedMerchant(report: StringBuilder) {
+        _giftCardMerchant.value?.let { merchant ->
+            report.append("Merchant details").append("\n")
+                .append("name: ").append(merchant.name).append("\n")
+                .append("id: ").append(merchant.merchantId).append("\n")
+                .append("min: ").append(merchant.minCardPurchase).append("\n")
+                .append("max: ").append(merchant.maxCardPurchase).append("\n")
+                .append("discount: ").append(merchant.savingsFraction).append("\n")
+                .append("denominations type: ").append(merchant.denominationsType).append("\n")
+                .append("denominations: ").append(merchant.denominations).append("\n")
+                .append("quantities: ").append(merchant.quantities).append("\n")
+                .append("\n")
+        } ?: run {
+            report.append("No merchant selected").append("\n")
+        }
     }
 
     suspend fun getMerchantById(merchantId: String): Merchant? = withContext(Dispatchers.IO) {

@@ -17,6 +17,7 @@
 
 package org.dash.wallet.features.exploredash.ui.dashspend.dialogs
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
@@ -99,6 +100,7 @@ import org.slf4j.LoggerFactory
 import java.text.NumberFormat
 import java.util.Currency
 import javax.inject.Inject
+import kotlin.math.abs
 
 data class PurchaseConfirmUIState(
     val merchantName: String = "",
@@ -107,6 +109,8 @@ data class PurchaseConfirmUIState(
     val purchaseValueCurrency: String = "$",
     val giftCardTotalText: String = "",
     val discountText: String = "",
+    /** The card costs more than its value, so [discountText] is a fee. */
+    val isFee: Boolean = false,
     val youPayText: String = "",
     val breakdownText: String? = null,
     val isLoading: Boolean = false,
@@ -235,6 +239,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                         purchaseValueText = order?.purchaseValueText ?: it.purchaseValueText,
                         giftCardTotalText = order?.giftCardTotalText ?: it.giftCardTotalText,
                         discountText = order?.discountText ?: it.discountText,
+                        isFee = order?.isFee ?: it.isFee,
                         youPayText = order?.youPayText ?: it.youPayText,
                         breakdownText = if (order != null) order.breakdownText else it.breakdownText,
                         isLoading = state == GiftCardSubmissionState.IN_PROGRESS,
@@ -292,6 +297,8 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             }
         }
 
+        val isFee = SavingsFormatting.isFee(savingsFraction * 100, decimals = 2)
+
         // The price checkout checks against the ceiling, so the two never differ by a cent.
         val youPayText = currencyFormat.format(viewModel.cartPrice())
 
@@ -303,10 +310,12 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             giftCardTotalText = noCentsFormat.format(orderTotalAmount.toBigDecimal().toDouble()),
             discountText = SavingsFormatting.format(
                 context = requireContext(),
-                percent = savingsFraction * 100,
+                // the row's label says whether it is a fee or a discount
+                percent = abs(savingsFraction * 100),
                 decimals = 2,
                 discountPrefix = ""
             ),
+            isFee = isFee,
             youPayText = youPayText,
             breakdownText = breakdown
         )
@@ -314,6 +323,9 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Created now, while the activity is attached. A payment outlives this dialog (the lock screen
+        // dismisses it), and a first access once it is over would find no activity and crash.
+        enterAmountViewModel
         if (savedInstanceState == null) {
             // A fresh instance means the user opened this screen to buy something. A rebuilt one
             // (activity recreation) must keep whatever state the outstanding purchase left.
@@ -532,10 +544,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                 AdaptiveDialog.create(
                                     R.drawable.ic_error,
                                     getString(R.string.gift_card_purchase_failed),
-                                    ex.errorKeyMessage?.let { getString(it) }
-                                        ?: ex.errorKeyText
-                                        ?: ex.message
-                                        ?: getString(R.string.gift_card_error),
+                                    purchaseFailureText(requireContext(), ex),
                                     getString(R.string.button_close),
                                     getString(R.string.gift_card_contact_support)
                                 ).show(requireActivity()) { result ->
@@ -995,8 +1004,12 @@ internal fun PurchaseGiftCardConfirmView(
                     }
                 }
 
-                // DISCOUNT row
-                ConfirmRow(label = stringResource(R.string.purchase_gift_card_discount)) {
+                // DISCOUNT or FEE row
+                ConfirmRow(
+                    label = stringResource(
+                        if (uiState.isFee) R.string.purchase_gift_card_fee else R.string.purchase_gift_card_discount
+                    )
+                ) {
                     ConfirmValueText(text = uiState.discountText)
                 }
 
@@ -1095,6 +1108,21 @@ private fun PurchaseGiftCardConfirmPreview() {
 
 @Preview(showBackground = true, backgroundColor = 0xFFF5F6F7)
 @Composable
+private fun PurchaseGiftCardConfirmFeePreview() {
+    PurchaseGiftCardConfirmView(
+        uiState = PurchaseConfirmUIState(
+            merchantName = "Target",
+            purchaseValueText = "25.00",
+            giftCardTotalText = "$25",
+            discountText = "9.2%",
+            isFee = true,
+            youPayText = "$27.30"
+        )
+    )
+}
+
+@Preview(showBackground = true, backgroundColor = 0xFFF5F6F7)
+@Composable
 private fun PurchaseGiftCardConfirmBreakdownPreview() {
     PurchaseGiftCardConfirmView(
         uiState = PurchaseConfirmUIState(
@@ -1152,6 +1180,20 @@ private fun PurchaseGiftCardConfirmExpandedPreview() {
         )
     )
 }
+
+/**
+ * What the buyer is told about a failed order that has no dialog of its own: the provider's reason when it
+ * gave one. Never the exception's message, which is technical text for the log and the support report.
+ */
+internal fun purchaseFailureText(context: Context, ex: CTXSpendException): String =
+    ex.errorKeyMessage?.let { context.getString(it) }
+        ?: ex.errorKeyText
+        ?: ex.providerReason?.takeIf { it.isNotBlank() }
+        ?: if (ex.isNoResponse) {
+            context.getString(R.string.gift_card_no_response, giftCardProviderName(ex.serviceName))
+        } else {
+            context.getString(R.string.gift_card_error)
+        }
 
 /** The provider's name as the purchase-failure dialogs and support emails show it. */
 internal fun giftCardProviderName(serviceName: String?): String = when (serviceName) {

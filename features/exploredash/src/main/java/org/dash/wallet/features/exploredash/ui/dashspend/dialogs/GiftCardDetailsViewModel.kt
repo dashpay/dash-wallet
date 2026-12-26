@@ -285,6 +285,11 @@ class GiftCardDetailsViewModel @Inject constructor(
         }
     }
 
+    /** The order's merchant: the provider's answer, else the name saved with the card (CardsRelay sends none). */
+    private fun merchantNameOf(giftCard: GiftCardInfo): String? =
+        giftCard.merchantName?.takeIf { it.isNotBlank() }
+            ?: uiState.value.giftCards.firstNotNullOfOrNull { card -> card.merchantName.takeIf { it.isNotBlank() } }
+
     private suspend fun serviceOf(txid: String) = withContext(Dispatchers.IO) {
         metadataProvider.getTransactionMetadata(txid)?.service
     }
@@ -390,7 +395,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                                     ).toDouble() / 1000,
                                                 AnalyticsConstants.Parameter.ARG1 to "CTX",
                                                 AnalyticsConstants.Parameter.ARG2 to (
-                                                    giftCard.merchantName ?: "unknown merchant"
+                                                    merchantNameOf(giftCard) ?: "unknown merchant"
                                                     )
                                             )
                                         )
@@ -430,7 +435,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 analyticsService.logError(
                                     CTXSpendException("CTXSpend returned error: $outcome", giftCard, ""),
                                     "CTX returned error: $outcome ${
-                                    giftCard.merchantName
+                                    merchantNameOf(giftCard)
                                     } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
                                 )
                                 val state = uiState.value.copy(
@@ -608,7 +613,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                                 ).toDouble() / 1000,
                                             AnalyticsConstants.Parameter.ARG1 to providerName,
                                             AnalyticsConstants.Parameter.ARG2 to (
-                                                giftCard.merchantName ?: "unknown merchant"
+                                                merchantNameOf(giftCard) ?: "unknown merchant"
                                                 )
                                         )
                                     )
@@ -699,7 +704,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     analyticsService.logError(
                                         CTXSpendException("$providerName returned error: rejected", giftCard, ""),
                                         "$providerName returned error: rejected ${
-                                        giftCard.merchantName
+                                        merchantNameOf(giftCard)
                                         } for ${giftCard.fiatAmount} ${giftCard.fiatCurrency}"
                                     )
                                 }

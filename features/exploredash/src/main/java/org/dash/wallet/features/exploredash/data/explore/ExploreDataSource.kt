@@ -385,8 +385,13 @@ open class MerchantAtmDataSource @Inject constructor(
                 }
             }
             else -> {
-                // Fallback case for territory-based filtering
-                val types = listOf(MerchantType.PHYSICAL, MerchantType.ONLINE, MerchantType.BOTH)
+                // Fallback case for territory-based filtering: the types observeMerchantsPaging lists, so
+                // Nearby does not count online merchants its list leaves out
+                val types = if (type == MerchantType.PHYSICAL) {
+                    listOf(MerchantType.PHYSICAL, MerchantType.BOTH)
+                } else {
+                    listOf(MerchantType.PHYSICAL, MerchantType.ONLINE, MerchantType.BOTH)
+                }
 
                 if (query.isNotBlank()) {
                     merchantDao.searchByTerritoryResultCount(

@@ -19,6 +19,7 @@ package org.dash.wallet.features.exploredash.repository
 
 import androidx.annotation.StringRes
 import com.google.gson.Gson
+import com.google.gson.stream.MalformedJsonException
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.util.ResourceString
@@ -51,6 +52,9 @@ class CTXSpendException(
     var resourceString: ResourceString? = null
     var giftCardResponse: GiftCardInfo? = null
     var txId: String? = null
+
+    /** The provider's own explanation, written for the buyer, when it did not come in a JSON error body. */
+    var providerReason: String? = null
 
     /** The order was not fulfilled but its payment is being, or has been, refunded: nothing for the user to do. */
     var isRefund: Boolean = false
@@ -122,6 +126,14 @@ class CTXSpendException(
         }
     val isNetworkError: Boolean
         get() = cause?.let { it is SSLHandshakeException } ?: false
+
+    /**
+     * The provider's answer never arrived (no connection, a timeout, a connection cut off). A cause that is
+     * another provider error, or JSON that could not be read, means there was an answer.
+     */
+    val isNoResponse: Boolean
+        get() = errorCode == null &&
+            cause.let { it is IOException && it !is CTXSpendException && it !is MalformedJsonException }
     val isRegionNotAllowed: Boolean
         get() = errorBody == "Client Transactions Not Allowed For This Region"
 

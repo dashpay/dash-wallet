@@ -752,4 +752,35 @@ class DashSpendViewModelTest {
         assertEquals(3.0, viewModel.giftCardMerchant.value?.minCardPurchase)
         assertEquals(2000.0, viewModel.giftCardMerchant.value?.maxCardPurchase)
     }
+
+    @Test
+    fun aReportOnASavedOrder_takesTheMerchantAndAmountsFromItsCards() {
+        val txId = "ab".repeat(32)
+        val cards = listOf(25.0, 25.0, 50.0).mapIndexed { index, price ->
+            GiftCard.fromHex(txId, merchantName = "Brinker", price = price, note = "order-1", index = index)
+        }
+        val viewModel = viewModel(mock())
+        assertTrue(viewModel.createReportEmail(null).contains("No merchant selected"))
+
+        // another merchant left selected on the purchase screen is not the order's
+        viewModel.setGiftCardMerchant(merchant())
+        viewModel.setGiftCardOrderInfo(FiatValue.parseFiat("USD", "40"), 1)
+        val report = viewModel.createReportEmail(null, cards)
+
+        assertTrue(report.contains("name: Brinker"))
+        assertTrue(report.contains("amount(s) entered: 25.0, 50.0"))
+        assertTrue(report.contains("quantity: 2, 1"))
+        assertTrue(report.contains("order: order-1"))
+        assertFalse(report.contains("Home Depot"))
+    }
+
+    @Test
+    fun aReportOnARestoredOrder_doesNotGiveAnUnknownAmountAsZero() {
+        val card = GiftCard.fromHex("ab".repeat(32), merchantName = "Brinker", note = "order-1")
+
+        val report = viewModel(mock()).createReportEmail(null, listOf(card))
+
+        assertTrue(report.contains("amount(s) entered: N/A"))
+        assertTrue(report.contains("quantity: 1"))
+    }
 }
