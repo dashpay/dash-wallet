@@ -37,7 +37,11 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -314,6 +318,69 @@ class VoteFailureOutputTest {
         coVerify(exactly = 0) { voteDao.insert(any()) }
     }
 
+    @Test
+    fun `a second batch casts nothing until the first has written its rows`() = runBlocking {
+        // Two submissions naming the same poll are two works. Interleaved, the second could
+        // read the vote table before the first has recorded what it cast.
+        val events = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val voteDao = mockk<UsernameVoteDao>(relaxed = true) {
+            coEvery { insert(any()) } coAnswers {
+                events.add("row")
+                Unit
+            }
+        }
+        val firstIsCasting = CompletableDeferred<Unit>()
+        val firstMayFinish = CompletableDeferred<Unit>()
+        val secondIsCasting = CompletableDeferred<Unit>()
+        val firstBroadcaster = mockk<PlatformBroadcastService> {
+            coEvery { broadcastUsernameVotes(any(), any(), any()) } coAnswers {
+                events.add("first casts")
+                firstIsCasting.complete(Unit)
+                firstMayFinish.await()
+                listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, null))
+            }
+        }
+        val secondBroadcaster = mockk<PlatformBroadcastService> {
+            coEvery { broadcastUsernameVotes(any(), any(), any()) } coAnswers {
+                events.add("second casts")
+                secondIsCasting.complete(Unit)
+                listOf(CastVoteResult("a1ice", UsernameVoteChoice.Lock, null))
+            }
+        }
+
+        val first = async(Dispatchers.Default) { newWorker(firstBroadcaster, voteDao).doWorkWithBaseProgress() }
+        firstIsCasting.await()
+        val second = async(Dispatchers.Default) { newWorker(secondBroadcaster, voteDao).doWorkWithBaseProgress() }
+        val castWhileTheFirstWasRunning = withTimeoutOrNull(500) { secondIsCasting.await() } != null
+        firstMayFinish.complete(Unit)
+        first.await()
+        second.await()
+
+        assertFalse(castWhileTheFirstWasRunning)
+        assertEquals(listOf("first casts", "row", "second casts", "row"), events.toList())
+    }
+
+    private fun newWorker(
+        broadcaster: PlatformBroadcastService,
+        voteDao: UsernameVoteDao,
+        input: Data = workDataOf(
+            BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS to arrayOf("a1ice"),
+            BroadcastUsernameVotesWorker.KEY_LABELS to arrayOf("Alice"),
+            BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES to arrayOf("Abstain"),
+            BroadcastUsernameVotesWorker.KEY_MASTERNODE_KEYS to emptyArray<String>(),
+            BroadcastUsernameVotesWorker.KEY_QUICK_VOTING to true
+        ),
+        analytics: AnalyticsService = mockk(relaxed = true)
+    ): BroadcastUsernameVotesWorker {
+        val parameters = mockk<WorkerParameters>(relaxed = true) {
+            every { inputData } returns input
+        }
+        return BroadcastUsernameVotesWorker(
+            RuntimeEnvironment.getApplication(), parameters, analytics, broadcaster,
+            mockk(relaxed = true), mockk(relaxed = true), voteDao
+        )
+    }
+
     private fun failedOutput(error: Exception): Data {
         val result = runWorker(listOf(CastVoteResult("a1ice", UsernameVoteChoice.Abstain, error)))
         assertTrue(result is ListenableWorker.Result.Failure)
@@ -337,9 +404,6 @@ class VoteFailureOutputTest {
             BroadcastUsernameVotesWorker.KEY_MASTERNODE_KEYS to emptyArray<String>(),
             BroadcastUsernameVotesWorker.KEY_QUICK_VOTING to true
         )
-        val parameters = mockk<WorkerParameters>(relaxed = true) {
-            every { inputData } returns input
-        }
         val broadcaster = mockk<PlatformBroadcastService>()
         if (thrown == null) {
             coEvery { broadcaster.broadcastUsernameVotes(any(), any(), any()) } returns
@@ -347,10 +411,6 @@ class VoteFailureOutputTest {
         } else {
             coEvery { broadcaster.broadcastUsernameVotes(any(), any(), any()) } throws thrown
         }
-        val worker = BroadcastUsernameVotesWorker(
-            RuntimeEnvironment.getApplication(), parameters, analytics, broadcaster,
-            mockk(relaxed = true), mockk(relaxed = true), voteDao
-        )
-        worker.doWorkWithBaseProgress()
+        newWorker(broadcaster, voteDao, input, analytics).doWorkWithBaseProgress()
     }
 }

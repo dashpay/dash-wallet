@@ -34,6 +34,8 @@ import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
 import de.schildbach.wallet.service.platform.sdk.isSubmissionOutcomeUnconfirmed
 import de.schildbach.wallet.service.work.BaseWorker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.DumpedPrivateKey
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
@@ -57,6 +59,22 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
         const val KEY_VOTE_CHOICES = "BroadcastUsernameVotesWorker.VOTE_CHOICES"
         const val KEY_MASTERNODE_KEYS = "BroadcastUsernameVotesWorker.MASTERNODE_KEYS"
         const val KEY_QUICK_VOTING = "BroadcastUsernameVotesWorker.QUICK_VOTING"
+
+        /**
+         * Lets one batch of votes run at a time in this process, from its first cast to its
+         * last row in `username_votes`.
+         *
+         * Every submission is a work of its own (a new id each time), so two batches that
+         * name the same poll can be running together. A batch writes its rows after its last
+         * cast, and for an already-cast vote it reads the table before it writes. Interleaved
+         * with another batch that would
+         * - record a choice Platform has since replaced as the newest one, and
+         * - write the same vote twice, once from each batch, which spends one of the five
+         *   votes the list counts.
+         *
+         * Only this worker casts votes and writes these rows.
+         */
+        private val oneBatchAtATime = Mutex()
     }
 
     override suspend fun doWorkWithBaseProgress(): Result {
@@ -70,6 +88,19 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             ?: return Result.failure(workDataOf(KEY_ERROR_MESSAGE to "missing KEY_MASTERNODE_KEYS parameter"))
         val isQuickVoting = inputData.getBoolean(KEY_QUICK_VOTING, false)
 
+        return oneBatchAtATime.withLock {
+            castAndRecord(normalizedLabels, labels, voteChoices, masternodeKeys, isQuickVoting)
+        }
+    }
+
+    /** Casts the batch and writes its rows. Called by one batch at a time: see [oneBatchAtATime]. */
+    private suspend fun castAndRecord(
+        normalizedLabels: Array<String>,
+        labels: Array<String>,
+        voteChoices: Array<String>,
+        masternodeKeys: Array<String>,
+        isQuickVoting: Boolean
+    ): Result {
         return try {
             val labelMap = hashMapOf<String, String>()
             normalizedLabels.forEachIndexed { i, normalizedLabel ->  labelMap[normalizedLabel] = labels[i] }
