@@ -95,6 +95,10 @@ internal fun TrackedAssetLock.isOwnTopUpResumeCandidate(registrationIndex: Int, 
             else -> false
         }
 
+/** Whether this lock is the one at [outPoint] (wire-order txid, vout); false for a null [outPoint]. */
+internal fun TrackedAssetLock.isAt(outPoint: Pair<ByteArray, Int>?): Boolean =
+    outPoint != null && outpointTxid.contentEquals(outPoint.first) && outpointVout == outPoint.second
+
 /**
  * The asset lock of the own identity's top-up among [rows] (the bound wallet's `asset_locks` rows
  * at the identity's registration index), or null. Only a top-up row
@@ -202,6 +206,13 @@ internal interface TransparentTopUpSource {
         identityId: ByteArray,
         lock: TrackedAssetLock
     ): Long?
+
+    /**
+     * The `asset_locks.statusRaw` of [walletIdHex]'s asset lock [outPointHex]
+     * (`"<display-txid>:<vout>"`), from the SDK's Room table, which keeps consumed rows; null
+     * when that wallet has no such row. Throws when it cannot be read.
+     */
+    suspend fun topUpAssetLockStatus(walletIdHex: String, outPointHex: String): Int?
 }
 
 /** Production [TransparentTopUpSource]: boots the SDK on demand. */
@@ -288,6 +299,14 @@ internal class DashSdkTransparentTopUpSource(
             lock,
             manager.mnemonicResolverHandle
         )
+    }
+
+    override suspend fun topUpAssetLockStatus(walletIdHex: String, outPointHex: String): Int? {
+        val walletId = walletId(walletIdHex)
+        val db = checkNotNull(service.databaseOrNull()) { "SDK database not available" }
+        return db.assetLockDao().getByOutPointHex(outPointHex)
+            ?.takeIf { it.walletId.contentEquals(walletId) }
+            ?.statusRaw
     }
 }
 
@@ -403,7 +422,13 @@ class SdkTransparentTopUp internal constructor(
      */
     private val freshFundingBlocked: suspend () -> Boolean = { false },
     /** Shared with a resubmission's reactivation; see [de.schildbach.wallet.payments.FundingSelectionLock]. */
-    private val fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock
+    private val fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock,
+    /**
+     * Runs the resume-or-build decision and its call with no top-up recovery drain pass in
+     * progress ([SdkTopUpRecoveryService.excludingDrain]). Not reentrant. Default: no drain to
+     * exclude (host tests that do not exercise it).
+     */
+    private val excludingDrain: suspend (suspend () -> SdkWriteResult<Long>) -> SdkWriteResult<Long> = { it() }
 ) {
     @Inject
     constructor(
@@ -411,7 +436,8 @@ class SdkTransparentTopUp internal constructor(
         sdkL1SendService: SdkL1SendService,
         topUpsDao: TopUpsDao,
         assetLockKindResolver: AssetLockKindResolver,
-        fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate
+        fundingGate: de.schildbach.wallet.payments.PendingPaymentFundingGate,
+        topUpRecovery: SdkTopUpRecoveryService
     ) : this(
         source = DashSdkTransparentTopUpSource(sdkService),
         cutoverCommitted = { sdkL1SendService.cutoverCommitted() },
@@ -422,7 +448,8 @@ class SdkTransparentTopUp internal constructor(
             assetLockKindResolver.seed(displayHex, kind)
         },
         freshFundingBlocked = { fundingGate.isFreshFundingBlocked() },
-        fundingSelection = fundingGate.selectionLock
+        fundingSelection = fundingGate.selectionLock,
+        excludingDrain = { block -> topUpRecovery.excludingDrain(block) }
     )
 
     /** Test seam: the funding call blocks on network I/O — keep it off main. */
@@ -679,6 +706,51 @@ class SdkTransparentTopUp internal constructor(
             return notBroadcast("identity resolution failed", t)
         } ?: return notBroadcast("identity not managed by the SDK (no registration index)", null)
 
+        // The lock open for this identity when this request began, read BEFORE waiting for a
+        // drain pass: a pass already running may complete it while this request waits, and it
+        // answers this request as much as a lock still open would ([resumeOrBuildTopUp]). A
+        // failed read cannot prove no lock exists: nothing is built.
+        val openAtStart = try {
+            source.unresolvedTopUpAssetLock(walletId, ref.registrationIndex, ref.identityId)
+                ?.takeUnless { it.isAt(skipLockOutpoint) }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            return notBroadcast("resume-gate recovery lookup failed", t)
+        }
+        // The gate's own read and the resume or build it decides run with no recovery drain in
+        // between (#1710): a drain consuming the lock found here would otherwise leave this
+        // request rebuilding over it.
+        return excludingDrain {
+            resumeOrBuildTopUp(
+                walletId,
+                ref,
+                idBase58,
+                amountDuffs,
+                newUserIntent,
+                openAtStart,
+                skipLockOutpoint,
+                onLockTxId,
+                onResumedEarlier
+            )
+        }
+    }
+
+    /**
+     * [topUpTransparent]'s resume gate and funding spend, run under [excludingDrain]. The
+     * self-retry after a consumed lock runs here again, inside the same exclusion (it is not
+     * reentrant). [openAtStart]: the lock the read before the wait found, or null.
+     */
+    private suspend fun resumeOrBuildTopUp(
+        walletId: String,
+        ref: ManagedIdentityRef,
+        idBase58: String,
+        amountDuffs: Long,
+        newUserIntent: Boolean,
+        openAtStart: TrackedAssetLock?,
+        skipLockOutpoint: Pair<ByteArray, Int>?,
+        onLockTxId: (String) -> Unit,
+        onResumedEarlier: () -> Unit
+    ): SdkWriteResult<Long> {
         // MANDATORY RESUME GATE — runs BEFORE the plain funding call. If a
         // killed prior attempt already built (and maybe broadcast) a top-up
         // asset lock for THIS registration index, resume it (re-consumes the
@@ -688,19 +760,52 @@ class SdkTransparentTopUp internal constructor(
             source.unresolvedTopUpAssetLock(walletId, ref.registrationIndex, ref.identityId)
                 // Drop a lock Platform already rejected as consumed on this
                 // call's first pass: it is stale bookkeeping, not a resumable
-                // candidate, and re-picking it would fail forever (the SDK
-                // never marks it consumed locally — platform ask on MO-998).
-                ?.takeUnless { lock ->
-                    skipLockOutpoint?.let { (txid, vout) ->
-                        lock.outpointTxid.contentEquals(txid) && lock.outpointVout == vout
-                    } == true
-                }
+                // candidate, and re-picking it would fail forever. The SDK does
+                // not mark it consumed: it records it "recovered from chain"
+                // (status 5, consumption unknown), which the recovery list
+                // still offers.
+                ?.takeUnless { it.isAt(skipLockOutpoint) }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             // A failed recovery lookup cannot prove no lock exists — refuse the
             // FRESH build rather than risk a double-pay. Retry-safe: nothing
             // was spent.
             return notBroadcast("resume-gate recovery lookup failed", t)
+        }
+
+        // The lock open when this request began is no longer the one the gate offers: it may
+        // have left the open list while this request waited for a drain pass. Its stored status
+        // decides, and nothing is built in any case but the first:
+        // - still open (only no longer the first offered): the gate goes on with what it found;
+        // - consumed: that earlier top-up completed and answers this request;
+        // - refunded: it paid nothing and its coins came back; this request built nothing;
+        // - no row, another status, or a status that cannot be read: whether it paid is unknown.
+        //   Ambiguous, not "nothing sent": a later attempt reading "nothing sent" would build a
+        //   second lock while this one may have been credited.
+        if (openAtStart != null && existingLock?.isAt(openAtStart.outpointTxid to openAtStart.outpointVout) != true) {
+            val outcome = try {
+                leftLockOutcome(source.topUpAssetLockStatus(walletId, openAtStart.outPointKey()))
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                log.warn("top-up lock status unreadable after waiting for top-up recovery", t)
+                return SdkWriteResult.Ambiguous(t)
+            }
+            when (outcome) {
+                LeftLockOutcome.COMPLETED -> {
+                    log.info("an earlier top-up lock at index {} was completed while this top-up waited", ref.registrationIndex)
+                    labelCreditedLock(openAtStart, idBase58, onLockTxId)
+                    if (newUserIntent) onResumedEarlier()
+                    return SdkWriteResult.Broadcast(BALANCE_ALREADY_CREDITED)
+                }
+                LeftLockOutcome.STILL_OPEN -> if (existingLock == null) {
+                    return notBroadcast("a tracked top-up lock is open but not offered for resume", null)
+                }
+                LeftLockOutcome.REFUNDED ->
+                    return notBroadcast("the earlier top-up lock was refunded while this top-up waited", null)
+                LeftLockOutcome.UNKNOWN -> return SdkWriteResult.Ambiguous(
+                    IllegalStateException("an earlier top-up lock left the open list with an unknown outcome")
+                )
+            }
         }
 
         // A fresh lock below Platform's minimum would be broadcast and then rejected: refuse it
@@ -752,14 +857,19 @@ class SdkTransparentTopUp internal constructor(
             //   the same tap (one tap, two charges).
             //
             // - A NEW user intent (first execution of a fresh purchase): the
-            //   consumed lock PREDATES this request — stale bookkeeping from
-            //   an earlier purchase (the SDK never marks it consumed locally,
-            //   platform ask on MO-998), so the resume gate would keep picking
-            //   this dead lock and every future purchase would fail. Treat it
-            //   as "not a resumable candidate" and retry the pipeline ONCE,
-            //   which then takes the fresh-build branch. Safe: the rejection
-            //   proves the lock's outputs are spent, and the flag stops it
-            //   from ever looping.
+            //   consumed lock PREDATES this request. Not yet known stale (the
+            //   lock was not "recovered from chain", status 5, both when this
+            //   request began and in the snapshot resumed): this rejection is
+            //   the first anyone learns it completed, so that earlier top-up
+            //   answers this request and nothing is built. Known stale: the
+            //   SDK records a lock so after Platform's first such rejection
+            //   (or a restore rebuilt it), and the recovery list keeps
+            //   offering it, so the resume gate would keep picking this dead
+            //   lock and every future purchase would fail. Treat that one as
+            //   "not a resumable candidate" and retry the pipeline ONCE, which
+            //   then takes the fresh-build branch. Safe: the rejection proves
+            //   the lock's outputs are spent, and the flag stops it from ever
+            //   looping.
             if (existingLock != null && isAlreadyConsumed(t) && skipLockOutpoint == null) {
                 if (!newUserIntent) {
                     log.warn(
@@ -769,28 +879,34 @@ class SdkTransparentTopUp internal constructor(
                     )
                     // Same best-effort Topup labelling as the success tail —
                     // the attempt that actually credited died before recording.
-                    try {
-                        val lockTxidDisplayHex = displayHexOf(existingLock.outpointTxid)
-                        onLockTxId(lockTxidDisplayHex)
-                        seedAssetLockKind(lockTxidDisplayHex, AssetLockKind.TOPUP)
-                        recordTopUp(lockTxidDisplayHex, idBase58)
-                    } catch (t2: Throwable) {
-                        if (t2 is CancellationException) throw t2
-                        log.warn("failed to capture/record the already-credited top-up asset-lock txid", t2)
-                    }
+                    labelCreditedLock(existingLock, idBase58, onLockTxId)
                     // The rejection proved consumption, not a balance — report
                     // the sentinel; the credits are on the identity regardless.
                     return SdkWriteResult.Broadcast(BALANCE_ALREADY_CREDITED)
                 }
+                // [existingLock] is the snapshot read before this resume. Not known stale
+                // ([isKnownStaleWhenConsumed]): this rejection is the first anyone learns that
+                // lock completed (a submission whose result was lost), or a drain learned it
+                // while this request waited. That earlier top-up answers this request.
+                val statusAtStart = openAtStart?.takeIf { it.isAt(existingLock.outpointTxid to existingLock.outpointVout) }?.status
+                if (!existingLock.isKnownStaleWhenConsumed(statusAtStart)) {
+                    log.info("an earlier top-up lock at index {} had already completed", ref.registrationIndex)
+                    labelCreditedLock(existingLock, idBase58, onLockTxId)
+                    onResumedEarlier()
+                    return SdkWriteResult.Broadcast(BALANCE_ALREADY_CREDITED)
+                }
                 log.warn(
-                    "resume hit an already-consumed lock at index {} (its credits landed earlier); " +
-                        "ignoring that stale tracked lock and building fresh",
+                    "resume hit a known stale already-consumed lock at index {}; " +
+                        "ignoring that tracked lock and building fresh",
                     ref.registrationIndex
                 )
-                return topUpTransparent(
-                    identityIdBase58,
+                return resumeOrBuildTopUp(
+                    walletId,
+                    ref,
+                    idBase58,
                     amountDuffs,
                     newUserIntent,
+                    openAtStart = null,
                     skipLockOutpoint = existingLock.outpointTxid to existingLock.outpointVout,
                     onLockTxId = onLockTxId,
                     onResumedEarlier = onResumedEarlier
@@ -874,6 +990,22 @@ class SdkTransparentTopUp internal constructor(
         // it locked), not a top-up of amountDuffs. (On a rerun the lock is this request's own.)
         if (existingLock != null && newUserIntent) onResumedEarlier()
         return SdkWriteResult.Broadcast(newBalance)
+    }
+
+    /**
+     * Best-effort "Topup" labelling of the own top-up [lock] whose credits landed without this
+     * call recording them: its txid to [onLockTxId], the kind seed and the `topups` row.
+     */
+    private suspend fun labelCreditedLock(lock: TrackedAssetLock, idBase58: String, onLockTxId: (String) -> Unit) {
+        try {
+            val lockTxidDisplayHex = displayHexOf(lock.outpointTxid)
+            onLockTxId(lockTxidDisplayHex)
+            seedAssetLockKind(lockTxidDisplayHex, AssetLockKind.TOPUP)
+            recordTopUp(lockTxidDisplayHex, idBase58)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("failed to capture/record the already-credited top-up asset-lock txid", t)
+        }
     }
 
     private fun notBroadcast(reason: String, cause: Throwable?): SdkWriteResult.NotBroadcast {
