@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import org.bitcoinj.core.NetworkParameters
 import org.bitcoinj.evolution.SimplifiedMasternodeListManager
 import de.schildbach.wallet.data.WalletData
+import de.schildbach.wallet.service.platform.sdk.SdkQuorumDataSource
 import org.dashj.platform.dapiclient.DapiClient
 import org.dashj.platform.dashpay.ContactRequests
 import org.dashj.platform.dashpay.Profiles
@@ -121,25 +122,39 @@ internal fun resolveHasApp(
  * service is injected: its constructor loads `libsdklib`.
  *
  * [creationLock] guards creating and publishing [legacyClient] and storing and applying
- * [masternodeListManager], so concurrent first callers get one client, and the latest manager and
- * the Sakura address handling are attached before the client is visible. Code run under the lock
- * touches only the client being wired (constructor, field setters, address-provider replacement):
- * nothing that calls back into this service or blocks on the network. Quorum lookups are served by
+ * [masternodeListManager], so concurrent first callers get one client, and a masternode-list manager
+ * and the Sakura address handling are attached before the client is visible: the latest one supplied
+ * through [setMasternodeListManager], or, when none was, the SDK-sourced bridge from
+ * [quorumBridgeFactory] (`SdkQuorumDataSource.createMasternodeListManager`). So the client has a
+ * quorum source without waiting for `BlockchainServiceImpl`, which may start late or not at all in a
+ * background process; a later [setMasternodeListManager] still replaces it. The bridge only serves
+ * keys from an SDK that is already running: a proved legacy read made before the SDK has started
+ * still finds no quorum (a "not found", not a throw).
+ *
+ * Code run under the lock touches only the client being wired (constructor, bridge construction,
+ * field setters, address-provider replacement): nothing that calls back into this service or blocks
+ * on the network; the bridge fetches keys lazily, on its first lookup. Quorum lookups are served by
  * the legacy client's own provider, which reads the manager handed to `Platform.setMasternodeListManager`.
  */
 class PlatformServiceImplementation internal constructor(
     val walletDataProvider: WalletData,
     private val systemContractIds: SystemContractIds,
     private val platformSupported: Boolean,
-    private val clientFactory: (NetworkParameters) -> Platform
+    private val clientFactory: (NetworkParameters) -> Platform,
+    private val quorumBridgeFactory: () -> SimplifiedMasternodeListManager
 ) : PlatformService {
 
     @Inject
-    constructor(walletDataProvider: WalletData, systemContractIds: SystemContractIds) : this(
+    constructor(
+        walletDataProvider: WalletData,
+        systemContractIds: SystemContractIds,
+        sdkQuorumDataSource: SdkQuorumDataSource
+    ) : this(
         walletDataProvider,
         systemContractIds,
         Constants.SUPPORTS_PLATFORM,
-        ::createNetworkPlatform
+        ::createNetworkPlatform,
+        sdkQuorumDataSource::createMasternodeListManager
     )
 
     private val creationLock = Any()
@@ -152,8 +167,11 @@ class PlatformServiceImplementation internal constructor(
     private var masternodeListManager: SimplifiedMasternodeListManager? = null
 
     /**
-     * The legacy client, created on the first call (null when Platform is not supported). A
-     * failing constructor or wiring publishes nothing and propagates; the next call retries.
+     * The legacy client, created on the first call (null when Platform is not supported), with the
+     * latest supplied manager or, when none was supplied, a new SDK-sourced bridge (not stored:
+     * nothing else reads it, and a later [setMasternodeListManager] replaces it on the client). A
+     * failing constructor, bridge factory or wiring publishes nothing and propagates; the next call
+     * retries.
      */
     private fun legacyClientOrNull(): Platform? {
         if (!platformSupported) return null
@@ -161,7 +179,7 @@ class PlatformServiceImplementation internal constructor(
         synchronized(creationLock) {
             legacyClient?.let { return it }
             val created = clientFactory(params)
-            masternodeListManager?.let { applyMasternodeListManager(created, it) }
+            applyMasternodeListManager(created, masternodeListManager ?: quorumBridgeFactory())
             legacyClient = created
             return created
         }
