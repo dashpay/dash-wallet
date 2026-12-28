@@ -340,9 +340,16 @@ class PlatformDocumentBroadcastService @Inject constructor(
         // answers "none" while the SDK is down, which this work would report as a final failure.
         sdkVoteCasting.ensureSdkStarted()
         val votes = arrayListOf<CastVoteResult>()
+        // The caller stores one entry per masternode, so a key that controls several masternodes
+        // arrives once for each. Each occurrence looks up all of them: without this the second
+        // would cast every vote of the first again.
+        val votingKeysSeen = hashSetOf<KeyId>()
         masternodeKeys.forEach { masternodeKeyBytes ->
             val masternodeKey = ECKey.fromPrivate(masternodeKeyBytes)
             val votingKeyId = KeyId.fromBytes(masternodeKey.pubKeyHash)
+            if (!votingKeysSeen.add(votingKeyId)) {
+                return@forEach
+            }
             // dashj first (pre-cutover behavior unchanged); once dashj sync is
             // held its masternode list is empty, so fall back to the SDK's DML
             // lookup.

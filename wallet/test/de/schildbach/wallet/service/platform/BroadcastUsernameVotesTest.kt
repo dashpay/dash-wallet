@@ -118,6 +118,46 @@ class BroadcastUsernameVotesTest {
     }
 
     @Test
+    fun aKeyGivenOncePerMasternode_castsEachVoteOnce() = runBlocking {
+        // The caller stores one entry per masternode, so a key that controls two arrives twice.
+        masternodesOfTheKey(firstMasternode, secondMasternode)
+        everyVoteIsAccepted()
+
+        val results = service().broadcastUsernameVotes(
+            listOf("a11ce"),
+            listOf(towardsAlice),
+            listOf(keyBytes, keyBytes.copyOf())
+        )
+
+        assertEquals(2, results.size)
+        coVerify(exactly = 1) { voteCasting.castVote("a11ce", towardsAlice, firstMasternode, any()) }
+        coVerify(exactly = 1) { voteCasting.castVote("a11ce", towardsAlice, secondMasternode, any()) }
+    }
+
+    @Test
+    fun twoDifferentKeys_eachCastForTheirOwnMasternode() = runBlocking {
+        val otherKey = ECKey()
+        masternodesOfTheKey(firstMasternode)
+        every { masternodes.proTxHashesByVotingKey(match { it.contentEquals(otherKey.pubKeyHash) }) } returns
+            listOf(secondMasternode)
+        everyVoteIsAccepted()
+
+        val results = service().broadcastUsernameVotes(
+            listOf("a11ce"),
+            listOf(towardsAlice),
+            listOf(keyBytes, otherKey.privKeyBytes)
+        )
+
+        assertEquals(2, results.size)
+        coVerify(exactly = 1) {
+            voteCasting.castVote("a11ce", towardsAlice, firstMasternode, match { it.contentEquals(keyBytes) })
+        }
+        coVerify(exactly = 1) {
+            voteCasting.castVote("a11ce", towardsAlice, secondMasternode, match { it.contentEquals(otherKey.privKeyBytes) })
+        }
+    }
+
+    @Test
     fun aRejectedVote_isInItsResult_andTheRestAreStillCast() = runBlocking {
         masternodesOfTheKey(firstMasternode)
         val rejection = IllegalStateException("Masternode vote is already present")
