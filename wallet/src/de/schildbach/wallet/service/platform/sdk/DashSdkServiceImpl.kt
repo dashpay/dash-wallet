@@ -1823,7 +1823,8 @@ class DashSdkServiceImpl @Inject constructor(
     private suspend fun bootstrap(): SdkRuntime {
         val settings = sdkNetworkSettings(
             Constants.NETWORK_PARAMETERS, BuildConfig.DEVNET_QUORUM_URL,
-            BuildConfig.DEVNET_LLMQ_SIZE, BuildConfig.DEVNET_LLMQ_THRESHOLD
+            BuildConfig.DEVNET_LLMQ_SIZE, BuildConfig.DEVNET_LLMQ_THRESHOLD,
+            txMetadataBroadcastTest = BuildConfig.TX_METADATA_BROADCAST_TEST
         )
         val network = settings.config.network
         log.info(

@@ -25,6 +25,8 @@ import de.schildbach.wallet.database.dao.TransactionMetadataChangeCacheDao
 import de.schildbach.wallet.database.dao.TransactionMetadataDao
 import de.schildbach.wallet.rates.ExchangeRatesRepository
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.TxMetadataPublishStatus
+import de.schildbach.wallet.service.platform.TxMetadataRestoreStatus
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -77,6 +79,7 @@ class TransactionMetadataSettingsViewModelTest {
         every { observeTransactionMetadataSettings() } returns flowOf(TransactionMetadataSettings())
         every { observe(DashPayConfig.TRANSACTION_METADATA_LAST_PAST_SAVE) } returns flowOf(null)
         every { observe(DashPayConfig.TRANSACTION_METADATA_SAVE_AFTER) } returns flowOf(null)
+        every { observe(DashPayConfig.TRANSACTION_METADATA_FUTURE_FAILED) } returns flowOf(null)
         every { observe(DashPayConfig.TRANSACTION_METADATA_SAVE_TO_NETWORK) } returns flowOf(null)
     }
     private val walletUIConfig = mockk<WalletUIConfig> {
@@ -85,7 +88,11 @@ class TransactionMetadataSettingsViewModelTest {
     private val transactionMetadataDao = mockk<TransactionMetadataDao> {
         every { observeByTimestampRange(any(), any()) } returns emptyFlow()
     }
+    private val publishStatus = MutableStateFlow<TxMetadataPublishStatus?>(null)
+    private val restore = MutableStateFlow(TxMetadataRestoreStatus())
     private val platformSyncService = mockk<PlatformSyncService> {
+        every { txMetadataRestoreStatus } returns restore
+        every { txMetadataPublishStatus } returns publishStatus
         coEvery { getUnsavedTransactions() } returns Pair(emptyList(), 0L)
     }
     private val continuation = mockk<WorkContinuation> {
@@ -120,12 +127,52 @@ class TransactionMetadataSettingsViewModelTest {
     )
 
     @Test
+    fun pendingConfirmationSurvivesReopenAndDoesNotChangeLastSaveOrRestore() = runTest(dispatcher) {
+        val vm = viewModel()
+        advanceUntilIdle()
+        publishStatus.value = TxMetadataPublishStatus.RETRY_QUEUED
+        advanceUntilIdle()
+        val reopened = viewModel()
+        advanceUntilIdle()
+        assertEquals(TxMetadataPublishStatus.RETRY_QUEUED, reopened.uiState.value.publishStatus)
+        assertEquals(0L, reopened.uiState.value.lastSaveDate)
+        assertNull(reopened.uiState.value.lastSaveWorkId)
+        publishStatus.value = TxMetadataPublishStatus.CHECKING
+        advanceUntilIdle()
+        assertEquals(TxMetadataPublishStatus.CHECKING, vm.uiState.value.publishStatus)
+        assertEquals(TxMetadataRestoreStatus(), vm.uiState.value.restoreStatus)
+        publishStatus.value = null
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.publishStatus)
+        assertNull(reopened.uiState.value.publishStatus)
+        verify(exactly = 0) { publishOperation.create(any()) }
+    }
+
+    @Test
+    fun restoreProgressAndFailureSurviveReopeningWithoutChangingSaveSettings() = runTest(dispatcher) {
+        val vm = viewModel()
+        advanceUntilIdle()
+        vm.updatePreferences(TransactionMetadataSettings(saveToNetwork = true, savePrivateMemos = true))
+        val draft = vm.uiState.value.settings
+        restore.value = TxMetadataRestoreStatus(phase = TxMetadataRestoreStatus.Phase.FETCHING, pages = 1, fetched = 100)
+        advanceUntilIdle()
+        assertEquals(restore.value, vm.uiState.value.restoreStatus)
+        restore.value = restore.value.copy(result = TxMetadataRestoreStatus.Result.FAILED)
+        advanceUntilIdle()
+        assertEquals(draft, vm.uiState.value.settings)
+        assertEquals(restore.value, vm.uiState.value.restoreStatus)
+        val reopened = viewModel()
+        advanceUntilIdle()
+        assertEquals(restore.value, reopened.uiState.value.restoreStatus)
+    }
+
+    @Test
     fun saveToNetwork_survivesViewModelClearedMidWrite() = runTest(dispatcher) {
-        // Park the save on its first DataStore read, where the old code lost it.
+        // Park the save on its first DataStore write, where the old code lost it.
         val gate = CompletableDeferred<Unit>()
-        coEvery { dashPayConfig.getTransactionMetadataSettings() } coAnswers {
+        coEvery { dashPayConfig.setTransactionMetadataSettings(any()) } coAnswers {
             gate.await()
-            TransactionMetadataSettings()
+            Unit
         }
         val viewModel = viewModel()
         advanceUntilIdle()
@@ -172,13 +219,13 @@ class TransactionMetadataSettingsViewModelTest {
 
     @Test
     fun saveToNetwork_savesFromTwoScreensRunInSubmissionOrder() = runTest(dispatcher) {
-        // The first screen's save parks on its first DataStore read; the
+        // The first screen's save parks on its first DataStore write; the
         // reopened screen's save is submitted behind it.
         val gate = CompletableDeferred<Unit>()
         var reads = 0
-        coEvery { dashPayConfig.getTransactionMetadataSettings() } coAnswers {
+        coEvery { dashPayConfig.setTransactionMetadataSettings(any()) } coAnswers {
             if (reads++ == 0) gate.await()
-            TransactionMetadataSettings()
+            Unit
         }
         val firstScreen = viewModel()
         val secondScreen = viewModel()
@@ -210,9 +257,9 @@ class TransactionMetadataSettingsViewModelTest {
     fun saveToNetworkNow_publishesBehindAQueuedSaveAndReturnsItsWorkId() = runTest(dispatcher) {
         // "Save and reset" must not overtake a save the settings screen queued
         val gate = CompletableDeferred<Unit>()
-        coEvery { dashPayConfig.getTransactionMetadataSettings() } coAnswers {
+        coEvery { dashPayConfig.setTransactionMetadataSettings(any()) } coAnswers {
             gate.await()
-            TransactionMetadataSettings()
+            Unit
         }
         val createdWorkIds = mutableListOf<String>()
         every { publishOperation.create(capture(createdWorkIds)) } returns continuation

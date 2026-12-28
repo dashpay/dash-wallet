@@ -62,14 +62,20 @@ interface TransactionMetadataProvider {
      * Merges metadata fetched from platform into the row for [txId], creating the
      * row first when needed (see [importTransactionMetadata]; [metadata] itself is
      * the last-resort row). Non-empty platform fields win; txid and value are kept.
-     * Stores [giftCard] and fetches [iconUrl] when given.
+     * [memoPresent] distinguishes an explicit empty memo (clear) from an omitted memo (keep).
+     * Stores [giftCard] when given. Historical repairs use [fillMissingOnly] to preserve
+     * values that might have been edited locally since the document was published.
      */
     suspend fun syncPlatformMetadata(
         txId: TxId,
         metadata: TransactionMetadata,
         giftCard: GiftCard?,
-        iconUrl: String?
+        fillMissingOnly: Boolean = false,
+        memoPresent: Boolean = metadata.memo.isNotEmpty()
     )
+
+    /** Schedule the icon download only after the corresponding document has committed. */
+    fun fetchPlatformIcon(txId: TxId, iconUrl: String)
 
     /**
      * Runs [block], which will import metadata for [txIds] one at a time (for

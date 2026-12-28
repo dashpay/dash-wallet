@@ -19,6 +19,7 @@ package de.schildbach.wallet.database.dao
 
 import androidx.room.*
 import de.schildbach.wallet.database.entity.TransactionMetadataCacheItem
+import de.schildbach.wallet.database.entity.TxMetadataField
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.TaxCategory
@@ -34,6 +35,32 @@ interface TransactionMetadataChangeCacheDao {
     @Query("delete from transaction_metadata_cache where id in (:idList)")
     suspend fun removeByIds(idList: List<Long>)
 
+    @Query("DELETE FROM transaction_metadata_cache WHERE id = :id AND cacheTimestamp = :timestamp")
+    suspend fun removeIfUnchanged(id: Long, timestamp: Long)
+
+    @Transaction
+    suspend fun removeSnapshot(rows: Map<Long, Long>) {
+        rows.forEach { (id, timestamp) -> removeIfUnchanged(id, timestamp) }
+    }
+
+    @Query("SELECT * FROM transaction_metadata_cache WHERE id = :id AND cacheTimestamp = :timestamp")
+    suspend fun snapshotRow(id: Long, timestamp: Long): TransactionMetadataCacheItem?
+
+    /** Confirm only the submitted fields. Reapplying this after a crash is idempotent. */
+    @Transaction
+    suspend fun acknowledgeSnapshot(rows: Map<Long, Long>, fields: Set<@JvmSuppressWildcards TxMetadataField>) {
+        val retained = TxMetadataField.entries.toSet() - fields
+        if (retained.isEmpty()) {
+            removeSnapshot(rows)
+            return
+        }
+        for ((id, timestamp) in rows) {
+            val row = snapshotRow(id, timestamp) ?: continue
+            val remaining = row.selectFields(retained)
+            if (remaining.hasQueuedFields()) insert(remaining) else removeIfUnchanged(id, timestamp)
+        }
+    }
+
     @Query("SELECT * FROM transaction_metadata_cache ORDER BY id")
     suspend fun load(): List<TransactionMetadataCacheItem>
 
@@ -45,6 +72,9 @@ interface TransactionMetadataChangeCacheDao {
 
     @Query("SELECT COUNT(1) FROM transaction_metadata_cache WHERE txid = :txId;")
     suspend fun exists(txId: TxId): Boolean
+
+    @Query("SELECT memo FROM transaction_metadata_cache WHERE txId = :txId AND memo IS NOT NULL ORDER BY cacheTimestamp DESC, id DESC LIMIT 1")
+    suspend fun latestQueuedMemo(txId: TxId): String?
 
     @Query("SELECT * FROM transaction_metadata_cache WHERE txid = :txId")
     suspend fun load(txId: TxId): TransactionMetadataCacheItem?
@@ -153,13 +183,14 @@ interface TransactionMetadataChangeCacheDao {
     suspend fun lastTransactionTime(): Long
 
     @Query("""
-        SELECT * FROM transaction_metadata_cache 
-        WHERE txId IN (
-            SELECT txId FROM transaction_metadata 
-            WHERE timestamp < :maxTimestamp
+        SELECT * FROM transaction_metadata_cache
+        WHERE cacheTimestamp > :after AND txId IN (
+            SELECT txId FROM transaction_metadata
+            WHERE timestamp > :after AND timestamp < :maxTimestamp
         )
+        ORDER BY cacheTimestamp, id
     """)
-    suspend fun getCachedItemsBefore(maxTimestamp: Long): List<TransactionMetadataCacheItem>
+    suspend fun getCachedItemsBefore(maxTimestamp: Long, after: Long = Long.MIN_VALUE): List<TransactionMetadataCacheItem>
 
     @Query("""
         SELECT * FROM transaction_metadata_cache 

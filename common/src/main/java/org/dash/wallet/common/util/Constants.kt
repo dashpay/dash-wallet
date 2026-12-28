@@ -77,13 +77,16 @@ object Constants {
     /** Default currency to use if all default mechanisms fail.  */
     const val DEFAULT_EXCHANGE_CURRENCY = USD_CURRENCY
 
-    /** Shared HTTP client, can reuse connections  */
-    val HTTP_CLIENT: OkHttpClient = OkHttpClient.Builder()
+    /** For requests containing private data, including transaction icon URLs. */
+    val PRIVATE_HTTP_CLIENT: OkHttpClient = OkHttpClient.Builder()
         .followRedirects(false)
         .followSslRedirects(true)
         .connectTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    val HTTP_CLIENT: OkHttpClient = PRIVATE_HTTP_CLIENT.newBuilder()
         .addInterceptor(
             HttpLoggingInterceptor { log.info(it) }.setLevel(HttpLoggingInterceptor.Level.BASIC)
         )

@@ -172,6 +172,7 @@ open class DashPayConfig @Inject constructor(
         val TRANSACTION_METADATA_SAVE_EXCHANGE = booleanPreferencesKey("transaction_metadata_save_exchange_rates")
         val TRANSACTION_METADATA_SAVE_MEMOS = booleanPreferencesKey("transaction_metadata_save_memos")
         val TRANSACTION_METADATA_SAVE_GIFT_CARD_INFO = booleanPreferencesKey("transaction_metadata_save_gift_card_info")
+        val TRANSACTION_METADATA_FUTURE_FAILED = booleanPreferencesKey("transaction_metadata_future_failed")
         val TRANSACTION_METADATA_SAVE_AFTER = longPreferencesKey("transaction_metadata_save_after")
 
         /**
@@ -183,6 +184,7 @@ open class DashPayConfig @Inject constructor(
          * whole field set, so the repair is a local re-merge — no re-fetch, and
          * the fetch watermark would not re-deliver them anyway.
          */
+        val TRANSACTION_METADATA_RATES_REPAIRED = booleanPreferencesKey("transaction_metadata_rates_repaired")
         val TRANSACTION_METADATA_REMERGE_DONE = booleanPreferencesKey("transaction_metadata_remerge_done")
         val TRANSACTION_METADATA_SAVE_ON_RESET = booleanPreferencesKey("transaction_metadata_save_on_reset")
         val TRANSACTION_METADATA_LAST_SAVE_WORK_ID = stringPreferencesKey("transaction_metadata_last_save_work_id")
@@ -1094,31 +1096,34 @@ open class DashPayConfig @Inject constructor(
                 saveTaxCategory = prefs[TRANSACTION_METADATA_SAVE_TAX_CATEGORY] ?: false,
                 saveExchangeRates = prefs[TRANSACTION_METADATA_SAVE_EXCHANGE] ?: false,
                 savePrivateMemos = prefs[TRANSACTION_METADATA_SAVE_MEMOS] ?: false,
-                saveGiftcardInfo = prefs[TRANSACTION_METADATA_SAVE_GIFT_CARD_INFO] ?: false
+                saveGiftcardInfo = prefs[TRANSACTION_METADATA_SAVE_GIFT_CARD_INFO] ?: false,
+                saveAfterTimestamp = prefs[TRANSACTION_METADATA_SAVE_AFTER]?.takeIf { it > 0L } ?: Long.MAX_VALUE
             )
         }
 
     fun observeTransactionMetadataSettings() = transactionMetadataSettings
 
-    suspend fun getTransactionMetadataSettings(): TransactionMetadataSettings = withContext(Dispatchers.IO) {
-        TransactionMetadataSettings(
-            saveToNetwork = get(TRANSACTION_METADATA_SAVE_TO_NETWORK) ?: false,
-            saveFrequency = TxMetadataSaveFrequency.valueOf(
-                get(TRANSACTION_METADATA_SAVE_FREQUENCY) ?: TxMetadataSaveFrequency.defaultOption.name
-            ),
-            savePaymentCategory = get(TRANSACTION_METADATA_SAVE_PAYMENT_CATEGORY) ?: false,
-            saveTaxCategory = get(TRANSACTION_METADATA_SAVE_TAX_CATEGORY) ?: false,
-            saveExchangeRates = get(TRANSACTION_METADATA_SAVE_EXCHANGE) ?: false,
-            savePrivateMemos = get(TRANSACTION_METADATA_SAVE_MEMOS) ?: false,
-            saveGiftcardInfo = get(TRANSACTION_METADATA_SAVE_GIFT_CARD_INFO) ?: false,
-            saveAfterTimestamp = get(TRANSACTION_METADATA_SAVE_AFTER) ?: Long.MAX_VALUE
-        )
+    // Read the switch, activation time and filters from one committed snapshot.
+    suspend fun getTransactionMetadataSettings(): TransactionMetadataSettings {
+        val settings = transactionMetadataSettings.first()
+        if (!settings.saveToNetwork || settings.saveAfterTimestamp != Long.MAX_VALUE) return settings
+
+        // Older versions wrote the switch and timestamp separately. If interrupted, start
+        // at recovery time so no history is exposed and new transactions can still sync.
+        editPreferences { prefs ->
+            if (prefs[TRANSACTION_METADATA_SAVE_TO_NETWORK] == true &&
+                (prefs[TRANSACTION_METADATA_SAVE_AFTER] ?: 0L) <= 0L
+            ) {
+                prefs[TRANSACTION_METADATA_SAVE_AFTER] = System.currentTimeMillis()
+            }
+        }
+        return transactionMetadataSettings.first()
     }
 
     /**
-     * Persist [settings] — all seven keys in ONE DataStore transaction.
+     * Persist [settings] and the Future activation time in one DataStore transaction.
      *
-     * Seven [set] calls are seven `dataStore.edit`s, and
+     * Separate [set] calls would result in separate writes, and
      * [observeTransactionMetadataSettings] emits after each one, so observers
      * would see every half-written combination. The settings screen compares
      * its draft against each emission: an intermediate state that happens to
@@ -1127,6 +1132,16 @@ open class DashPayConfig @Inject constructor(
      */
     suspend fun setTransactionMetadataSettings(settings: TransactionMetadataSettings) {
         editPreferences { preferences ->
+            // Only a new opt-in opens a new window. Editing filters must not move its start.
+            if (settings.saveToNetwork) {
+                if (preferences[TRANSACTION_METADATA_SAVE_TO_NETWORK] != true ||
+                    (preferences[TRANSACTION_METADATA_SAVE_AFTER] ?: 0L) <= 0L) {
+                    preferences[TRANSACTION_METADATA_SAVE_AFTER] = System.currentTimeMillis()
+                }
+            } else {
+                preferences.remove(TRANSACTION_METADATA_SAVE_AFTER)
+                preferences.remove(TRANSACTION_METADATA_FUTURE_FAILED)
+            }
             preferences[TRANSACTION_METADATA_SAVE_TO_NETWORK] = settings.saveToNetwork
             preferences[TRANSACTION_METADATA_SAVE_FREQUENCY] = settings.saveFrequency.name
             preferences[TRANSACTION_METADATA_SAVE_PAYMENT_CATEGORY] = settings.savePaymentCategory

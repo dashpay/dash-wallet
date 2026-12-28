@@ -181,13 +181,12 @@ data class TransactionRowView(
             // Render-layer visibility: what metadata this ROW received. The
             // sync-side logging shows what reached the database; this shows what
             // reached the screen, so "stored but not displayed" is provable
-            // rather than inferred. Only presence/lengths — never memo text.
+            // rather than inferred. Only report field presence.
             if (metadata?.memo?.isNotEmpty() == true || metadata?.service != null) {
                 org.slf4j.LoggerFactory.getLogger(TransactionRowView::class.java).info(
-                    "row {} bound with metadata: memo={} service={} icon={}",
-                    tx.txId,
-                    metadata.memo.length.takeIf { it > 0 }?.let { "$it chars" } ?: "none",
-                    metadata.service ?: "none",
+                    "Row bound with metadata: hasMemo={} hasService={} hasIcon={}",
+                    metadata.memo.isNotEmpty(),
+                    metadata.service != null,
                     metadata.icon != null
                 )
             }

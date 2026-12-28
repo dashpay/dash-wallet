@@ -28,6 +28,8 @@ data class PresentableTxMetadata(
     var service: String? = null,
     var customIconId: TxId? = null
 ) {
+    override fun toString(): String = "PresentableTxMetadata(redacted)"
+
     @Ignore var icon: Bitmap? = null
     @Ignore var title: String? = null
 

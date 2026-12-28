@@ -18,7 +18,6 @@ package org.dash.wallet.features.exploredash.network
 
 import okhttp3.Authenticator
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
@@ -28,7 +27,6 @@ import org.dash.wallet.features.exploredash.network.interceptor.PiggyCardsHeader
 import org.dash.wallet.features.exploredash.network.service.piggycards.PiggyCardsTokenApi
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConfig
 import org.dash.wallet.features.exploredash.utils.PiggyCardsConstants
-import org.slf4j.LoggerFactory
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import javax.inject.Inject
@@ -39,10 +37,6 @@ class PiggyCardsRemoteDataSource @Inject constructor(
     private val config: PiggyCardsConfig,
     private val walletData: WalletDataProvider
 ) {
-    companion object {
-        private val log = LoggerFactory.getLogger(PiggyCardsRemoteDataSource::class.java)
-    }
-
     fun <Api> buildApi(api: Class<Api>): Api {
         return Retrofit.Builder()
             .baseUrl(
@@ -74,12 +68,7 @@ class PiggyCardsRemoteDataSource @Inject constructor(
     }
 
     private fun getOkHttpClient(authenticator: Authenticator? = null): OkHttpClient {
-        val loggingInterceptor = HttpLoggingInterceptor { message ->
-            log.info(message)
-        }
-        loggingInterceptor.setLevel(HttpLoggingInterceptor.Level.BODY)
-        loggingInterceptor.redactHeader("Authorization")
-
+        // URLs and bodies can contain card numbers, PINs and redemption links.
         return OkHttpClient.Builder()
             .connectTimeout(20.seconds.toJavaDuration())
             .readTimeout(20.seconds.toJavaDuration())
@@ -88,7 +77,6 @@ class PiggyCardsRemoteDataSource @Inject constructor(
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
             }
-            .addInterceptor(loggingInterceptor)
             .build()
     }
 }

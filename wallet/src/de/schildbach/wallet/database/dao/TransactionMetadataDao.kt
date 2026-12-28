@@ -83,8 +83,8 @@ interface TransactionMetadataDao {
 
     /**
      * Merges the fields a platform metadata document supplies into the row for [txId], in one
-     * statement and never its value: a null (or empty [memo], zero [timestamp]) keeps the
-     * stored field. A whole-row update of a row read earlier would put back a value and type
+     * statement and never its value: null and a zero [timestamp] keep the stored
+     * field. An explicit empty [memo] clears the note. A whole-row update of a row read earlier would put back a value and type
      * corrected since.
      */
     @Query(
@@ -93,7 +93,7 @@ interface TransactionMetadataDao {
             "taxCategory = COALESCE(:taxCategory, taxCategory), " +
             "currencyCode = COALESCE(:currencyCode, currencyCode), " +
             "rate = COALESCE(:rate, rate), " +
-            "memo = CASE WHEN :memo = '' THEN memo ELSE :memo END, " +
+            "memo = COALESCE(:memo, memo), " +
             "service = COALESCE(:service, service), " +
             "timestamp = CASE WHEN :timestamp = 0 THEN timestamp ELSE :timestamp END " +
             "WHERE txid = :txId"
@@ -104,7 +104,7 @@ interface TransactionMetadataDao {
         taxCategory: TaxCategory?,
         currencyCode: String?,
         rate: String?,
-        memo: String,
+        memo: String?,
         service: String?,
         timestamp: Long
     )

@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import com.google.common.net.InetAddresses
 import org.bitcoinj.core.NetworkParameters
 import org.bitcoinj.params.DevNetParams
+import org.dashfoundation.dashsdk.Network
 import org.dashfoundation.dashsdk.Sdk
 import org.dashfoundation.dashsdk.config.SdkConfig
 import org.dashfoundation.dashsdk.wallet.PlatformWalletManager
@@ -88,9 +89,15 @@ internal fun sdkNetworkSettings(
     parameters: NetworkParameters,
     quorumUrl: String?,
     llmqSizeOverride: Int = 0,
-    llmqThresholdOverride: Int = 0
+    llmqThresholdOverride: Int = 0,
+    txMetadataBroadcastTest: Boolean = false
 ): SdkNetworkSettings {
     val network = toSdkNetwork(parameters)
+    if (txMetadataBroadcastTest && network == Network.TESTNET) {
+        return SdkNetworkSettings(
+            SdkConfig(network, dapiAddresses = "http://127.0.0.1:18443", useDockerSetup = true), null
+        )
+    }
     if (parameters !is DevNetParams) return SdkNetworkSettings(SdkConfig(network = network), null)
 
     val name = parameters.devNetName?.removePrefix("devnet-")

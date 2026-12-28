@@ -493,7 +493,7 @@ class PiggyCardsRepository @Inject constructor(
         val orderStatus = api.getOrderStatus(giftCardId)
 
         if (orderStatus.code != 200) {
-            log.error("order status not retrieved: $giftCardId: ${orderStatus.message}")
+            log.error("Order status unavailable (code {})", orderStatus.code)
             return listOf()
         }
 

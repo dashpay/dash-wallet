@@ -24,6 +24,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.service.L1SyncDetail
 import de.schildbach.wallet.service.L1SyncStage
 import de.schildbach.wallet.service.L1SyncStatusService
+import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -147,8 +148,13 @@ internal fun buildNetworkMonitorUiState(
 @HiltViewModel
 class NetworkMonitorViewModel @Inject constructor(
     l1SyncStatusService: L1SyncStatusService,
-    dashPayConfig: DashPayConfig
+    dashPayConfig: DashPayConfig,
+    platformSyncService: PlatformSyncService
 ) : ViewModel() {
+
+    // The L1 stage can be synced while a metadata page is still missing.
+    val txMetadataRestoreStatus = platformSyncService.txMetadataRestoreStatus
+    val txMetadataPublishStatus = platformSyncService.txMetadataPublishStatus
 
     private val _uiState = MutableStateFlow(NetworkMonitorUIState())
     val uiState: StateFlow<NetworkMonitorUIState> = _uiState.asStateFlow()

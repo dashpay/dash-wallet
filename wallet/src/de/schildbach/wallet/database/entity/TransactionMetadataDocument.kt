@@ -42,4 +42,6 @@ data class TransactionMetadataDocument(
     var order: String? = null,
     var giftCardChallenge: String? = null,
     var index: Int? = null
-)
+) {
+    override fun toString(): String = "TransactionMetadataDocument(redacted)"
+}

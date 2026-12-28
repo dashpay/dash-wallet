@@ -110,7 +110,7 @@ pull_log() {
   local dst="$OUT/wallet.log" tmp="$OUT/.wallet.pull" i
   for i in 1 2 3; do
     rm -f "$tmp"
-    if adb pull "/data/data/$PKG/files/log/wallet.log" "$tmp" >/dev/null 2>&1 && [ -s "$tmp" ]; then
+    if adb pull "/data/data/$PKG/files/log/v2/wallet.log" "$tmp" >/dev/null 2>&1 && [ -s "$tmp" ]; then
       mv -f "$tmp" "$dst"; echo "$dst"; return 0
     fi
     adb root >/dev/null 2>&1; adb wait-for-device >/dev/null 2>&1; sleep 2

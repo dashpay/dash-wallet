@@ -86,6 +86,8 @@ class IdentityDiscoveryLatchTest {
         walletDataProvider = mockk(relaxed = true),
         walletSeam = mockk(relaxed = true),
         sdkProfileQueries = mockk(relaxed = true),
+        sdkTxMetadataQueries = mockk(relaxed = true),
+        sdkTxMetadataPublisher = mockk(relaxed = true),
         sdkUsernameQueries = mockk(relaxed = true),
         sdkIdentityVerifyQueries = mockk(relaxed = true),
         sdkWalletBinder = mockk(relaxed = true),

@@ -37,6 +37,8 @@ data class TransactionMetadata(
     var service: String? = null,
     var customIconId: TxId? = null
 ) {
+    override fun toString(): String = "TransactionMetadata(redacted)"
+
     @Ignore
     val canToggle = type.canToggle
 

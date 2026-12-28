@@ -21,6 +21,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -39,6 +40,7 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
@@ -79,6 +81,7 @@ class GiftCardDetailsViewModelTest {
         coEvery { isUserSignedIn() } returns true
     }
 
+    private val analyticsService = mockk<AnalyticsService>(relaxed = true)
     private val piggyCardsRepository = mockk<PiggyCardsRepository>(relaxed = true)
 
     @Before
@@ -101,10 +104,9 @@ class GiftCardDetailsViewModelTest {
         mockk(relaxed = true),
         giftCardDao,
         metadataProvider,
-        mockk(relaxed = true),
+        analyticsService,
         ctxRepository,
         piggyCardsRepository,
-        mockk(relaxed = true),
         mockk(relaxed = true)
     ).also { viewModels.add(it) }
 
@@ -153,6 +155,15 @@ class GiftCardDetailsViewModelTest {
         assertEquals(messageId, error.resourceString?.resourceId)
         // The message sends the buyer to CTX Support, so the report has to reach CTX
         assertEquals(ServiceName.CTXSpend, error.serviceName)
+
+        // Only the outcome belongs in analytics. The provider error carries the card.
+        val outcome = if (state.status == GiftCardStatus.EXPIRED) "expired" else "rejected"
+        verify(exactly = 1) {
+            analyticsService.logError(
+                match { it is IllegalStateException && it.message == "CTXSpend returned error: $outcome" },
+                null
+            )
+        }
 
         // Sixteen more poll periods pass without another read
         step(80)

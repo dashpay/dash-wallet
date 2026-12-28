@@ -83,7 +83,7 @@ class TransactionMetadataSaveQueue @Inject constructor(private val applicationSc
 
     // A save that throws is logged and the queue moves on to the next one.
     private val failureHandler = CoroutineExceptionHandler { _, e ->
-        log.error("transaction metadata save failed", e)
+        log.error("Transaction metadata save failed ({})", e.javaClass.simpleName)
     }
 
     /** Call with [lock] held. */

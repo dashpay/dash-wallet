@@ -18,7 +18,6 @@ package org.dash.wallet.features.exploredash.network
 
 import okhttp3.Authenticator
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
@@ -28,7 +27,6 @@ import org.dash.wallet.features.exploredash.network.interceptor.HeadersIntercept
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendTokenApi
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.dash.wallet.features.exploredash.utils.CTXSpendConstants
-import org.slf4j.LoggerFactory
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import javax.inject.Inject
@@ -39,10 +37,6 @@ class RemoteDataSource @Inject constructor(
     private val config: CTXSpendConfig,
     private val walletData: WalletDataProvider
 ) {
-    companion object {
-        private val log = LoggerFactory.getLogger(RemoteDataSource::class.java)
-    }
-
     fun <Api> buildApi(api: Class<Api>): Api {
         return Retrofit.Builder()
             .baseUrl(
@@ -77,6 +71,7 @@ class RemoteDataSource @Inject constructor(
         authenticator: Authenticator? = null,
         includeAuthorization: Boolean = true
     ): OkHttpClient {
+        // URLs and bodies can contain card numbers, PINs and redemption links.
         return OkHttpClient.Builder()
             .addInterceptor(HeadersInterceptor(config, includeAuthorization))
             .addInterceptor(ErrorHandlingInterceptor(ServiceName.CTXSpend))
@@ -85,12 +80,6 @@ class RemoteDataSource @Inject constructor(
             .readTimeout(20.seconds.toJavaDuration())
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
-                //                if (BuildConfig.DEBUG) { TODO
-                val logging = HttpLoggingInterceptor { message -> log.info(message) }
-                logging.redactHeader("Authorization")
-                logging.level = HttpLoggingInterceptor.Level.BODY
-                client.addInterceptor(logging)
-                //                }
             }
             .build()
     }

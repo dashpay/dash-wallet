@@ -37,7 +37,6 @@ import de.schildbach.wallet.data.WalletData
 import de.schildbach.wallet.util.CrashReporter
 import de.schildbach.wallet.util.NativeLogBridge
 import org.dash.wallet.common.data.BlockchainServiceConfig
-import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
 import java.util.concurrent.atomic.AtomicBoolean
 import android.app.KeyguardManager
@@ -869,11 +868,9 @@ class SdkWalletBinder internal constructor(
                 // has PROVABLY completed and no contact has appeared since —
                 // the gate logs the floor, the persisted coverage and the
                 // decision. Any doubt resolves to running it.
-                val identityId = try {
-                    Identifier.from(userId).toBuffer()
-                } catch (e: Exception) {
+                val identityId = decodeIdentityId(userId)
+                if (identityId == null) {
                     log.warn("DashPay backfill gate skipped: stored identity id is malformed")
-                    null
                 }
                 var armedRewind = false
                 if (identityId != null) {
@@ -1612,9 +1609,8 @@ class SdkWalletBinder internal constructor(
             log.info("SDK wallet bound; identity not yet registered — discovery deferred")
             return
         }
-        val identityId = try {
-            Identifier.from(userId).toBuffer()
-        } catch (e: Exception) {
+        val identityId = decodeIdentityId(userId)
+        if (identityId == null) {
             log.warn("SDK identity discovery skipped: stored identity id is malformed")
             return
         }
@@ -2451,11 +2447,7 @@ class SdkWalletBinder internal constructor(
             if (discoveryRetrySettled) return false
             val walletId = boundWalletIdHex ?: return false
             val userId = identityConfig.loadBase().userId ?: return false
-            val identityId = try {
-                Identifier.from(userId).toBuffer()
-            } catch (e: Exception) {
-                return false // malformed stored id — nothing a retry can do
-            }
+            val identityId = decodeIdentityId(userId) ?: return false
             if (sdkService.isIdentityManaged(walletId, identityId)) {
                 discoveryRetrySettled = true
                 if (discoveryRetryAttempts > 0) {

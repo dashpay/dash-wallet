@@ -23,6 +23,9 @@ import org.dashj.platform.dpp.identifier.Identifier
 import javax.inject.Inject
 import javax.inject.Singleton
 
+// System contract on all networks. SDK-only callers do not initialize the legacy registry.
+internal const val WALLET_UTILS_ID = "7CSFGeF4WNzgDmx94zwvHkYaG3Dx4XEe5LFsFgJswLbm"
+
 /**
  * Wallet-owned registry of the Platform data-contract IDs the wallet uses, keyed by the same app
  * names the legacy `org.dashj.platform.sdk.platform.Platform` client registers in its `apps` map.
@@ -72,7 +75,7 @@ class SystemContractIds internal constructor(params: NetworkParameters) {
         // Canonical system IDs (dashpay/platform packages/*-contract/lib/systemIds.js).
         private val DPNS_CONTRACT_ID = Identifier.from("GWRSAVFMjXx8HpQFaNJMqBV7MBgMK4br5UESsB4S31Ec")
         private val DASHPAY_CONTRACT_ID = Identifier.from("Bwr4WHCPz5rFVAD87RqTs3izo4zpzwsEdKPWUT1NS1C7")
-        private val WALLET_UTILS_CONTRACT_ID = Identifier.from("7CSFGeF4WNzgDmx94zwvHkYaG3Dx4XEe5LFsFgJswLbm")
+        private val WALLET_UTILS_CONTRACT_ID = Identifier.from(WALLET_UTILS_ID)
 
         private val IDENTITY_VERIFY_TESTNET = Identifier.from("Bhptm3yBDhLkRNt7ofjpwaBHhMUKjDrQoPufKzQaxmpK")
         private val IDENTITY_VERIFY_BINTANG = Identifier.from("Fds5DDfXoLwpUZ71AAVYZP1uod8S7Ze2bR28JExBvZKR")

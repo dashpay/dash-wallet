@@ -67,7 +67,6 @@ class ContactSupportViewModelTest {
         configuration = mockk(relaxed = true),
         application = application,
         packageInfoProvider = packageInfoProvider,
-        transactionMetadataDocumentDao = mockk(relaxed = true),
         dashPayConfig = mockk(relaxed = true),
         dashjDiagnosticSyncState = mockk(relaxed = true),
         l1ShadowSyncService = l1ShadowSyncService,

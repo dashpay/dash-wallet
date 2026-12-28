@@ -393,9 +393,6 @@ class DashSpendViewModel @Inject constructor(
     val giftCardMerchant: StateFlow<Merchant?> = _giftCardMerchant.asStateFlow()
 
     fun setGiftCardMerchant(merchant: Merchant?) {
-        log.info(
-            "setGiftCardMerchant called with merchant: ${merchant?.name}, denominations: ${merchant?.denominations}"
-        )
         _giftCardMerchant.value = merchant
         // Save merchant ID to state handle for restoration
         savedStateHandle[MERCHANT_ID_KEY] = merchant?.merchantId
@@ -489,10 +486,10 @@ class DashSpendViewModel @Inject constructor(
                             cryptoCurrency = Constants.DASH_CURRENCY
                         )
                     } catch (e: CTXSpendException) {
-                        log.error("purchaseGiftCard error: CTXSpendException", e)
+                        log.error("Gift card purchase failed (code {})", e.errorCode)
                         throw e
                     } catch (e: Exception) {
-                        log.error("purchaseGiftCard error: {}", e::class.java.simpleName, e)
+                        log.error("Gift card purchase failed ({})", e.javaClass.simpleName)
                         throw CTXSpendException(
                             "purchaseGiftCard error: ${e.message}",
                             ServiceName.CTXSpend,
@@ -511,10 +508,10 @@ class DashSpendViewModel @Inject constructor(
                             fiatCurrency = Constants.USD_CURRENCY
                         )
                     } catch (e: CTXSpendException) {
-                        log.error("purchaseGiftCard error: CTXSpendException", e)
+                        log.error("Gift card purchase failed (code {})", e.errorCode)
                         throw e
                     } catch (e: Exception) {
-                        log.error("purchaseGiftCard error: {}", e::class.java.simpleName, e)
+                        log.error("Gift card purchase failed ({})", e.javaClass.simpleName)
                         throw CTXSpendException(
                             "purchaseGiftCard error: ${e.message}",
                             ServiceName.PiggyCards,
@@ -1097,7 +1094,7 @@ class DashSpendViewModel @Inject constructor(
         setType("message/rfc822")
         putExtra(Intent.EXTRA_EMAIL, getSupportEmail(sendToService, ex?.serviceName ?: ""))
         putExtra(Intent.EXTRA_SUBJECT, subject)
-        putExtra(Intent.EXTRA_TEXT, createReportEmail(ex))
+        putExtra(Intent.EXTRA_TEXT, giftCardSupportReport(ex))
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
@@ -1107,70 +1104,6 @@ class DashSpendViewModel @Inject constructor(
 
     fun getSavedProvider(): String? {
         return savedStateHandle.get<String>(SELECTED_PROVIDER_KEY)
-    }
-
-    private fun createReportEmail(ex: CTXSpendException?): String {
-        val report = StringBuilder()
-        report.append("${ex?.serviceName ?: "DashSpend"} Issue Report").append("\n")
-        _giftCardMerchant.value?.let { merchant ->
-            report.append("Merchant details").append("\n")
-                .append("name: ").append(merchant.name).append("\n")
-                .append("id: ").append(merchant.merchantId).append("\n")
-                .append("min: ").append(merchant.minCardPurchase).append("\n")
-                .append("max: ").append(merchant.maxCardPurchase).append("\n")
-                .append("discount: ").append(merchant.savingsFraction).append("\n")
-                .append("denominations type: ").append(merchant.denominationsType).append("\n")
-                .append("denominations: ").append(merchant.denominations).append("\n")
-                .append("quantities: ").append(merchant.quantities).append("\n")
-                .append("\n")
-        } ?: run {
-            report.append("No merchant selected").append("\n")
-        }
-
-        ex?.txId?.let {
-            report.append("\n")
-            report.append("Transaction (base58): ").append(it).append("\n")
-        }
-
-        report.append("\n")
-        report.append("Purchase Details").append("\n")
-        report.append("amount(s) entered: ").append(giftCardOrderInfo.value.keys.joinToString(", ")).append("\n")
-        report.append("quantity: ").append(giftCardOrderInfo.value.values.joinToString(", ")).append("\n")
-        report.append("order: ").append(ex?.orderId).append("\n")
-        report.append("\n")
-        ex?.let { exception ->
-            exception.message?.let {
-                report.append(it).append("\n")
-            }
-            exception.errorCode?.let {
-                report.append("code: ").append(it).append("\n")
-            }
-            exception.errorBody?.let {
-                report.append("body:\n").append(it).append("\n")
-            }
-            exception.giftCardResponse?.let { giftCard ->
-                report.append("Gift Card Information: ").append("\n")
-                    .append("id: ").append(giftCard.id).append("\n")
-                    .append("status: ").append(giftCard.status).append("\n")
-                    .append("barcodeUrl: ").append(giftCard.barcodeUrl ?: "N/A").append("\n")
-                    .append("cardNumber: ").append(giftCard.cardNumber ?: "N/A").append("\n")
-                    .append("cardPin: ").append(giftCard.cardPin ?: "N/A").append("\n")
-                    .append("cryptoAmount: ").append(giftCard.cryptoAmount ?: "N/A").append("\n")
-                    .append("cryptoCurrency: ").append(giftCard.cryptoCurrency ?: "N/A").append("\n")
-                    .append("paymentCryptoNetwork: ").append(giftCard.paymentCryptoNetwork).append("\n")
-                    .append("paymentId: ").append(giftCard.paymentId).append("\n")
-                    .append("percentDiscount: ").append(giftCard.percentDiscount).append("\n")
-                    .append("rate: ").append(giftCard.rate).append("\n")
-                    .append("redeemUrl: ").append(giftCard.redeemUrl).append("\n")
-                    .append("fiatAmount: ").append(giftCard.fiatAmount ?: "N/A").append("\n")
-                    .append("fiatCurrency: ").append(giftCard.fiatCurrency ?: "N/A").append("\n")
-                    .append("paymentUrls: ").append(giftCard.paymentUrls?.toString() ?: "N/A").append("\n")
-            }
-            exception.cause?.let {
-                report.append("Stack trace\n").append(exception.stackTraceToString())
-            }
-        }
-        return report.toString()
     }
 
     suspend fun getMerchantById(merchantId: String): Merchant? = withContext(Dispatchers.IO) {
@@ -1198,7 +1131,7 @@ class DashSpendViewModel @Inject constructor(
     }
 
     fun logError(ctxSpendException: Throwable, message: String) {
-        analytics.logError(ctxSpendException, message)
+        analytics.logError(IllegalStateException(ctxSpendException.javaClass.simpleName), message)
     }
 
     fun getFirstCardValueAsFiat(): FiatValue {
@@ -1224,3 +1157,11 @@ data class GiftCardPurchaseContext(
     val merchantName: String,
     val merchantIconUrl: String?
 )
+
+/** Keep support diagnostics independent of provider bodies, payment URLs and card credentials. */
+fun giftCardSupportReport(error: CTXSpendException?): String = buildString {
+    appendLine("DashSpend issue report")
+    error?.errorCode?.let { appendLine("HTTP status $it") }
+    error?.giftCardResponse?.let { appendLine("Gift card status " + it.status.name) }
+    error?.cause?.let { appendLine("Failure type " + it.javaClass.simpleName) }
+}
