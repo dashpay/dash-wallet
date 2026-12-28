@@ -416,7 +416,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                         ctxSpendRepository.getGiftCardByTxId(TxIds.toBase58(txid))
                     }
                     val giftCard = giftCards.firstOrNull()
-                    if (giftCard != null && !saveCardsIfMissing(txid, giftCards, namesCard = true)) {
+                    if (giftCard != null && !saveCardsIfMissing(txid, giftCards, namesMerchant = true)) {
                         log.warn("the CTX card of {} is not saved yet: asking again", txid)
                         return@withContext
                     }
@@ -648,7 +648,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     val giftCard = giftCards.firstOrNull()
                     if (question != null && giftCard != null) {
                         refundChecker.record(TxId.wrap(txid), giftCard, question)
-                        if (!saveCardsIfMissing(txid, giftCards, namesCard = false)) {
+                        if (!saveCardsIfMissing(txid, giftCards, namesMerchant = false)) {
                             log.warn("the CardsRelay cards of {} are not saved yet: asking again", txid)
                             return@withContext
                         }
@@ -1019,16 +1019,18 @@ class GiftCardDetailsViewModel @Inject constructor(
 
     /**
      * Saves the cards of an [order] found by its transaction when none were restored with the payment.
-     * With [namesCard] (CTX) the order gives the merchant and the card's value. CardsRelay gives neither (only
-     * what was paid, rounded), so both stay unknown unless the network restores them. The saved cards reach
-     * [uiState] through their observer only, so an older read can't replace a card restored in the meantime.
+     * With [namesMerchant] (CTX) the order gives the merchant; CardsRelay does not. The value stays unknown
+     * unless the network restores it: [GiftCardInfo.fiatAmount] is what was paid, which a discount makes less.
+     * A card saved without its value is also how a reopened sheet knows it is no new purchase
+     * ([logOnPurchaseEvents]). The saved cards reach [uiState] through their observer only, so an older read
+     * can't replace a card restored in the meantime.
      *
      * @return whether [uiState] has the cards
      */
     private suspend fun saveCardsIfMissing(
         txid: String,
         order: List<GiftCardInfo>,
-        namesCard: Boolean
+        namesMerchant: Boolean
     ): Boolean {
         if (uiState.value.giftCards.isNotEmpty()) return true
         if (giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).isEmpty()) {
@@ -1037,8 +1039,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     order.mapIndexed { index, card ->
                         GiftCard.fromHex(
                             txId = txid,
-                            merchantName = card.merchantName.orEmpty().takeIf { namesCard }.orEmpty(),
-                            price = card.fiatAmount?.takeIf { namesCard }?.toDoubleOrNull() ?: 0.0,
+                            merchantName = card.merchantName.orEmpty().takeIf { namesMerchant }.orEmpty(),
                             note = card.id,
                             index = index
                         )

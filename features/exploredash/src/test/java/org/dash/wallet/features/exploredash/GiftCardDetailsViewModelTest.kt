@@ -255,14 +255,15 @@ class GiftCardDetailsViewModelTest {
         }
         coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
         coEvery { ctxRepository.getGiftCardByTxId(any()) } returns listOf(
-            deliveredInfo("1111").copy(merchantName = "Brinker", fiatAmount = "5.00")
+            deliveredInfo("1111").copy(merchantName = "Brinker", fiatAmount = "4.75")
         )
 
         val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
         viewModel.init(txId)
         awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
 
-        val expected = GiftCard.fromHex(txId, "Brinker", 5.0, number = "1111", pin = "9", note = orderId)
+        // CTX gives the 4.75 paid for it: its value is not known
+        val expected = GiftCard.fromHex(txId, "Brinker", 0.0, number = "1111", pin = "9", note = orderId)
         assertEquals(expected, rows.value.single())
         assertEquals("1111", viewModel.uiState.value.giftCard?.number)
         assertTrue(viewModel.uiState.value.pollingStopped)
@@ -375,6 +376,13 @@ class GiftCardDetailsViewModelTest {
     fun aRecoveredOrder_isNotCountedAsAPurchase_afterTheSheetIsReopened() = runTest(dispatcher) {
         // a new view model finds the row that the lookup saved: it has no merchant and no price
         assertEquals(false, countsAsPurchase(GiftCard.fromHex(txId, note = orderId)))
+    }
+
+    @Test
+    fun aRecoveredCtxOrder_isNotCountedAsAPurchase_afterTheSheetIsReopened() = runTest(dispatcher) {
+        // CTX names the merchant, so only the price is missing
+        val recovered = GiftCard.fromHex(txId, merchantName = "Brinker", note = orderId)
+        assertEquals(false, countsAsPurchase(recovered))
     }
 
     @Test
