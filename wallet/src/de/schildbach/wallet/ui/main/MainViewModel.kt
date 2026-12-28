@@ -44,10 +44,10 @@ import de.schildbach.wallet.service.DeviceInfoProvider
 import de.schildbach.wallet.service.platform.ContactRequestNotificationService
 import de.schildbach.wallet.service.platform.IdentityRepository
 import de.schildbach.wallet.service.TxDisplayCacheService
-import de.schildbach.wallet.service.platform.PlatformService
 import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.sdk.CoinJoinFundsMigrationService
 import de.schildbach.wallet.service.platform.sdk.MIXED_FUNDS_PROMPT_HARD_SUPPRESSED
+import de.schildbach.wallet.service.platform.sdk.SdkPlatformStatusQueries
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.service.L1SyncStatusService
@@ -124,7 +124,7 @@ class MainViewModel @Inject constructor(
     private val walletApplication: WalletApplication,
     private val identityRepository: IdentityRepository,
     val platformRepo: PlatformRepo,
-    private val platformService: PlatformService,
+    private val platformStatusQueries: SdkPlatformStatusQueries,
     private val platformSyncService: PlatformSyncService,
     blockchainIdentityDataDao: BlockchainIdentityConfig,
     private val savedStateHandle: SavedStateHandle,
@@ -584,29 +584,33 @@ class MainViewModel @Inject constructor(
         blockchainStateProvider.observeSyncStage()
             .distinctUntilChanged()
             .onEach { syncStage ->
-                if (syncStage == SyncStage.PREBLOCKS || syncStage == SyncStage.BLOCKS && !isPlatformAvailable.value) {
-                    isPlatformAvailable.value = if (Constants.SUPPORTS_PLATFORM) {
-                        platformService.isPlatformAvailable()
-                    } else {
-                        false
-                    }
+                // A stage change is a good moment to ask again, ahead of the poll below. Like the
+                // poll, this only ever publishes true: a failed check is "not shown to be available
+                // yet", never a verdict. It used to publish false too, and a check still pending
+                // when the poll succeeded could finish later and erase that success after the poll
+                // had stopped, hiding both Join DashPay entry points until an app restart.
+                val askAgain = syncStage == SyncStage.PREBLOCKS || syncStage == SyncStage.BLOCKS
+                if (Constants.SUPPORTS_PLATFORM && askAgain && !isPlatformAvailable.value &&
+                    platformStatusQueries.isPlatformAvailable()
+                ) {
+                    isPlatformAvailable.value = true
                 }
                 _syncStage.value = syncStage ?: SyncStage.OFFLINE
             }
             .catch { e -> log.error("sync stage flow error", e) }
             .launchIn(viewModelScope)
 
-        // Self-heal a transient DAPI "unavailable" verdict. The sync-stage
+        // Self-heal a transient Platform "unavailable" result. The sync-stage
         // check above fires only when the STAGE changes (distinctUntilChanged),
-        // so a `false` returned once the stage settles at BLOCKS would latch
-        // forever — permanently hiding both Join DashPay entry points (the home
-        // card and the More-screen DashPay section, each gated on
-        // isAbleToCreateIdentity) until an app restart. Retry until Platform is
-        // reachable, then stop; nothing here flips it back to false.
+        // so without this poll a failed check once the stage settles at BLOCKS
+        // would leave both Join DashPay entry points hidden (the home card and
+        // the More-screen DashPay section, each gated on isAbleToCreateIdentity)
+        // until an app restart. Retry until Platform is reachable, then stop;
+        // nothing, here or above, flips it back to false.
         if (Constants.SUPPORTS_PLATFORM) {
             viewModelScope.launch {
                 while (isActive && !isPlatformAvailable.value) {
-                    if (runCatching { platformService.isPlatformAvailable() }.getOrDefault(false)) {
+                    if (platformStatusQueries.isPlatformAvailable()) {
                         isPlatformAvailable.value = true
                     } else {
                         delay(PLATFORM_AVAILABILITY_RETRY_MS)

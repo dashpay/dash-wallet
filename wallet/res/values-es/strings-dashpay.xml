@@ -341,7 +341,6 @@ de Dash</b></string>
     <string name="request_username_taken">El nombre de usuario ya está en uso</string>
     <string name="username_check_failed">No se pudo verificar la disponibilidad del nombre de usuario. Revisa tu conexión e inténtalo de nuevo.</string>
     <string name="request_username_same_as_contested">Tu nombre de usuario instantáneo debe ser diferente del disputado</string>
-    <string name="username_network_slow_warning">La red funciona más lenta de lo habitual en este momento. Tu solicitud puede tardar más de lo normal.</string>
     <string name="request_username_taken_results">El nombre de usuario fue tomado por otro usuario</string>
     <string name="requesting_your_username_title">Creando tu nombre de usuario</string>
     <string name="requesting_your_username_message">Tu nombre de usuario %s se está solicitando en la red Dash. Puede que tarde un poco.</string>

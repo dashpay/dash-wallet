@@ -47,13 +47,14 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.security.BiometricHelper
 import de.schildbach.wallet.service.TxDisplayCacheService
 import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.PlatformService
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.SdkPlatformStatusQueries
 import de.schildbach.wallet.ui.main.MainViewModel
 import io.mockk.*
 import junit.framework.TestCase.assertEquals
 import junit.framework.TestCase.assertFalse
 import junit.framework.TestCase.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -136,7 +137,7 @@ class MainViewModelTest {
         every { applicationContext } returns mockk()
         every { mainLooper } returns Looper.getMainLooper()
     }
-    private val platformService = mockk<PlatformService> {
+    private val platformStatusQueries = mockk<SdkPlatformStatusQueries> {
         coEvery { isPlatformAvailable() } returns false
     }
     private val platformSyncService = mockk<PlatformSyncService>()
@@ -278,7 +279,7 @@ class MainViewModelTest {
         every { blockchainStateMock.observeState() } returns flow { BlockchainState() }
         every { blockchainStateMock.observeSyncStage() } returns MutableStateFlow(SyncStage.BLOCKS)
         // Self-healing Platform-availability poll in MainViewModel.init calls this.
-        coEvery { platformService.isPlatformAvailable() } returns true
+        coEvery { platformStatusQueries.isPlatformAvailable() } returns true
         every { exchangeRatesMock.observeExchangeRate(any()) } returns flow { ExchangeRate("USD", "100") }
         every { walletDataMock.observeTotalBalance() } returns flow { Coin.COIN }
         every { walletDataMock.observeMostRecentTransaction() } returns flow {
@@ -335,7 +336,7 @@ class MainViewModelTest {
                 walletApp,
                 identityRepository,
                 platformRepo,
-                platformService,
+                platformStatusQueries,
                 platformSyncService,
                 blockchainIdentityConfigMock,
                 savedStateMock,
@@ -379,7 +380,7 @@ class MainViewModelTest {
                 walletApp,
                 identityRepository,
                 platformRepo,
-                platformService,
+                platformStatusQueries,
                 platformSyncService,
                 blockchainIdentityConfigMock,
                 savedStateMock,
@@ -470,7 +471,7 @@ class MainViewModelTest {
             walletApp,
             identityRepository,
             platformRepo,
-            platformService,
+            platformStatusQueries,
             platformSyncService,
             blockchainIdentityConfigMock,
             savedStateMock,
@@ -532,7 +533,7 @@ class MainViewModelTest {
             walletApp,
             identityRepository,
             platformRepo,
-            platformService,
+            platformStatusQueries,
             platformSyncService,
             blockchainIdentityConfigMock,
             savedStateMock,
@@ -576,7 +577,7 @@ class MainViewModelTest {
             walletApp,
             identityRepository,
             platformRepo,
-            platformService,
+            platformStatusQueries,
             platformSyncService,
             blockchainIdentityConfigMock,
             savedStateMock,
@@ -627,7 +628,7 @@ class MainViewModelTest {
             walletApp,
             identityRepository,
             platformRepo,
-            platformService,
+            platformStatusQueries,
             platformSyncService,
             blockchainIdentityConfigMock,
             savedStateMock,
@@ -687,7 +688,7 @@ class MainViewModelTest {
             walletApp,
             identityRepository,
             platformRepo,
-            platformService,
+            platformStatusQueries,
             platformSyncService,
             blockchainIdentityConfigMock,
             savedStateMock,
@@ -742,7 +743,7 @@ class MainViewModelTest {
             walletApp,
             identityRepository,
             platformRepo,
-            platformService,
+            platformStatusQueries,
             platformSyncService,
             blockchainIdentityConfigMock,
             savedStateMock,
@@ -790,7 +791,7 @@ class MainViewModelTest {
         walletApp,
         identityRepository,
         platformRepo,
-        platformService,
+        platformStatusQueries,
         platformSyncService,
         blockchainIdentityConfigMock,
         savedStateMock,
@@ -811,6 +812,37 @@ class MainViewModelTest {
         sdkBindRetryService,
         shieldedBalanceService
     )
+
+    /**
+     * Regression: two paths ask whether Platform is available, the sync-stage check and the
+     * retry poll. The stage check used to publish false as well as true, so a check of its that
+     * was still pending when the poll succeeded could finish later and erase that success after
+     * the poll had stopped, hiding Join DashPay until an app restart. Here the first check is
+     * held open, the second answers true, and the first then fails.
+     */
+    @Test(timeout = 5000)
+    fun `a late failed availability check does not erase an available Platform`() {
+        val supportsPlatform = Constants.SUPPORTS_PLATFORM
+        Constants.SUPPORTS_PLATFORM = true
+        try {
+            val firstCheck = CompletableDeferred<Boolean>()
+            var checks = 0
+            coEvery { platformStatusQueries.isPlatformAvailable() } coAnswers {
+                if (++checks == 1) firstCheck.await() else true
+            }
+            val viewModel = newViewModel()
+            val ableToCreateIdentity = mutableListOf<Boolean>()
+            viewModel.isAbleToCreateIdentityLiveData.observeForever { ableToCreateIdentity.add(it) }
+            assertEquals("the stage check is pending and the poll has answered", 2, checks)
+            assertEquals(true, ableToCreateIdentity.last())
+
+            firstCheck.complete(false)
+
+            assertEquals(true, ableToCreateIdentity.last())
+        } finally {
+            Constants.SUPPORTS_PLATFORM = supportsPlatform
+        }
+    }
 
     /**
      * The Home filter: starts unfiltered (nothing restored from saved state), takes the

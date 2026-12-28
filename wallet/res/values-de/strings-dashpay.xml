@@ -341,7 +341,6 @@ Benutzernamen</b></string>
     <string name="request_username_taken">Benutzername ist vergeben</string>
     <string name="username_check_failed">Die Verfügbarkeit des Benutzernamens konnte nicht geprüft werden. Prüfe deine Verbindung und versuche es erneut.</string>
     <string name="request_username_same_as_contested">Dein sofortiger Benutzername muss sich vom umkämpften unterscheiden</string>
-    <string name="username_network_slow_warning">Das Netzwerk ist gerade langsamer als üblich. Deine Anfrage kann länger als normal dauern.</string>
     <string name="request_username_taken_results">Benutzername wurde von einem anderen Nutzer beansprucht</string>
     <string name="requesting_your_username_title">Benutzernamen erstellen</string>
     <string name="requesting_your_username_message">Dein Benutzername %s wird im Dash-Netzwerk angefordert. Dies kann einige Zeit in Anspruch nehmen.</string>

@@ -32,8 +32,6 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.livedata.Status
-import de.schildbach.wallet.service.platform.PlatformHealth
-import de.schildbach.wallet.service.platform.PlatformHealthProbe
 import de.schildbach.wallet.service.platform.TopUpRepository
 import de.schildbach.wallet.data.InvitationLinkData
 import de.schildbach.wallet.service.platform.sdk.AssetLockFundingEvidence
@@ -196,14 +194,6 @@ data class RequestUserNameUIState(
     val usernameNonContestedChars: Boolean = false,
     val usernameNonContestedLength: Boolean = false,
     val votingPeriodStart: Long = System.currentTimeMillis(),
-    /**
-     * ADVISORY network-health flag: the platform side reported a core
-     * chain height lagging our local tip when the screen was entered
-     * (see [PlatformHealthProbe]) — asset-lock-funded operations will
-     * likely take extra minutes. Renders as a warning row only; it must
-     * NEVER disable the submit button (probe failures stay false).
-     */
-    val networkSlow: Boolean = false,
     /**
      * LIVE shielded pool sync status, mirrored from the shielded service
      * so the request button can gate reactively (Fix B): while the
@@ -479,7 +469,6 @@ class RequestUserNameViewModel @Inject constructor(
     private val shieldedUsernameCreation: SdkShieldedUsernameCreation,
     private val transparentUsernameCreation: SdkTransparentUsernameCreation,
     private val shieldedBalanceService: ShieldedBalanceService,
-    private val platformHealthProbe: PlatformHealthProbe,
     private val identityCreationStatus: IdentityCreationStatusHolder,
     private val assetLockFundingPreflight: SdkAssetLockFundingPreflight,
     private val dashSdkService: DashSdkService
@@ -1091,33 +1080,6 @@ class RequestUserNameViewModel @Inject constructor(
         }
     }
 
-    /**
-     * Whether a network-health probe is currently in flight — the screen
-     * calls [checkNetworkHealth] on every entry, and a still-running
-     * probe must not be duplicated (it is a network call).
-     */
-    private var networkHealthProbeInFlight = false
-
-    /**
-     * One-shot ADVISORY platform-health probe, run when the username
-     * entry screen is entered (once per entry; never per keystroke).
-     * DEGRADED shows the "network is running slower than usual" row;
-     * UNKNOWN and probe failures show nothing. The result must never
-     * gate the submit button.
-     */
-    fun checkNetworkHealth() {
-        if (networkHealthProbeInFlight) return
-        networkHealthProbeInFlight = true
-        viewModelScope.launch {
-            try {
-                val health = platformHealthProbe.probe()
-                _uiState.update { it.copy(networkSlow = health == PlatformHealth.DEGRADED) }
-            } finally {
-                networkHealthProbeInFlight = false
-            }
-        }
-    }
-
     private fun triggerIdentityCreation(submission: UsernameSubmission, reuseTransaction: Boolean) {
         val username = checkNotNull(submission.username) { "no username to submit" }
         val usernameSecondary = submission.secondary
@@ -1381,9 +1343,8 @@ class RequestUserNameViewModel @Inject constructor(
     fun reset() {
         lastGateUsername = null
         usernameCheckToken++
-        // networkSlow is screen-entry-scoped (advisory probe result), not
-        // per-username state — clearing the input must not wipe it. Same
-        // for the shielded-gate mirrors: they are SERVICE state, and the
+        // The shielded-gate mirrors are not per-username state, so clearing
+        // the input must not wipe them: they are SERVICE state, and the
         // service never re-emits an unchanged READY, so wiping them to
         // defaults here pinned the submit button at "Preparing shielded
         // balance…" for the rest of the screen's life — reset() runs on
@@ -1393,7 +1354,6 @@ class RequestUserNameViewModel @Inject constructor(
         // live VM mirror and re-read the anchor gate asynchronously.
         _uiState.update {
             RequestUserNameUIState(
-                networkSlow = it.networkSlow,
                 shieldedSyncStatus = _shieldedSyncStatus.value,
                 fundingNoteAnchored = it.fundingNoteAnchored
             )

@@ -17,10 +17,6 @@
 package de.schildbach.wallet.service.platform
 
 import de.schildbach.wallet.Constants
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.withContext
 import org.bitcoinj.core.NetworkParameters
 import org.bitcoinj.evolution.SimplifiedMasternodeListManager
 import de.schildbach.wallet.data.WalletData
@@ -52,7 +48,6 @@ interface PlatformService {
     val client: DapiClient
     val params: NetworkParameters
 
-    suspend fun isPlatformAvailable(): Boolean
     fun hasApp(app: String): Boolean
     fun setMasternodeListManager(masternodeListManager: SimplifiedMasternodeListManager)
 
@@ -201,33 +196,6 @@ class PlatformServiceImplementation internal constructor(
      */
     override fun hasApp(app: String): Boolean =
         resolveHasApp(app, Constants.SUPPORTS_PLATFORM, systemContractIds) { platform.hasApp(it) }
-
-    /**
-     * Calls Platform.check() three times asynchronously
-     *
-     * @return true if platform is available
-     */
-    override suspend fun isPlatformAvailable(): Boolean {
-        return withContext(Dispatchers.IO) {
-            var success = 0
-            val checks = arrayListOf<Deferred<Boolean>>()
-            for (i in 0 until 3) {
-                checks.add(async {
-                    try {
-                        platform.check()
-                    } catch (e: Exception) {
-                        return@async false
-                    }
-                })
-            }
-
-            for (check in checks) {
-                success += if (check.await()) 1 else 0
-            }
-            log.info("platform available $success of 3: ${ success > 2}")
-            return@withContext success >= 2
-        }
-    }
 
     /**
      * Stores [masternodeListManager] (latest wins) without constructing the legacy client, and

@@ -341,7 +341,6 @@ Username</b></string>
     <string name="request_username_taken">Il nome utente è preso</string>
     <string name="username_check_failed">Impossibile verificare la disponibilità del nome utente. Controlla la connessione e riprova.</string>
     <string name="request_username_same_as_contested">Il tuo nome utente immediato deve essere diverso da quello contestato</string>
-    <string name="username_network_slow_warning">Al momento la rete è più lenta del solito. La tua richiesta potrebbe richiedere più tempo del normale.</string>
     <string name="request_username_taken_results">Il nome utente è stato preso da un altro utente</string>
     <string name="requesting_your_username_title">Creazione del tuo nome utente</string>
     <string name="requesting_your_username_message">Il tuo nome utente %s viene richiesto sulla rete Dash. Potrebbe volerci del tempo.</string>
