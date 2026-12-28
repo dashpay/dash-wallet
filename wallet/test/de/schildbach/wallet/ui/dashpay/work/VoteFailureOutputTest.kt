@@ -307,6 +307,39 @@ class VoteFailureOutputTest {
     }
 
     @Test
+    fun `the retry of a vote one masternode took and another failed writes no second row`() {
+        // First run: one masternode accepted, the other failed, one row was written. Now the
+        // first answers "already present" and the second accepts.
+        val voteDao = mockk<UsernameVoteDao>(relaxed = true) {
+            coEvery { getVotes("a1ice") } returns listOf(UsernameVote("a1ice", "null", UsernameVote.ABSTAIN))
+        }
+        val result = runWorker(
+            listOf(
+                CastVoteResult("a1ice", UsernameVoteChoice.Abstain, Exception("vote is already present")),
+                CastVoteResult("a1ice", UsernameVoteChoice.Abstain, null)
+            ),
+            voteDao = voteDao
+        )
+
+        assertTrue(result is ListenableWorker.Result.Success)
+        coVerify(exactly = 0) { voteDao.insert(any()) }
+    }
+
+    @Test
+    fun `a vote every masternode accepts is written once`() {
+        val voteDao = mockk<UsernameVoteDao>(relaxed = true)
+        runWorker(
+            listOf(
+                CastVoteResult("a1ice", UsernameVoteChoice.Abstain, null),
+                CastVoteResult("a1ice", UsernameVoteChoice.Abstain, null)
+            ),
+            voteDao = voteDao
+        )
+
+        coVerify(exactly = 1) { voteDao.insert(match { it.username == "a1ice" && it.type == UsernameVote.ABSTAIN }) }
+    }
+
+    @Test
     fun `an unconfirmed vote writes no record`() {
         val voteDao = mockk<UsernameVoteDao>(relaxed = true)
         val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed("vote is already present")

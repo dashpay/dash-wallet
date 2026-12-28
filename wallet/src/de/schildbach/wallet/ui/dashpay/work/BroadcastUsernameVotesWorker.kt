@@ -39,6 +39,7 @@ import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.DumpedPrivateKey
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.slf4j.LoggerFactory
 
 @HiltWorker
@@ -128,11 +129,6 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             // an error for. Both events are emitted below, beside the Result they match.
             // Failed votes still need their submitted name and position.
             val arrayOfnames = normalizedLabels.copyOf()
-            val votes = hashMapOf<String, UsernameVote>()
-            votingResults.filter { it.accepted }.forEach { votes[it.normalizedLabel] = usernameVoteOf(it) }
-            votes.forEach { (_, usernameVote) ->
-                updateUsernameVotes(usernameVote)
-            }
             // A broadcast error is not automatically a lost vote: "vote is already
             // present" means this masternode ALREADY voted this poll, so the end state
             // the user asked for is already true. Only terminal verdicts count against
@@ -140,7 +136,9 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             val verdicts = votingResults.map { result ->
                 result.error?.let { voteFailureVerdict(it) }
             }
-            // After the accepted rows, so a failure to read the table cannot lose them.
+            // One row per name and vote. The rows that need no look at the table go first,
+            // so a failure to read it cannot lose them.
+            newVotesToRecord(votingResults, verdicts).forEach { updateUsernameVotes(it) }
             alreadyCastVotesToRecord(votingResults, verdicts) { usernameVoteDao.getVotes(it).lastOrNull() }
                 .forEach { updateUsernameVotes(it) }
             val errorCount = verdicts.count { it?.isTerminal == true }
@@ -299,7 +297,29 @@ internal fun usernameVoteOf(result: CastVoteResult): UsernameVote = when (val ch
 internal const val NO_CONTENDER = "null"
 
 /**
- * The local records owed for votes Platform reports as already cast, one per name at most.
+ * The local records owed for names whose vote was new to every masternode that answered: at least
+ * one masternode accepted it and none reported it as already cast. One per name.
+ *
+ * A name with an accepted vote AND an already-cast one is not new: some masternode held that
+ * choice before this batch, so the vote may have its row already. [alreadyCastVotesToRecord]
+ * decides for it.
+ *
+ * @param verdicts the verdict of each entry of [results], by position; null for an accepted vote.
+ */
+internal fun newVotesToRecord(
+    results: List<CastVoteResult>,
+    verdicts: List<VoteFailureVerdict?>
+): List<UsernameVote> {
+    val alreadyCastLabels = alreadyCastLabels(results, verdicts)
+    val owed = linkedMapOf<String, UsernameVote>()
+    results.filter { it.accepted && it.normalizedLabel !in alreadyCastLabels }
+        .forEach { owed[it.normalizedLabel] = usernameVoteOf(it) }
+    return owed.values.toList()
+}
+
+/**
+ * The local records owed for names with a vote Platform reports as already cast, one per name at
+ * most.
  *
  * Platform answers "already present" only when the masternode's current vote on the poll is the
  * choice just submitted. So the vote stands on Platform, and the table must say so: a vote that
@@ -307,10 +327,11 @@ internal const val NO_CONTENDER = "null"
  * rows were written, is first seen here, on the retry. Without the row the name shows as not
  * voted on and one of the masternode's five votes goes uncounted.
  *
- * No record is owed for a name
- * - with an accepted vote in [results]: the caller records that one, or
- * - whose latest record ([latestRecorded]) already holds the same choice: the vote was recorded
- *   when it was cast, and a second row would count it twice.
+ * No record is owed for a name whose latest record ([latestRecorded]) already holds the same
+ * choice: the vote was recorded when it was first cast, and a second row would count it twice.
+ * That holds when another masternode accepted the vote in this batch too. A vote one masternode
+ * took and another failed has its row from that run; on the retry the first answers "already
+ * present" and the second accepts, and it is still the one vote.
  *
  * @param verdicts the verdict of each entry of [results], by position; null for an accepted vote.
  * @param latestRecorded the newest `username_votes` row of a normalized label, or null.
@@ -320,11 +341,11 @@ internal suspend fun alreadyCastVotesToRecord(
     verdicts: List<VoteFailureVerdict?>,
     latestRecorded: suspend (normalizedLabel: String) -> UsernameVote?
 ): List<UsernameVote> {
-    val acceptedLabels = results.filter { it.accepted }.map { it.normalizedLabel }.toSet()
     val owed = linkedMapOf<String, UsernameVote>()
+    val decided = hashSetOf<String>()
     results.forEachIndexed { i, result ->
         val label = result.normalizedLabel
-        if (verdicts[i] != VoteFailureVerdict.ALREADY_CAST || label in acceptedLabels || label in owed) {
+        if (verdicts[i] != VoteFailureVerdict.ALREADY_CAST || !decided.add(label)) {
             return@forEachIndexed
         }
         val vote = usernameVoteOf(result)
@@ -335,6 +356,11 @@ internal suspend fun alreadyCastVotesToRecord(
     }
     return owed.values.toList()
 }
+
+/** The names with at least one vote Platform reports as already cast. */
+private fun alreadyCastLabels(results: List<CastVoteResult>, verdicts: List<VoteFailureVerdict?>): Set<String> =
+    results.indices.filter { verdicts[it] == VoteFailureVerdict.ALREADY_CAST }
+        .map { results[it].normalizedLabel }.toSet()
 
 /**
  * Display labels for [names], positionally aligned with them.
@@ -358,11 +384,11 @@ internal fun labelsFor(names: Array<String>, labelMap: Map<String, String>): Arr
 /**
  * Literal fragments of the Drive/DAPI vote errors [classifyVoteFailure] keys on.
  *
- * These are matched against message TEXT because that is all the engine gives us — the
- * failure arrives as a plain `java.lang.Exception` with no code to switch on. The full
- * observed messages are pinned in `VoteFailureClassificationTest`, so an SDK reword
- * fails that test loudly rather than silently reclassifying an already-cast vote as
- * fatal (or, worse, a spent vote budget as success).
+ * These are matched against message TEXT only for a failure that carries no consensus
+ * error to switch on ([voteFailureVerdict] reads that first). The full observed messages
+ * are pinned in `VoteFailureClassificationTest`, so an SDK reword fails that test loudly
+ * rather than silently reclassifying an already-cast vote as fatal (or, worse, a spent
+ * vote budget as success).
  */
 internal const val ALREADY_CAST_MARKER = "vote is already present"
 internal const val VOTE_LIMIT_MARKER = "can only vote"
@@ -405,17 +431,57 @@ internal enum class VoteFailureVerdict(val isTerminal: Boolean) {
 /**
  * Verdict for one failed vote.
  *
- * The error's TYPE is read before its text. A typed "result unconfirmed" outcome
- * ([isSubmissionOutcomeUnconfirmed]) carries whatever a node or the SDK said along the way, and a
- * diagnostic that happens to contain "vote is already present" must not turn an unproven vote
- * into a success. Every other failure is classified by its message ([classifyVoteFailure]).
+ * What the error IS is read before what it says, in this order:
+ * 1. A typed "result unconfirmed" outcome ([isSubmissionOutcomeUnconfirmed]). It carries whatever
+ *    a node or the SDK said along the way, and a diagnostic that happens to contain "vote is
+ *    already present" must not turn an unproven vote into a success.
+ * 2. The consensus error Platform rejected the vote with, when the SDK reports one
+ *    ([consensusCodeOf]): its code decides ([classifyVoteRejection]) and the wording is not read.
+ * 3. The message ([classifyVoteFailure]), only for a failure that carries no consensus error.
  */
-internal fun voteFailureVerdict(error: Throwable): VoteFailureVerdict =
+internal fun voteFailureVerdict(error: Throwable): VoteFailureVerdict {
     if (isSubmissionOutcomeUnconfirmed(error)) {
-        VoteFailureVerdict.OUTCOME_UNCONFIRMED
+        return VoteFailureVerdict.OUTCOME_UNCONFIRMED
+    }
+    val consensusCode = consensusCodeOf(error)
+    return if (consensusCode != null) {
+        classifyVoteRejection(consensusCode)
     } else {
         classifyVoteFailure(voteFailureText(error))
     }
+}
+
+/**
+ * rs-dpp's codes for the two vote rejections the worker tells apart
+ * (`packages/rs-dpp/src/errors/consensus/codes.rs`): `MasternodeVotedTooManyTimesError` and
+ * `MasternodeVoteAlreadyPresentError`.
+ */
+internal const val CONSENSUS_VOTED_TOO_MANY_TIMES = 40303
+internal const val CONSENSUS_VOTE_ALREADY_PRESENT = 40304
+
+/**
+ * Verdict for a vote Platform rejected with consensus error [consensusCode]. Any rejection other
+ * than the two known ones is a failure, whatever its message says.
+ */
+internal fun classifyVoteRejection(consensusCode: Int): VoteFailureVerdict = when (consensusCode) {
+    CONSENSUS_VOTE_ALREADY_PRESENT -> VoteFailureVerdict.ALREADY_CAST
+    CONSENSUS_VOTED_TOO_MANY_TIMES -> VoteFailureVerdict.VOTE_LIMIT_REACHED
+    else -> VoteFailureVerdict.FAILED
+}
+
+/**
+ * The code of the consensus error behind [error], from the first SDK error in its cause chain
+ * that reports one; null when none does. Cycle-safe.
+ */
+internal fun consensusCodeOf(error: Throwable): Int? {
+    val seen = mutableSetOf<Throwable>()
+    var current: Throwable? = error
+    while (current != null && seen.add(current)) {
+        (current as? DashSdkError)?.consensusError?.let { return it.code }
+        current = current.cause
+    }
+    return null
+}
 
 /**
  * Verdict for one failed vote, derived from the engine's message text.

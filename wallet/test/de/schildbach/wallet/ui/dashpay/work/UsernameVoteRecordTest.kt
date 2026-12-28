@@ -115,21 +115,67 @@ class UsernameVoteRecordTest {
         assertEquals(listOf(UsernameVote.APPROVE, UsernameVote.ABSTAIN), owed.map { it.type })
     }
 
+    // One masternode's vote was there already and another's landed now: the retry of a vote the
+    // first took and the second failed. Both orders, since the results come one per masternode.
+    private val partlyCastBefore = listOf(
+        listOf(alreadyCast("a11ce", approval), CastVoteResult("a11ce", approval, null) to null),
+        listOf(CastVoteResult("a11ce", approval, null) to null, alreadyCast("a11ce", approval))
+    )
+
     @Test
-    fun aNameWithAnAcceptedVoteInTheBatch_owesNoSecondRecord() = runBlocking {
-        // One masternode's vote landed now, another's was there already: the caller records the
-        // accepted vote, and the table holds one row per name per batch.
+    fun aVoteOneMasternodeHeldAndAnotherAcceptsNow_isNotANewVote() {
+        // Written as a new vote it would be a second row for the vote the first run recorded.
+        partlyCastBefore.forEach { outcomes ->
+            assertTrue(newVotesToRecord(outcomes.map { it.first }, outcomes.map { it.second }).isEmpty())
+        }
+    }
+
+    @Test
+    fun aVoteOneMasternodeHeldAndAnotherAcceptsNow_isRecordedOnlyWhenTheTableLacksIt() {
+        partlyCastBefore.forEach { outcomes ->
+            val recorded = owedFor(
+                *outcomes.toTypedArray(),
+                latest = mapOf("a11ce" to UsernameVote("a11ce", contender, UsernameVote.APPROVE))
+            )
+            val unrecorded = owedFor(*outcomes.toTypedArray())
+
+            assertTrue("the first run wrote the row", recorded.isEmpty())
+            assertEquals(listOf("a11ce" to contender), unrecorded.map { it.username to it.identity })
+        }
+    }
+
+    @Test
+    fun aVoteNoMasternodeHeldBefore_isANewVote_oneRowPerName() {
+        val accepted = { label: String, choice: UsernameVoteChoice -> CastVoteResult(label, choice, null) }
         val results = listOf(
-            CastVoteResult("a11ce", approval, Exception("Masternode vote is already present")),
-            CastVoteResult("a11ce", approval, null)
+            accepted("a11ce", approval),
+            accepted("b0b", UsernameVoteChoice.Lock),
+            // the second masternode of the same key
+            accepted("a11ce", approval),
+            CastVoteResult("b0b", UsernameVoteChoice.Lock, Exception("failed"))
         )
 
-        val owed = alreadyCastVotesToRecord(results, listOf(VoteFailureVerdict.ALREADY_CAST, null)) {
-            fail("the table is not read for a name the batch already records")
-            null
-        }
+        val owed = newVotesToRecord(results, listOf(null, null, null, VoteFailureVerdict.FAILED))
 
-        assertTrue(owed.isEmpty())
+        assertEquals(listOf("a11ce" to UsernameVote.APPROVE, "b0b" to UsernameVote.LOCK), owed.map { it.username to it.type })
+        // and nothing more from the already-cast rule
+        val reconciled = runBlocking {
+            alreadyCastVotesToRecord(results, listOf(null, null, null, VoteFailureVerdict.FAILED)) {
+                fail("the table is not read for a batch with no already-cast vote")
+                null
+            }
+        }
+        assertTrue(reconciled.isEmpty())
+    }
+
+    @Test
+    fun aNameWithNoAcceptedVote_isNotANewVote() {
+        val outcomes = listOf(
+            alreadyCast("a11ce", approval),
+            CastVoteResult("b0b", UsernameVoteChoice.Lock, Exception("failed")) to VoteFailureVerdict.FAILED
+        )
+
+        assertTrue(newVotesToRecord(outcomes.map { it.first }, outcomes.map { it.second }).isEmpty())
     }
 
     @Test
