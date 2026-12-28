@@ -203,6 +203,40 @@ class SdkProfileQueriesTest {
     }
 
     @Test
+    fun profileJson_aFieldThatIsSetButNotOfItsType_isUnknown_notUnset() {
+        // Read as unset, it would store a profile poorer than the one the identity has.
+        val wrongTypes = listOf(
+            """"displayName":42""",
+            """"publicMessage":["hi"]""",
+            """"avatarUrl":{"u":"x"}""",
+            """"avatarHash":[7,7,7]""",
+            """"avatarHash":7""",
+            """"avatarFingerprint":true""",
+            """"avatarFingerprint":{"b":"x"}""",
+            """"${'$'}createdAt":"yesterday"""",
+            """"${'$'}updatedAt":[1700000001000]""",
+            """"data":{"avatarHash":[7]}"""
+        )
+        for (field in wrongTypes) {
+            assertNull(field, SdkProfileMapping.profilesFromJson("""[{"${'$'}ownerId":"$identityId",$field}]"""))
+        }
+    }
+
+    @Test
+    fun profileJson_aFieldThatIsJsonNull_isUnset() {
+        val json = """[{"${'$'}ownerId":"$identityId","displayName":null,"avatarHash":null,
+            "avatarFingerprint":null,"${'$'}createdAt":null,"${'$'}updatedAt":null}]"""
+
+        val profile = SdkProfileMapping.profilesFromJson(json)!![0]
+
+        assertEquals("", profile.displayName)
+        assertNull(profile.avatarHash)
+        assertNull(profile.avatarFingerprint)
+        assertEquals(0L, profile.createdAt)
+        assertEquals(0L, profile.updatedAt)
+    }
+
+    @Test
     fun profileJson_anAvatarDigestWithoutPadding_isRead() {
         val unpadded = fingerprintBase64.trimEnd('=')
         assertFalse("the fixture needs padding to drop", unpadded == fingerprintBase64)
@@ -282,13 +316,13 @@ class SdkProfileQueriesTest {
     }
 
     @Test
-    fun oneProfile_aProfileOfAnotherIdentity_isNotThisIdentitys() = runBlocking {
-        val source = FakeSource(result = { "[${profileJson(ownerId = otherIdentityId)}]" })
+    fun oneProfile_anAnswerWithAnotherIdentitysProfile_isUnknown_notNoProfile() = runBlocking {
+        // The answer broke the query's owner condition: it says nothing about this identity.
+        val onlyAnother = FakeSource(result = { "[${profileJson(ownerId = otherIdentityId)}]" })
+        assertNull(queries(onlyAnother).profileOfIdentityOrNull(identityId))
 
-        val result = queries(source).profileOfIdentityOrNull(identityId)
-
-        assertNotNull(result)
-        assertFalse(result!!.isPresent)
+        val ownAndAnother = FakeSource(result = { "[${profileJson()},${profileJson(ownerId = otherIdentityId)}]" })
+        assertNull(queries(ownAndAnother).profileOfIdentityOrNull(identityId))
     }
 
     @Test
@@ -320,13 +354,11 @@ class SdkProfileQueriesTest {
     }
 
     @Test
-    fun aBatch_dropsAProfileOfAnIdentityNotAskedAbout() = runBlocking {
+    fun aBatch_withAProfileOfAnIdentityNotAskedAbout_isUnknownAsAWhole() = runBlocking {
         val stranger = Identifier.from(ByteArray(32) { 5 }).toString()
         val source = FakeSource(result = { "[${profileJson()},${profileJson(ownerId = stranger)}]" })
 
-        val profiles = queries(source).profilesOfIdentitiesOrNull(listOf(Identifier.from(identityId)))
-
-        assertEquals(listOf(Identifier.from(identityId)), profiles!!.map { it.ownerId })
+        assertNull(queries(source).profilesOfIdentitiesOrNull(listOf(Identifier.from(identityId))))
     }
 
     @Test

@@ -195,10 +195,13 @@ object SdkProfileMapping {
      *
      * Returns null when any part of the payload cannot be read: it is not a JSON array (bare or
      * wrapped in `{"documents": …}`), an entry is not an object or has no valid `$ownerId`, or a
-     * profile carries an avatar digest that is not base64. Nothing unreadable is skipped. An
-     * entry with no readable owner may be the profile of an identity the caller asked about,
-     * and an unreadable digest is not "no digest": taken for absent, either would let a blank
-     * or digest-less profile replace the one the identity has.
+     * field that is present is not of its type (a text or a digest that is not a string, a
+     * digest that is not base64, a time that is not a number). Nothing unreadable is skipped or
+     * read as absent. An entry with no readable owner may be the profile of an identity the
+     * caller asked about, and an unreadable field is not an unset one: taken for absent,
+     * either would let a blank or poorer profile replace the one the identity has.
+     *
+     * A field that is missing, or JSON null, is unset.
      */
     fun profilesFromJson(json: String): List<PlatformProfile>? {
         val array = documentsArray(parseOrNull(json)) ?: return null
@@ -215,22 +218,44 @@ object SdkProfileMapping {
         // Properties may sit at the root (dpp to_object) or under "data"
         // (other FFI surfaces) — read both.
         val data = obj.get("data")?.takeIf { it.isJsonObject }?.asJsonObject
-        fun text(key: String): String? =
-            ((obj.get(key) ?: data?.get(key)) as? JsonPrimitive)?.takeIf { it.isString }?.asString
 
-        val avatarHash = text("avatarHash")?.let { bytesOrNull(it) ?: return null }
-        val avatarFingerprint = text("avatarFingerprint")?.let { bytesOrNull(it) ?: return null }
+        /** The field when it is set: null when it is missing or JSON null. */
+        fun set(key: String): JsonElement? = (obj.get(key) ?: data?.get(key))?.takeUnless { it.isJsonNull }
+
+        // Each reader answers Unreadable for a field that is set and not of its type.
+        fun text(key: String): Any? {
+            val value = set(key) ?: return null
+            return (value as? JsonPrimitive)?.takeIf { it.isString }?.asString ?: Unreadable
+        }
+        fun bytes(key: String): Any? {
+            val encoded = text(key) ?: return null
+            return (encoded as? String)?.let { bytesOrNull(it) } ?: Unreadable
+        }
+        fun millis(key: String): Any? {
+            val value = obj.get(key)?.takeUnless { it.isJsonNull } ?: return null
+            return (value as? JsonPrimitive)?.takeIf { it.isNumber }?.asLong ?: Unreadable
+        }
+
+        val fields = listOf(
+            text("displayName"), text("publicMessage"), text("avatarUrl"),
+            bytes("avatarHash"), bytes("avatarFingerprint"),
+            millis("\$createdAt"), millis("\$updatedAt")
+        )
+        if (fields.any { it === Unreadable }) return null
         return PlatformProfile(
             ownerId = ownerId,
-            displayName = text("displayName").orEmpty(),
-            publicMessage = text("publicMessage").orEmpty(),
-            avatarUrl = text("avatarUrl").orEmpty(),
-            avatarHash = avatarHash,
-            avatarFingerprint = avatarFingerprint,
-            createdAt = obj.longOrNull("\$createdAt") ?: 0L,
-            updatedAt = obj.longOrNull("\$updatedAt") ?: 0L
+            displayName = fields[0] as String? ?: "",
+            publicMessage = fields[1] as String? ?: "",
+            avatarUrl = fields[2] as String? ?: "",
+            avatarHash = fields[3] as ByteArray?,
+            avatarFingerprint = fields[4] as ByteArray?,
+            createdAt = fields[5] as Long? ?: 0L,
+            updatedAt = fields[6] as Long? ?: 0L
         )
     }
+
+    /** Marks a field that is set and cannot be read as its type. */
+    private object Unreadable
 
     /** Accept `[…]` or `{"documents":[…]}`; anything else is malformed. */
     private fun documentsArray(element: JsonElement?): JsonArray? = when {
@@ -265,9 +290,6 @@ object SdkProfileMapping {
 
     private fun JsonObject.stringOrNull(key: String): String? =
         get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
-
-    private fun JsonObject.longOrNull(key: String): Long? =
-        get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asLong
 }
 
 /**
@@ -276,8 +298,9 @@ object SdkProfileMapping {
  * ## Contract
  *
  * - Every method returns **null when the answer is unknown**: the SDK could not start, the query
- *   failed or timed out ([timeoutMs] per round trip), the call completed with no payload, or
- *   the payload could not be read. Unknown is not "no profile". There is no second client to
+ *   failed or timed out ([timeoutMs] per round trip), the call completed with no payload, the
+ *   payload could not be read, or it holds a profile of an identity that was not asked about.
+ *   Unknown is not "no profile". There is no second client to
  *   ask, so the caller keeps what it has stored and reads again later.
  * - A definite "no profile" is `Optional.empty()` for one identity, and simply no entry for
  *   that identity in a batch. The SDK reports it as a payload with no documents, never as no
@@ -340,8 +363,13 @@ class SdkProfileQueries internal constructor(
                 log.warn("SDK profile read returned a malformed payload")
                 return null
             }
-            // The query names one owner. A profile of anyone else is not this identity's.
-            Optional.ofNullable(profiles.firstOrNull { it.ownerId == ownerId })
+            // The query names one owner. An answer with a profile of anyone else broke that
+            // condition and says nothing about this identity: unknown, not "no profile".
+            if (profiles.any { it.ownerId != ownerId }) {
+                log.warn("SDK profile read returned a profile of another identity")
+                return null
+            }
+            Optional.ofNullable(profiles.firstOrNull())
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("SDK profile read failed", t)
@@ -350,8 +378,7 @@ class SdkProfileQueries internal constructor(
     }
 
     /**
-     * The profiles of the identities [userIds], at most one each. An identity with no profile
-     * has no entry.
+     * The profiles of the identities [userIds]. An identity with no profile has no entry.
      *
      * @return the (possibly empty) list, or **null** when the answer is unknown for any part of
      *   the batch: a partial list would read as "no profile" for the identities it lacks.
@@ -383,8 +410,13 @@ class SdkProfileQueries internal constructor(
                     log.warn("SDK profile list read returned a malformed payload")
                     return null
                 }
-                // Only profiles of the identities asked about.
-                profiles.addAll(mapped.filter { it.ownerId in asked })
+                // The query names its owners. An answer with a profile of anyone else broke
+                // that condition and says nothing about the ones asked: unknown as a whole.
+                if (mapped.any { it.ownerId !in asked }) {
+                    log.warn("SDK profile list read returned a profile of an identity not asked about")
+                    return null
+                }
+                profiles.addAll(mapped)
             }
             profiles
         } catch (t: Throwable) {
