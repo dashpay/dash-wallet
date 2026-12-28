@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.dashfoundation.dashsdk.keywallet.DecodedTransaction
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import kotlin.time.Duration.Companion.seconds
@@ -123,6 +124,54 @@ class SdkTxDetailFeedTest {
         stored = detail()
         advanceTimeBy(4_000)
         assertEquals(listOf(detail().copy(recipientsPendingMirror = true), detail()), shown)
+        val readsWhenSettled = reads
+        advanceTimeBy(60_000)
+        assertEquals(readsWhenSettled + 1, reads) // the one reconcile read, then no timer
+        job.cancel()
+    }
+
+    @Test
+    fun `a receive whose ownership is unknown is polled until its address shows, then settles`() = runTest {
+        val ownAddress = "yMY5bqWcknGy5xYBHSsh2xvHZiJsRucjuy"
+        var ownershipKnown = false
+        var reads = 0
+        // The detail as the provider builds it, so the pending verdict is the real one.
+        fun received() = buildSdkTxDetail(
+            record = l1TxUiRecord(
+                txidWireBytes = ByteArray(32) { 1 },
+                netAmountDuffs = 70_000L,
+                feeDuffs = null,
+                contextCode = 1,
+                directionCode = 0,
+                firstSeenSec = 1_770_000_000L,
+                blockTimestampSec = 0
+            ),
+            decoded = DecodedTransaction(
+                txid = ByteArray(32) { 1 },
+                inputs = emptyList(),
+                outputs = listOf(DecodedTransaction.Output(ownAddress, 70_000L, byteArrayOf(0x76)))
+            ),
+            myOutputAddresses = if (ownershipKnown) setOf(ownAddress) else emptySet(),
+            inputTxoAddresses = emptyList(),
+            inputTxoValues = emptyList(),
+            ownershipUnknown = !ownershipKnown
+        )
+        val shown = mutableListOf<List<String>>()
+        val job = launch {
+            sdkTxDetailFeed(
+                load = { reads++; received() },
+                refreshSignals = emptyFlow(),
+                firstPoll = 1.seconds,
+                maxPoll = 4.seconds
+            ).collect { shown += it.outputAddresses }
+        }
+        advanceTimeBy(7_001) // reads at 0, 1, 3 and 7 s
+        assertEquals(4, reads)
+        assertEquals(listOf(emptyList<String>()), shown)
+
+        ownershipKnown = true // no signal says so
+        advanceTimeBy(4_000)
+        assertEquals(listOf(emptyList(), listOf(ownAddress)), shown)
         val readsWhenSettled = reads
         advanceTimeBy(60_000)
         assertEquals(readsWhenSettled + 1, reads) // the one reconcile read, then no timer

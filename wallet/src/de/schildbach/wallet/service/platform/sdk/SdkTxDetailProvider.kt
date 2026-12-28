@@ -98,15 +98,18 @@ data class SdkTxDetail(
      */
     val shieldLock: ShieldLockDetail? = null,
     /**
-     * True when [outputAddresses] came back empty specifically because
-     * ownership of an OUTGOING output could not be resolved — a known
-     * output's TXO mirror row hasn't landed yet, or the bound-wallet count
-     * is ambiguous ([ownershipUnknown], both DW-1659's own guard and the
-     * pre-existing #1655 case it reuses the flag from). Both are transient:
-     * a reload can resolve them once the mirror write lands or the wallet
-     * binding settles, unlike the permanent withholding for an undecodable
-     * payment output. False (not withheld, or withheld for a reason a
-     * reload cannot fix) by default.
+     * True when [outputAddresses] is withheld or may be incomplete because
+     * ownership of an output could not be resolved — an own output's TXO
+     * mirror row hasn't landed yet, the bound-wallet count is ambiguous, or
+     * an ownership read failed ([buildSdkTxDetail]'s `ownershipUnknown`).
+     * A reload can resolve these once the mirror write lands, the wallet
+     * binding settles or the read succeeds, so [sdkTxDetailFeed] keeps
+     * polling. OUTGOING ("Sent to"): the whole list is withheld, and it is
+     * not pending when a payment output's address could never be resolved,
+     * which withholds the list permanently. INCOMING ("Received at"): an own
+     * address is missing or may be; an unresolvable output is not one the
+     * list shows, so it never stops the retry. False by default, and always
+     * for the directions that list every output (INTERNAL, COINJOIN).
      */
     val recipientsPendingMirror: Boolean = false
 ) {
@@ -238,7 +241,7 @@ internal fun buildSdkTxDetail(
     val fee = record.feeDuffs ?: derivedFeeDuffs(decoded, inputTxoValues)
 
     val allOutputAddresses = outputs.mapNotNull { it.address }.distinct()
-    // Checked for OUTGOING only, but hoisted above the `when` so
+    // An OUTGOING recipient's concern only, but hoisted above the `when` so
     // `recipientsPendingMirror` below can tell "withheld because a mirror
     // write is still in flight" (reload-able) apart from "withheld because
     // an output's address could never be resolved" (permanent).
@@ -273,8 +276,12 @@ internal fun buildSdkTxDetail(
         // showing the sender's change address as "received at" would lie.
         L1TxUiDirection.INCOMING -> allOutputAddresses.filter { it in myOutputAddresses }
     }
-    val recipientsPendingMirror = record.direction == L1TxUiDirection.OUTGOING &&
-        ownershipUnknown && !hasUnresolvedPaymentOutput
+    val recipientsPendingMirror = ownershipUnknown && when (record.direction) {
+        L1TxUiDirection.OUTGOING -> !hasUnresolvedPaymentOutput
+        // An output of the sender's that never resolves must not leave our own address missing.
+        L1TxUiDirection.INCOMING -> true
+        L1TxUiDirection.INTERNAL, L1TxUiDirection.COINJOIN -> false
+    }
 
     // Sender addresses: shown for wallet-authored spends only (dashj detail
     // parity — a received tx shows no "from"). Wallet TXO rows are the

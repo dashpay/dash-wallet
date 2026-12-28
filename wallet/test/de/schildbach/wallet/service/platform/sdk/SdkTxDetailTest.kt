@@ -511,6 +511,60 @@ class SdkTxDetailTest {
         assertTrue("no fallback to third-party addresses", detail.outputAddresses.isEmpty())
     }
 
+    @Test
+    fun `an incoming receive is pending while ownership is unknown and settled once it is known`() {
+        fun received(outputs: DecodedTransaction, mine: Set<String>, ownershipUnknown: Boolean) = buildSdkTxDetail(
+            record = record(netAmountDuffs = 70_000, directionCode = 0),
+            decoded = outputs,
+            myOutputAddresses = mine,
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            ownershipUnknown = ownershipUnknown
+        )
+
+        val unknown = received(decoded, emptySet(), ownershipUnknown = true)
+        assertTrue(unknown.outputAddresses.isEmpty())
+        assertTrue(unknown.recipientsPendingMirror)
+
+        val known = received(decoded, setOf(recipientAddress), ownershipUnknown = false)
+        assertEquals(listOf(recipientAddress), known.outputAddresses)
+        assertFalse(known.recipientsPendingMirror)
+
+        // The sender's change pays a P2PK script, which never resolves to an address: our own
+        // address is still worth a retry, and the output alone keeps nothing pending.
+        val unresolvable = DecodedTransaction(
+            txid = decoded.txid,
+            inputs = decoded.inputs,
+            outputs = decoded.outputs.mapIndexed { i, output ->
+                if (i == 1) DecodedTransaction.Output(null, output.valueDuffs, byteArrayOf(0x21, 0x02)) else output
+            }
+        )
+        assertTrue(received(unresolvable, emptySet(), ownershipUnknown = true).recipientsPendingMirror)
+        assertFalse(received(unresolvable, setOf(recipientAddress), ownershipUnknown = false).recipientsPendingMirror)
+    }
+
+    @Test
+    fun `an outgoing send whose recipient can never be resolved is not pending`() {
+        val unresolvable = DecodedTransaction(
+            txid = decoded.txid,
+            inputs = decoded.inputs,
+            outputs = listOf(
+                DecodedTransaction.Output(null, 70_000, byteArrayOf(0x21, 0x02)),
+                decoded.outputs[1]
+            )
+        )
+        val detail = buildSdkTxDetail(
+            record = record(netAmountDuffs = -70_247, directionCode = 1),
+            decoded = unresolvable,
+            myOutputAddresses = emptySet(),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            ownershipUnknown = true
+        )
+        assertTrue(detail.outputAddresses.isEmpty())
+        assertFalse(detail.recipientsPendingMirror)
+    }
+
     // ── Internal / degraded ───────────────────────────────────────────
 
     @Test
@@ -888,6 +942,10 @@ class SdkTxDetailTest {
                     "unexcluded raw TXO walk, when ownership is unknown",
                 incoming.outputAddresses.isEmpty()
             )
+            assertTrue(
+                "INCOMING withholding is reload-able too, or \"Received at\" would stay empty",
+                incoming.recipientsPendingMirror
+            )
             // The OUTPUT walk (the gap this fix closes) must not run at all — scoped to the
             // two output outpoints, since the UNCONDITIONAL input walk below still calls
             // getByOutpoint once, for the fixture's one input, and `any()` would wrongly
@@ -1172,6 +1230,63 @@ class SdkTxDetailTest {
                 "withholding for a not-yet-mirrored own output is reload-able once the write lands",
                 detail.recipientsPendingMirror
             )
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
+    }
+
+    @Test
+    fun `load keeps an incoming receive pending until its own TXO row lands, then shows the address`() {
+        val walletIdHex = "01".repeat(32)
+        val manager = mockk<org.dashfoundation.dashsdk.wallet.PlatformWalletManager> {
+            every { wallets } returns MutableStateFlow(mapOf(walletIdHex to mockk(relaxed = true)))
+        }
+        val entity = mockk<TransactionEntity> {
+            every { txid } returns decoded.txid
+            every { transactionData } returns rawTxBytes
+            accountingOf(this).net = 70_000L
+            every { context } returns 1
+            accountingOf(this).direction = 0 // incoming
+            every { firstSeen } returns 1_770_000_000L
+            every { blockTimestamp } returns 0
+        }
+        val ownTxo = mockk<org.dashfoundation.dashsdk.persistence.entities.TxoEntity> {
+            every { accountId } returns null
+            every { coreAddressId } returns null
+            every { address } returns recipientAddress
+        }
+        var landed = false
+        val db = mockk<DashDatabase>(relaxed = true)
+        every { db.transactionDao() } returns mockk { coEvery { getByTxid(any()) } returns entity }
+        // Output 0 is ours; output 1 is the sender's change, which never gets a row.
+        coEvery { db.txoDao().getByOutpoint(any()) } answers {
+            ownTxo.takeIf { landed && firstArg<ByteArray>().contentEquals(txoOutpoint(decoded.txid, 0)) }
+        }
+        val externalAccountType = SdkTxContactResolver.ACCOUNT_TYPE_DASHPAY_EXTERNAL
+        every { db.accountDao().observeByWalletAndType(any(), externalAccountType) } returns flowOf(emptyList())
+        stubKnownWalletAddresses(db, ownAddresses = setOf(recipientAddress))
+        val sdkService = mockk<DashSdkService> {
+            coEvery { ensureStarted() } returns Unit
+            every { databaseOrNull() } returns db
+            every { walletManagerOrNull() } returns manager
+        }
+        val displayCacheDao = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
+            coEvery { getEntriesByIds(any()) } returns emptyList()
+        }
+
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns decoded
+            val provider = testProvider(sdkService, displayCacheDao, mockk(relaxed = true)) { _, _ -> null }
+
+            val pending = requireNotNull(runBlocking { provider.load(decoded.txidDisplayHex) })
+            assertTrue(pending.outputAddresses.isEmpty())
+            assertTrue(pending.recipientsPendingMirror)
+
+            landed = true
+            val settled = requireNotNull(runBlocking { provider.load(decoded.txidDisplayHex) })
+            assertEquals(listOf(recipientAddress), settled.outputAddresses)
+            assertFalse(settled.recipientsPendingMirror)
         } finally {
             unmockkObject(TransactionDecoder)
         }

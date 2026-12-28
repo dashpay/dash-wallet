@@ -42,9 +42,10 @@ internal val SDK_TX_DETAIL_MAX_POLL: Duration = 15.seconds
  * lands instead of staying blank, a read that failed after a signal is retried rather than left
  * stale until the next signal, and a missed signal costs at most one poll. The first detail
  * found is also read once more after [firstPoll], in case a change landed before the signals'
- * collector subscribed. A detail whose outgoing recipients are withheld only because an own
- * output's TXO row has not landed ([SdkTxDetail.recipientsPendingMirror]) is still pending: it is
- * emitted, but polled on the same backoff until a read shows the recipients.
+ * collector subscribed. A detail whose addresses ("Sent to" or "Received at") are withheld or may
+ * be incomplete only because the ownership of an output is not known yet
+ * ([SdkTxDetail.recipientsPendingMirror]) is still pending: it is emitted, but polled on the same
+ * backoff until a read resolves it.
  *
  * Emits only details [load] found, and only when one differs from the last emitted: a later
  * null (a failed read, a removed row) keeps what is shown. Never completes on its own; collect
