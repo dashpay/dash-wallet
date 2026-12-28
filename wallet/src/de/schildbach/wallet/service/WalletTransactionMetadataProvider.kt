@@ -371,7 +371,10 @@ class WalletTransactionMetadataProvider @Inject constructor(
             giftCardPin,
             barcodeValue,
             barcodeFormat?.let { BarcodeFormat.valueOf(it) },
-            merchantUrl
+            merchantUrl,
+            note = transactionMetadataDocumentDao.getOrder(txId),
+            index = transactionMetadataDocumentDao.getGiftCardIndex(txId) ?: 0,
+            redeemUrlChallenge = transactionMetadataDocumentDao.getGiftCardChallenge(txId)
         )
         insertOrUpdateGiftCard(giftCard)
     }
@@ -699,31 +702,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override suspend fun updateGiftCardMetadata(giftCard: GiftCard) {
-        // Room's @Update rewrites every column, so a caller passing a partially-populated
-        // GiftCard would otherwise null out fields it didn't set (number/pin/note/...).
-        // Merge against the stored row so we only ever fill in values, never erase them.
-        val existing = giftCardDao.getCardForTransaction(giftCard.txId.bytes).find { it.index == giftCard.index }
-        val merged = if (existing == null) {
-            giftCard
-        } else {
-            existing.copy(
-                merchantName = giftCard.merchantName.ifEmpty { existing.merchantName },
-                price = giftCard.price.takeIf { it != 0.0 } ?: existing.price,
-                number = giftCard.number ?: existing.number,
-                pin = giftCard.pin ?: existing.pin,
-                barcodeValue = giftCard.barcodeValue ?: existing.barcodeValue,
-                barcodeFormat = giftCard.barcodeFormat ?: existing.barcodeFormat,
-                merchantUrl = giftCard.merchantUrl ?: existing.merchantUrl,
-                note = giftCard.note ?: existing.note,
-                redeemUrlChallenge = giftCard.redeemUrlChallenge ?: existing.redeemUrlChallenge
-            )
-        }
-
-        if (existing == null) {
-            giftCardDao.insertGiftCard(merged)
-        } else {
-            giftCardDao.updateGiftCard(merged)
-        }
+        // the caller may know only a part of the card: the rest is kept
+        val merged = giftCardDao.mergeGiftCard(giftCard)
 
         // use the merged values: the incoming card may be partially populated and
         // must not overwrite fields the stored row already has with nulls
@@ -747,7 +727,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
             giftCard.note,
             giftCard.redeemUrlChallenge,
             giftCard.index,
-            transactionMetadataDao.load(giftCard.txId)?.service
+            transactionMetadataDao.load(giftCard.txId)?.service,
+            giftCard.barcodeValue,
+            giftCard.barcodeFormat?.toString()
         )
     }
 
@@ -1061,30 +1043,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
 
     private suspend fun insertOrUpdateGiftCard(giftCard: GiftCard) {
         if (giftCard.merchantName.isEmpty() && giftCard.number == null && giftCard.pin == null &&
+            giftCard.merchantUrl == null && giftCard.note == null &&
             (giftCard.barcodeValue == null || giftCard.barcodeFormat == null)
         ) {
             // Empty gift card. Nothing to insert/update
             return
         }
 
-        val existingGiftCard = giftCardDao.getCardForTransaction(giftCard.txId.bytes).find { it.index == giftCard.index}
-
-        if (existingGiftCard == null) {
-            giftCardDao.insertGiftCard(giftCard)
-        } else {
-            val updatedGiftCard = existingGiftCard.copy(
-                merchantName = giftCard.merchantName.ifEmpty { existingGiftCard.merchantName },
-                price = giftCard.price.takeIf { it != 0.0 } ?: existingGiftCard.price,
-                number = giftCard.number ?: existingGiftCard.number,
-                pin = giftCard.pin ?: existingGiftCard.pin,
-                barcodeValue = giftCard.barcodeValue ?: existingGiftCard.barcodeValue,
-                barcodeFormat = giftCard.barcodeFormat ?: existingGiftCard.barcodeFormat,
-                merchantUrl = giftCard.merchantUrl ?: existingGiftCard.merchantUrl,
-                note = giftCard.note ?: existingGiftCard.note,
-                redeemUrlChallenge = giftCard.redeemUrlChallenge ?: existingGiftCard.redeemUrlChallenge
-            )
-            giftCardDao.updateGiftCard(updatedGiftCard)
-        }
+        giftCardDao.mergeGiftCard(giftCard)
     }
 
     override suspend fun clear() {

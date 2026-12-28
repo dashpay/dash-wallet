@@ -47,6 +47,23 @@ interface GiftCardDao {
     @Update(entity = GiftCard::class)
     suspend fun updateGiftCard(giftCard: GiftCard): Int
 
+    /**
+     * Fills in the stored card with what [giftCard] knows, or saves it when there is none. The row is read and
+     * written in one transaction: a delivery and a restore of the same card can come at the same moment, and
+     * neither may write back a row read before the other's change.
+     *
+     * @return the card as stored
+     */
+    @Transaction
+    suspend fun mergeGiftCard(giftCard: GiftCard): GiftCard {
+        val stored = getCardForTransaction(giftCard.txId.bytes).find { it.index == giftCard.index }
+        if (stored == null) {
+            insertGiftCard(giftCard)
+            return giftCard
+        }
+        return stored.updatedWith(giftCard).also { updateGiftCard(it) }
+    }
+
     @Query("SELECT COUNT(*) FROM gift_cards WHERE txId = :txId")
     suspend fun getCardCountForTransaction(txId: ByteArray): Int
 

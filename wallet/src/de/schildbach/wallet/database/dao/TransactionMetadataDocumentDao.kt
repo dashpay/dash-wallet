@@ -166,6 +166,36 @@ interface TransactionMetadataDocumentDao {
     """)
     suspend fun getMerchantUrl(txId: TxId): String?
 
+    @Query("""
+        SELECT `order` 
+        FROM transaction_metadata_platform 
+        WHERE txId = :txId 
+            AND `order` is NOT NULL
+        ORDER BY timestamp DESC
+        LIMIT 1
+    """)
+    suspend fun getOrder(txId: TxId): String?
+
+    @Query("""
+        SELECT giftCardChallenge 
+        FROM transaction_metadata_platform 
+        WHERE txId = :txId 
+            AND giftCardChallenge is NOT NULL
+        ORDER BY timestamp DESC
+        LIMIT 1
+    """)
+    suspend fun getGiftCardChallenge(txId: TxId): String?
+
+    @Query("""
+        SELECT `index` 
+        FROM transaction_metadata_platform 
+        WHERE txId = :txId 
+            AND `index` is NOT NULL
+        ORDER BY timestamp DESC
+        LIMIT 1
+    """)
+    suspend fun getGiftCardIndex(txId: TxId): Int?
+
     @Query("SELECT MAX(timestamp) FROM transaction_metadata_platform")
     suspend fun getLastTimestamp() : Long
 

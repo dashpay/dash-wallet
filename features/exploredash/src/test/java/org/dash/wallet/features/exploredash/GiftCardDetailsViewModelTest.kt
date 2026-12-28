@@ -245,6 +245,47 @@ class GiftCardDetailsViewModelTest {
     }
 
     @Test
+    fun aCtxPayment_restoredWithoutItsCard_isLookedUp_andItsCardSaved() = runTest(dispatcher) {
+        val rows = MutableStateFlow<List<GiftCard>>(emptyList())
+        every { giftCardDao.observeCardForTransaction(any()) } returns rows
+        coEvery { giftCardDao.getCardForTransaction(any()) } answers { rows.value }
+        coEvery { giftCardDao.insertGiftCards(any()) } answers { rows.value = firstArg() }
+        coEvery { metadataProvider.updateGiftCardMetadata(any()) } answers {
+            rows.value = rows.value.map { it.updatedWith(firstArg()) }
+        }
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+        coEvery { ctxRepository.getGiftCardByTxId(any()) } returns listOf(
+            deliveredInfo("1111").copy(merchantName = "Brinker", fiatAmount = "5.00")
+        )
+
+        val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        val expected = GiftCard.fromHex(txId, "Brinker", 5.0, number = "1111", pin = "9", note = orderId)
+        assertEquals(expected, rows.value.single())
+        assertEquals("1111", viewModel.uiState.value.giftCard?.number)
+        assertTrue(viewModel.uiState.value.pollingStopped)
+        coVerify { metadataProvider.updateGiftCardBarcode(any<TxId>(), 0, "1111", any()) }
+        // it was bought before the restore: not a purchase now
+        verify(exactly = 0) { analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, any()) }
+    }
+
+    @Test
+    fun aDelivery_savesOnlyWhatTheProviderGave_soTheScreensOlderCopyIsNotWrittenBack() = runTest(dispatcher) {
+        coEvery { ctxRepository.getGiftCard(orderId) } returns listOf(deliveredInfo("1111"))
+        val saved = mutableListOf<GiftCard>()
+        coEvery { metadataProvider.updateGiftCardMetadata(capture(saved)) } returns Unit
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+
+        val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        assertEquals(GiftCard.fromHex(txId, number = "1111", pin = "9"), saved.first())
+    }
+
+    @Test
     fun aRestoredCard_ofAnotherProvider_withoutAnOrderId_isNotPolled() = runTest(dispatcher) {
         val restoredCard = GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0)
         every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
@@ -311,7 +352,9 @@ class GiftCardDetailsViewModelTest {
         rows.value = listOf(card)
         coEvery { piggyCardsRepository.getAccountEmail() } returns "buyer@example.com"
         coEvery { piggyCardsRepository.getGiftCard(orderId) } returns listOf(deliveredInfo("1111"))
-        coEvery { metadataProvider.updateGiftCardMetadata(any()) } answers { rows.value = listOf(firstArg()) }
+        coEvery { metadataProvider.updateGiftCardMetadata(any()) } answers {
+            rows.value = rows.value.map { it.updatedWith(firstArg()) }
+        }
 
         // saving a card needs a scope that runs
         val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))

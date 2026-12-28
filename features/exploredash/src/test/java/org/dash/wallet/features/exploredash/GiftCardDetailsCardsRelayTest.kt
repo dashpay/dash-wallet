@@ -533,7 +533,7 @@ class GiftCardDetailsCardsRelayTest {
             on { observeTransactionMetadata(any<TxId>()) } doReturn emptyFlow()
             onBlocking { getTransactionMetadata(any<TxId>()) } doReturn metadata
             onBlocking { updateGiftCardMetadata(any()) } doAnswer {
-                rows.value = listOf(it.getArgument(0))
+                rows.value = rows.value.map { row -> row.updatedWith(it.getArgument(0)) }
             }
         }
         analytics = mock()

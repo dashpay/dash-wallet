@@ -261,16 +261,15 @@ class GiftCardDetailsViewModel @Inject constructor(
     /**
      * Starts polling when a card of [giftCards] is still waiting and its order can be asked for: it has an
      * order id (note), or [service] can find the order by its transaction (CTX, CardsRelay) for a card
-     * restored from the network without one. A CardsRelay order can also be found when no card was restored
-     * at all, only the payment's provider. Called when the cards change and when the provider becomes
-     * known, which for a restored card can come later. Nothing here suspends, so the check and the start
-     * are one step on the main thread.
+     * restored from the network without one, or when no card was restored at all, only the payment's
+     * provider. Called when the cards change and when the provider becomes known, which for a restored
+     * card can come later. Nothing here suspends, so the check and the start are one step on the main thread.
      */
     private fun startPollingIfNeeded(giftCards: List<GiftCard>, service: String?) {
         val waiting = giftCards.filter { card -> card.number == null && card.merchantUrl.isNullOrEmpty() }
+        val findsByTransaction = service == ServiceName.CTXSpend || service == ServiceName.CardsRelay
         val needsPolling = waiting.any { it.note != null } ||
-            (waiting.isNotEmpty() && (service == ServiceName.CTXSpend || service == ServiceName.CardsRelay)) ||
-            (uiState.value.noSavedCard && service == ServiceName.CardsRelay)
+            (findsByTransaction && (waiting.isNotEmpty() || uiState.value.noSavedCard))
         // An ended order stays ended: a later change to its row (a restore filling in the
         // merchant name) must not start the asking again and take its error off the screen
         if (!needsPolling && tickerJob == null) {
@@ -417,6 +416,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                         ctxSpendRepository.getGiftCardByTxId(TxIds.toBase58(txid))
                     }
                     val giftCard = giftCards.firstOrNull()
+                    if (giftCard != null && !saveCardsIfMissing(txid, giftCards, namesCard = true)) {
+                        log.warn("the CTX card of {} is not saved yet: asking again", txid)
+                        return@withContext
+                    }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -645,7 +648,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     val giftCard = giftCards.firstOrNull()
                     if (question != null && giftCard != null) {
                         refundChecker.record(TxId.wrap(txid), giftCard, question)
-                        if (!saveCardsIfMissing(txid, giftCards)) {
+                        if (!saveCardsIfMissing(txid, giftCards, namesCard = false)) {
                             log.warn("the CardsRelay cards of {} are not saved yet: asking again", txid)
                             return@withContext
                         }
@@ -1015,22 +1018,34 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     /**
-     * Saves the cards of a CardsRelay [order] found by its transaction when none were restored with the
-     * payment. CardsRelay names neither the merchant nor the card's value (only what was paid, rounded), so
-     * both stay unknown unless the network restores them. The saved cards reach [uiState] through their
-     * observer only, so an older read can't replace a card restored in the meantime.
+     * Saves the cards of an [order] found by its transaction when none were restored with the payment.
+     * With [namesCard] (CTX) the order gives the merchant and the card's value. CardsRelay gives neither (only
+     * what was paid, rounded), so both stay unknown unless the network restores them. The saved cards reach
+     * [uiState] through their observer only, so an older read can't replace a card restored in the meantime.
      *
      * @return whether [uiState] has the cards
      */
-    private suspend fun saveCardsIfMissing(txid: String, order: List<GiftCardInfo>): Boolean {
+    private suspend fun saveCardsIfMissing(
+        txid: String,
+        order: List<GiftCardInfo>,
+        namesCard: Boolean
+    ): Boolean {
         if (uiState.value.giftCards.isNotEmpty()) return true
         if (giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).isEmpty()) {
             try {
                 giftCardDao.insertGiftCards(
-                    order.mapIndexed { index, card -> GiftCard.fromHex(txId = txid, note = card.id, index = index) }
+                    order.mapIndexed { index, card ->
+                        GiftCard.fromHex(
+                            txId = txid,
+                            merchantName = card.merchantName.orEmpty().takeIf { namesCard }.orEmpty(),
+                            price = card.fiatAmount?.takeIf { namesCard }?.toDoubleOrNull() ?: 0.0,
+                            note = card.id,
+                            index = index
+                        )
+                    }
                 )
                 isRestoredOrder = true
-                log.info("saved the CardsRelay order found for {}", txid)
+                log.info("saved the order found for {}", txid)
             } catch (e: SQLiteConstraintException) {
                 log.info("the card of {} was restored while its order was looked up", txid)
             }
@@ -1059,13 +1074,17 @@ class GiftCardDetailsViewModel @Inject constructor(
      * Saves a CardsRelay card in one write: its number and pin, and the barcode it gives as
      * barcodeValue and barcodeFormat. Without a value the card number is drawn, as for other
      * providers; a value in a format the wallet cannot draw is kept and shown as text.
+     * Like every delivery it writes only what the provider gave: the card on screen can be older than the
+     * saved one, and must not be written back over it.
      */
     private suspend fun updateCardsRelayCard(index: Int, giftCard: GiftCardInfo) {
         val card = uiState.value.giftCards.find { it.index == index } ?: return
         val barcodeValue = giftCard.barcodeContent?.takeIf { it.isNotBlank() }
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
-                card.copyCard(
+                GiftCard.fromHex(
+                    txId = transactionId,
+                    index = index,
                     number = giftCard.cardNumber,
                     pin = giftCard.cardPin,
                     barcodeValue = barcodeValue,
@@ -1091,7 +1110,9 @@ class GiftCardDetailsViewModel @Inject constructor(
         val giftCard = uiState.value.giftCards.find { it.index == index } ?: return
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
-                giftCard.copyCard(
+                GiftCard.fromHex(
+                    txId = transactionId,
+                    index = index,
                     number = number,
                     pin = pinCode
                 )
@@ -1112,11 +1133,13 @@ class GiftCardDetailsViewModel @Inject constructor(
 
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
-                giftCard.copyCard(
+                GiftCard.fromHex(
+                    txId = transactionId,
+                    index = index,
                     merchantUrl = redeemUrl,
                     redeemUrlChallenge = redeemUrlChallenge,
-                    number = number ?: giftCard.number,
-                    pin = pin ?: giftCard.pin
+                    number = number,
+                    pin = pin
                 )
             )
         }.join()

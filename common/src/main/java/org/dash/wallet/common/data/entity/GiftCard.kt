@@ -89,4 +89,17 @@ data class GiftCard(
         index = index,
         redeemUrlChallenge = redeemUrlChallenge
     )
+
+    /** This card with what [newer] knows. What it doesn't (null, a blank name, a 0 price) never erases a value. */
+    fun updatedWith(newer: GiftCard) = copy(
+        merchantName = newer.merchantName.ifEmpty { merchantName },
+        price = newer.price.takeIf { it != 0.0 } ?: price,
+        number = newer.number ?: number,
+        pin = newer.pin ?: pin,
+        barcodeValue = newer.barcodeValue ?: barcodeValue,
+        barcodeFormat = newer.barcodeFormat ?: barcodeFormat,
+        merchantUrl = newer.merchantUrl ?: merchantUrl,
+        note = newer.note ?: note,
+        redeemUrlChallenge = newer.redeemUrlChallenge ?: redeemUrlChallenge
+    )
 }
