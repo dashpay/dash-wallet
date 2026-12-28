@@ -64,8 +64,6 @@ import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.slf4j.LoggerFactory
-import java.math.BigDecimal
-import java.math.RoundingMode
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -163,24 +161,8 @@ class GiftCardDetailsViewModel @Inject constructor(
          */
         internal const val TX_NOT_FOUND_READS_TO_SHOW = 100
 
-        /**
-         * The value of each card in a looked-up CardsRelay [order], or null when the answer doesn't say. It has
-         * only what was paid for the whole order, rounded to cents, and its saving in percent (negative for a
-         * fee). An order is for one amount, so its cards are worth the same. A whole amount that costs what was
-         * paid, to the cent, is taken over the odd one that rounding gives.
-         */
-        internal fun cardValue(order: List<GiftCardInfo>): Double? {
-            val info = order.firstOrNull() ?: return null
-            val paid = info.fiatAmount?.toBigDecimalOrNull() ?: return null
-            val saving = info.percentDiscount?.toBigDecimalOrNull() ?: return null
-            val share = (BigDecimal.ONE - saving.movePointLeft(2)) * order.size.toBigDecimal()
-            if (paid.signum() <= 0 || share.signum() <= 0) return null
-            val value = paid.divide(share, 2, RoundingMode.HALF_UP)
-            val whole = value.setScale(0, RoundingMode.HALF_UP)
-            return (if ((whole * share - paid).abs() < CENT) whole else value).toDouble()
-        }
-
-        private val CENT = BigDecimal("0.01")
+        /** How long a card saved from a looked-up order may take to reach [uiState] before it is asked for again. */
+        private val SAVED_CARD_WAIT = 5.seconds
     }
 
     lateinit var transactionId: String
@@ -607,7 +589,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                     val giftCard = giftCards.firstOrNull()
                     if (question != null && giftCard != null) {
                         refundChecker.record(TxId.wrap(txid), giftCard, question)
-                        saveMissingDetails(txid, giftCards)
+                        if (!saveCardsIfMissing(txid, giftCards)) {
+                            log.warn("the CardsRelay cards of {} are not saved yet: asking again", txid)
+                            return@withContext
+                        }
                     }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
@@ -982,33 +967,26 @@ class GiftCardDetailsViewModel @Inject constructor(
 
     /**
      * Saves the cards of a CardsRelay [order] found by its transaction when none were restored with the
-     * payment, and the value of saved cards that had none as soon as an answer gives it. CardsRelay doesn't
-     * name the merchant, so the name stays empty until the network restores it.
+     * payment. CardsRelay names neither the merchant nor the card's value (only what was paid, rounded), so
+     * both stay unknown unless the network restores them. The saved cards reach [uiState] through their
+     * observer only, so an older read can't replace a card restored in the meantime.
+     *
+     * @return whether [uiState] has the cards
      */
-    private suspend fun saveMissingDetails(txid: String, order: List<GiftCardInfo>) {
-        if (uiState.value.giftCards.let { cards -> cards.isNotEmpty() && cards.none { it.price == 0.0 } }) return
-        val txIdBytes = TxIds.toBytes(txid)
-        val value = cardValue(order)
-        val cards = giftCardDao.getCardForTransaction(txIdBytes)
-        if (cards.isEmpty()) {
+    private suspend fun saveCardsIfMissing(txid: String, order: List<GiftCardInfo>): Boolean {
+        if (uiState.value.giftCards.isNotEmpty()) return true
+        if (giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).isEmpty()) {
             try {
                 giftCardDao.insertGiftCards(
-                    order.mapIndexed { index, card ->
-                        GiftCard.fromHex(txId = txid, price = value ?: 0.0, note = card.id, index = index)
-                    }
+                    order.mapIndexed { index, card -> GiftCard.fromHex(txId = txid, note = card.id, index = index) }
                 )
                 isRestoredOrder = true
                 log.info("saved the CardsRelay order found for {}", txid)
             } catch (e: SQLiteConstraintException) {
                 log.info("the card of {} was restored while its order was looked up", txid)
             }
-        } else if (value != null) {
-            cards.filter { it.price == 0.0 }.forEach {
-                metadataProvider.updateGiftCardMetadata(it.copyCard(price = value))
-            }
         }
-        val saved = giftCardDao.getCardForTransaction(txIdBytes)
-        _uiState.update { it.copy(giftCards = saved, noSavedCard = saved.isEmpty()) }
+        return withTimeoutOrNull(SAVED_CARD_WAIT) { uiState.first { it.giftCards.isNotEmpty() } } != null
     }
 
     /**

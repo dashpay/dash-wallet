@@ -51,7 +51,6 @@ import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.showsTimeoutErr
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -575,8 +574,8 @@ class GiftCardDetailsCardsRelayTest {
         assertEquals("1234", card.number)
         assertEquals("99", card.pin)
         assertEquals(orderId, card.note)
-        // the card's value, not the 9.93 paid for it
-        assertEquals(10.0, card.price, 0.0)
+        // CardsRelay gives only the 9.93 paid for it: its value is not known
+        assertEquals(0.0, card.price, 0.0)
         assertEquals("", card.merchantName)
         assertFalse(viewModel.uiState.value.noSavedCard)
         // it was bought before the restore: not a purchase now
@@ -595,10 +594,7 @@ class GiftCardDetailsCardsRelayTest {
         viewModel.init(txId)
 
         // once saved, the order is asked for by its id
-        val card = viewModel.awaitState { it.giftCard?.number != null }.giftCard
-        assertEquals("1234", card?.number)
-        // the first answer had no amount: the later one gives it
-        assertEquals(10.0, card?.price)
+        assertEquals("1234", viewModel.awaitState { it.giftCard?.number != null }.giftCard?.number)
         verifyBlocking(cardsRelay, atLeast(1)) { getGiftCard(orderId) }
     }
 
@@ -616,14 +612,21 @@ class GiftCardDetailsCardsRelayTest {
 
     @Test
     fun cardRestoredWhileItsOrderIsLookedUp_isKept() {
-        val restored = GiftCard.fromHex(txId, merchantName = "Merchant", price = 10.0, note = orderId)
-        val cardsRelay = signedIn { onBlocking { getGiftCardByTxId(txId) } doReturn delivered }
+        // delivered before the backup: the network has its PIN too
+        val restored = GiftCard.fromHex(txId, "Merchant", 10.0, number = "1234", pin = "99", note = orderId)
+        // the lookup's own answer has no card yet
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCardByTxId(txId) } doReturn listOf(
+                GiftCardInfo(id = orderId, status = GiftCardStatus.PAID)
+            )
+        }
         val viewModel = viewModelWithNoCard(cardsRelay, restoredMeanwhile = restored)
         viewModel.init(txId)
 
         val card = viewModel.awaitState { it.giftCard?.number != null }.giftCard!!
 
-        assertEquals("Merchant", card.merchantName)
+        assertEquals(restored, card)
+        assertEquals(restored, viewModel.awaitState { it.status == GiftCardStatus.PAID }.giftCard)
     }
 
     @Test
@@ -677,35 +680,6 @@ class GiftCardDetailsCardsRelayTest {
         }
 
         verifyBlocking(cardsRelay, never()) { getGiftCardByTxId(any()) }
-    }
-
-    @Test
-    fun cardValue_isWorkedOutFromWhatWasPaidAndTheSaving() {
-        fun value(paid: String?, saving: String?, cards: Int = 1) = GiftCardDetailsViewModel.cardValue(
-            List(cards) { GiftCardInfo(id = orderId, fiatAmount = paid, percentDiscount = saving) }
-        )
-        assertEquals(10.0, value("9.93", "0.70"))
-        assertEquals(5.0, value("4.96", "0.71"))
-        assertEquals(50.0, value("47.50", "5.00"))
-        // a fee is a negative saving
-        assertEquals(10.0, value("10.92", "-9.20"))
-        assertEquals(25.0, value("47.50", "5.00", cards = 2))
-        // a card can be worth a cent more than a whole amount
-        assertEquals(10.01, value("10.01", "0"))
-        assertEquals(12.5, value("12.50", "0.00"))
-        // not known: never a guess
-        assertNull(value("10.00", null))
-        assertNull(value(null, "5.00"))
-        assertNull(value("10.00", "100"))
-        // every whole amount and saving comes back exactly from a price rounded to cents
-        for (amount in 1..500) {
-            for (bps in listOf(-920, -50, 70, 71, 73, 500, 1250)) {
-                val paid = (amount.toBigDecimal() * (10000 - bps).toBigDecimal())
-                    .divide(10000.toBigDecimal(), 2, java.math.RoundingMode.DOWN)
-                val saving = bps.toBigDecimal().movePointLeft(2).toPlainString()
-                assertEquals("$amount at $bps", amount.toDouble(), value(paid.toPlainString(), saving))
-            }
-        }
     }
 
     private fun openOrder(order: List<GiftCardInfo>) {
