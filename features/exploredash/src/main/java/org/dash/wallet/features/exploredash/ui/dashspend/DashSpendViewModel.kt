@@ -1122,7 +1122,8 @@ class DashSpendViewModel @Inject constructor(
             GiftCard.fromHex(
                 txId = txId,
                 merchantName = merchantName,
-                price = it.fiatAmount?.toDouble() ?: 0.0,
+                // what was paid can be less than the card's value
+                price = it.cardValue.takeIf { value -> value != 0.0 } ?: it.fiatAmount?.toDouble() ?: 0.0,
                 merchantUrl = it.redeemUrl,
                 redeemUrlChallenge = it.redeemUrlChallenge,
                 note = it.id,

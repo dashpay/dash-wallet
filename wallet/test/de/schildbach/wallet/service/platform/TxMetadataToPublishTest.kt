@@ -157,4 +157,26 @@ class TxMetadataToPublishTest {
         assertEquals(setOf(txId, other), items.keys)
         assertEquals("other", items.getValue(other).memo)
     }
+
+    @Test
+    fun `the log text of metadata has nothing that redeems a card, and no memo`() {
+        val txId = org.dash.wallet.common.data.TxId.wrap("ab".repeat(32))
+        val secrets = listOf("secret-number", "secret-pin", "secret-barcode", "secret-url", "secret-code", "secret-memo")
+        val item = TransactionMetadataCacheItem(
+            1L, txId, memo = "secret-memo", giftCardNumber = "secret-number", giftCardPin = "secret-pin",
+            merchantName = "Acme", barcodeValue = "secret-barcode", merchantUrl = "secret-url",
+            order = "order-1", giftCardChallenge = "secret-code"
+        )
+        val document = de.schildbach.wallet.database.entity.TransactionMetadataDocument(
+            "id", 1L, txId, memo = "secret-memo", giftCardNumber = "secret-number", giftCardPin = "secret-pin",
+            merchantName = "Acme", barcodeValue = "secret-barcode", merchantUrl = "secret-url",
+            order = "order-1", giftCardChallenge = "secret-code"
+        )
+
+        listOf(item.toString(), document.toString()).forEach { text ->
+            assertEquals(emptyList<String>(), secrets.filter { it in text })
+            // still useful for support
+            assertEquals(true, "Acme" in text && "order-1" in text && "$txId" in text)
+        }
+    }
 }

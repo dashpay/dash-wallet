@@ -460,6 +460,27 @@ class WalletTransactionMetadataProviderGiftCardTest {
         assertEquals("order-9", stored().single().note)
     }
 
+    @Test
+    fun `a restored change with one field only is applied`() = runBlocking<Unit> {
+        giftCardDao.insertGiftCard(GiftCard(txId = txId, merchantUrl = "https://redeem"))
+        val metadata = mockk<TransactionMetadata>(relaxed = true)
+
+        provider.syncPlatformMetadata(txId, metadata, GiftCard(txId, price = 25.0), null)
+        provider.syncPlatformMetadata(txId, metadata, GiftCard(txId, redeemUrlChallenge = "code"), null)
+
+        assertEquals(
+            GiftCard(txId, merchantUrl = "https://redeem", price = 25.0, redeemUrlChallenge = "code"),
+            stored().single()
+        )
+    }
+
+    @Test
+    fun `metadata without gift card data saves no card`() = runBlocking<Unit> {
+        provider.syncPlatformMetadata(txId, mockk<TransactionMetadata>(relaxed = true), GiftCard(txId), null)
+
+        assertEquals(emptyList<GiftCard>(), stored())
+    }
+
     // ==================== forgetTransaction ====================
 
     @Test

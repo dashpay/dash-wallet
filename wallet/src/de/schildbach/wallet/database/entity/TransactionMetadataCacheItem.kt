@@ -76,6 +76,18 @@ data class TransactionMetadataCacheItem(
         giftCard?.index
     )
 
+    /** For the log, which goes into support reports: what redeems the card, and the memo, are left out. */
+    override fun toString(): String {
+        fun hidden(value: String?) = value?.let { "[REDACTED]" }
+        return "TransactionMetadataCacheItem(txId=$txId, cacheTimestamp=$cacheTimestamp, sentTimestamp=$sentTimestamp, " +
+            "taxCategory=$taxCategory, currencyCode=$currencyCode, rate=$rate, memo=${hidden(memo)}, " +
+            "service=$service, customIconUrl=$customIconUrl, giftCardNumber=${hidden(giftCardNumber)}, " +
+            "giftCardPin=${hidden(giftCardPin)}, merchantName=$merchantName, originalPrice=$originalPrice, " +
+            "barcodeValue=${hidden(barcodeValue)}, barcodeFormat=$barcodeFormat, " +
+            "merchantUrl=${hidden(merchantUrl)}, order=$order, " +
+            "giftCardChallenge=${hidden(giftCardChallenge)}, index=$index)"
+    }
+
     fun isNotEmpty(): Boolean {
         return taxCategory != null || !memo.isNullOrEmpty() ||
             currencyCode != null || rate != null || service != null || customIconUrl != null ||

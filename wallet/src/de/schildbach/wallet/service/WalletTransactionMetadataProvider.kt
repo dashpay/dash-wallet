@@ -1042,13 +1042,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     private suspend fun insertOrUpdateGiftCard(giftCard: GiftCard) {
-        if (giftCard.merchantName.isEmpty() && giftCard.number == null && giftCard.pin == null &&
-            giftCard.merchantUrl == null && giftCard.note == null &&
-            (giftCard.barcodeValue == null || giftCard.barcodeFormat == null)
-        ) {
-            // Empty gift card. Nothing to insert/update
-            return
-        }
+        // Any one field counts: a saved change can have only what is new, such as the price
+        if (giftCard == GiftCard(giftCard.txId, index = giftCard.index)) return
 
         giftCardDao.mergeGiftCard(giftCard)
     }

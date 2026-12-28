@@ -1998,7 +1998,8 @@ class PlatformSynchronizationService @Inject constructor(
         // lastItem.createdAt?.let {
         //    configuration.txMetadataUpdateTime = it
         // }
-        log.info("processing TxMetadataDocuments: {}", items.toString())
+        // ids only: the items hold gift card numbers and pins
+        log.info("processing TxMetadataDocuments: {}", items.map { (doc, _) -> doc.id })
 
         var docsNew = 0
         var docsAlreadyHeld = 0
@@ -2259,10 +2260,10 @@ class PlatformSynchronizationService @Inject constructor(
 
                             log.info("syncing metadata with platform updates: $updatedMetadata")
                             transactionMetadataProvider.syncPlatformMetadata(txIdAsHash.toTxId(), updatedMetadata, giftCard, iconUrl)
-                            log.info("adding TxMetadataItem: {}", metadata)
+                            log.info("adding TxMetadataItem of {}", txIdAsHash)
                             transactionMetadataDocumentDao.insert(metadataDocumentRecord)
                         } else {
-                            log.info("not adding TxMetadataItem: {} since it is empty", metadata)
+                            log.info("not adding a TxMetadataItem of {} since it is empty", doc.id)
                         }
                     }
 
