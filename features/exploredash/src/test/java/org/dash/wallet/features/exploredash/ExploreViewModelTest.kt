@@ -660,6 +660,57 @@ class ExploreViewModelTest {
     }
 
     @Test
+    fun aStoreWithoutCoordinates_hasNoDistance_andComesLast() = runBlocking {
+        val unknown = Merchant().apply {
+            merchantId = "merchant1"
+            type = MerchantType.PHYSICAL
+            latitude = null
+            longitude = null
+        }
+        val known = Merchant().apply {
+            merchantId = "merchant1"
+            type = MerchantType.PHYSICAL
+            latitude = 30.1
+            longitude = -97.0
+        }
+        val dataSource = mockDataSource {
+            onBlocking {
+                observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
+            } doReturn flowOf(listOf(unknown, known))
+        }
+        val locationMock = mock<UserLocationStateInt> {
+            on { observeUpdates() } doReturn flowOf(UserLocation(30.0, -97.0, 10.0))
+            on { distanceBetween(any(), any(), any(), any()) } doReturn 11_000.0
+            onBlocking { getCountryCodeFromLocation() } doReturn "US"
+        }
+        val dataSyncStatus = mock<DataSyncStatusService> {
+            on { getSyncProgressFlow() } doReturn flow { emit(Resource.loading(50.0)) }
+            on { hasObservedLastError() } doReturn flow { emit(false) }
+        }
+        val viewModel = ExploreViewModel(
+            dataSource,
+            locationMock,
+            dataSyncStatus,
+            networkState,
+            mockPreferences,
+            mock<AnalyticsService>()
+        ).also(::track)
+        viewModel.init(ExploreTopic.Merchants)
+        // the screen observes it: without an observer it has no value
+        viewModel.currentUserLocation.observeForever { }
+        viewModel.setFilterMode(FilterMode.All)
+        viewModel.monitorUserLocation()
+        kotlinx.coroutines.delay(100)
+
+        viewModel.openAllMerchantLocations("merchant1", "DashSpend")
+        kotlinx.coroutines.delay(200)
+
+        val locations = viewModel.allMerchantLocations.value.orEmpty()
+        assertEquals(listOf(30.1, null), locations.map { it.latitude })
+        assertEquals(listOf(11_000.0, Double.NaN), locations.map { it.distance })
+    }
+
+    @Test
     fun openAllMerchantLocations_nearbyWithoutMapBounds_usesUserLocationNotOrigin() {
         // Regression test for the review finding on the noBounds fallback: in Nearby mode
         // with location enabled but no map bounds, the radius must be centered on the

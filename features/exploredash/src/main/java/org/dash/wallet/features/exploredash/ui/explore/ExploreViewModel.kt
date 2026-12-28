@@ -970,10 +970,14 @@ class ExploreViewModel @Inject constructor(
     }
 
     private fun calculateDistance(item: SearchResult, userLat: Double?, userLng: Double?): Double {
+        val latitude = item.latitude
+        val longitude = item.longitude
+
         return if (
-            item.type != MerchantType.ONLINE && _isLocationEnabled.value == true && userLat != null && userLng != null
+            item.type != MerchantType.ONLINE && _isLocationEnabled.value == true && userLat != null &&
+            userLng != null && latitude != null && longitude != null
         ) {
-            locationProvider.distanceBetween(userLat, userLng, item.latitude ?: 0.0, item.longitude ?: 0.0)
+            locationProvider.distanceBetween(userLat, userLng, latitude, longitude)
         } else {
             Double.NaN
         }

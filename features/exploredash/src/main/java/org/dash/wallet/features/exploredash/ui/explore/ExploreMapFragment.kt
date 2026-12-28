@@ -314,6 +314,11 @@ class ExploreMapFragment : SupportMapFragment() {
                     .filterNot { it.latitude == null || it.longitude == null }
                     .map { LatLng(it.latitude!!, it.longitude!!) }
 
+            if (markers.isEmpty()) {
+                // nothing to focus on: bounds without a point can't be built
+                return
+            }
+
             if (map.cameraPosition.zoom < ExploreViewModel.MIN_ZOOM_LEVEL ||
                 markers.all { !mapBounds.contains(it) }
             ) {

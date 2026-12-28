@@ -44,6 +44,10 @@ interface MerchantDao : BaseDao<Merchant> {
     // Sorting by distance is approximate - it's done using "flat-earth" Pythagorean formula.
     // It's good enough for our purposes, but if there is a need to display the distance
     // in UI it should be done using map APIs.
+    // A merchant without a known location (a store card whose stores nobody lists) has NULL coordinates.
+    // Its distance is NULL, so the grouped lists compare it with IS (NULL = NULL isn't true and would drop
+    // it), and it sorts after every merchant with a distance (SQLite puts NULL first). It is never within
+    // bounds, so searching by coordinates leaves it out.
     @Query(
         """
         SELECT merchant.id, merchant.deeplink, merchant.plusCode, merchant.addDate, merchant.updateDate, merchant.paymentMethod, merchant.merchantId, merchant.redeemType, COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) as savingsPercentage, merchant.denominationsType, merchant.name, merchant.active, merchant.address1, merchant.address2, merchant.address3, merchant.address4, merchant.latitude, merchant.longitude, merchant.website, merchant.phone, merchant.territory, merchant.city, merchant.source, merchant.sourceId, merchant.logoLocation, merchant.googleMaps, merchant.coverImage, merchant.type
@@ -57,6 +61,7 @@ interface MerchantDao : BaseDao<Merchant> {
             AND (:provider = '' OR paymentMethod = 'dash' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND gift_card_providers.active = 1))
         ORDER BY
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
+            CASE WHEN :sortOption = 1 THEN latitude IS NULL OR longitude IS NULL END ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
             CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
         LIMIT :limit
@@ -216,7 +221,7 @@ interface MerchantDao : BaseDao<Merchant> {
             AND type IN (:types)
             AND (:provider = '' OR paymentMethod = 'dash' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND gift_card_providers.active = 1))
         GROUP BY merchantId
-        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
+        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) IS MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY 
             CASE type
                 WHEN "online"   THEN :onlineOrder
@@ -224,6 +229,7 @@ interface MerchantDao : BaseDao<Merchant> {
                 WHEN "physical" THEN :physicalOrder
             END,
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
+            CASE WHEN :sortOption = 1 THEN latitude IS NULL OR longitude IS NULL END ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
             CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
@@ -274,7 +280,7 @@ interface MerchantDao : BaseDao<Merchant> {
             AND type IN (:types)
             AND (:provider = '' OR paymentMethod = 'dash' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND gift_card_providers.active = 1))
         GROUP BY merchantId
-        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
+        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) IS MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY
             CASE type
                 WHEN "online"   THEN :onlineOrder
@@ -282,6 +288,7 @@ interface MerchantDao : BaseDao<Merchant> {
                 WHEN "physical" THEN :physicalOrder
             END,
             CASE WHEN :sortOption = 0 THEN merchant.name END COLLATE NOCASE ASC,
+            CASE WHEN :sortOption = 1 THEN latitude IS NULL OR longitude IS NULL END ASC,
             CASE WHEN :sortOption = 1 THEN (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) END ASC,
             CASE WHEN :sortOption = 2 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
     """
@@ -333,7 +340,7 @@ interface MerchantDao : BaseDao<Merchant> {
             AND type IN (:types)
             AND (:provider = '' OR paymentMethod = 'dash' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND gift_card_providers.active = 1))
         GROUP BY merchantId
-        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
+        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) IS MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY
             CASE WHEN :sortByDiscount = 0 THEN name END COLLATE NOCASE ASC,
             CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
@@ -379,7 +386,7 @@ interface MerchantDao : BaseDao<Merchant> {
             AND type IN (:types)
             AND (:provider = '' OR paymentMethod = 'dash' OR merchantId IN (SELECT DISTINCT merchantId FROM gift_card_providers WHERE instr(',' || :provider || ',', ',' || provider || ',') > 0 AND gift_card_providers.active = 1))
         GROUP BY merchantId
-        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) = MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
+        HAVING (latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng) IS MIN((latitude - :anchorLat)*(latitude - :anchorLat) + (longitude - :anchorLng)*(longitude - :anchorLng))
         ORDER BY
             CASE WHEN :sortByDiscount = 0 THEN merchant.name END COLLATE NOCASE ASC,
             CASE WHEN :sortByDiscount = 1 THEN COALESCE((SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.active = 1 AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), (SELECT MAX(savingsPercentage) FROM gift_card_providers WHERE merchantId = merchant.merchantId AND gift_card_providers.provider != :excludeProvider COLLATE NOCASE), merchant.savingsPercentage, 0) END DESC
