@@ -21,7 +21,10 @@ import de.schildbach.wallet.database.dao.DashPayProfileDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.service.platform.sdk.DpnsName
+import de.schildbach.wallet.service.platform.sdk.PlatformProfile
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
+import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -114,10 +117,13 @@ class PlatformSyncIntegrityPassTest {
         coEvery { loadByUserId(any()) } returns null
     }
     private val sdkProfileQueries = mockk<SdkProfileQueries>(relaxed = true) {
-        coEvery { getProfileDocumentsOrNull(any()) } returns emptyList()
+        coEvery { profilesOfIdentitiesOrNull(any()) } returns emptyList()
     }
 
-    private fun service() = PlatformSynchronizationService(
+    private fun service(
+        profiles: SdkProfileQueries = sdkProfileQueries,
+        names: SdkUsernameQueries = mockk(relaxed = true)
+    ) = PlatformSynchronizationService(
         platform = platform,
         platformRepo = platformRepo,
         analytics = mockk(relaxed = true),
@@ -141,8 +147,8 @@ class PlatformSyncIntegrityPassTest {
         identityRepository = identityRepository,
         walletDataProvider = mockk(relaxed = true),
         walletSeam = mockk(relaxed = true),
-        sdkProfileQueries = sdkProfileQueries,
-        sdkUsernameQueries = mockk(relaxed = true),
+        sdkProfileQueries = profiles,
+        sdkUsernameQueries = names,
         sdkIdentityVerifyQueries = mockk(relaxed = true),
         sdkWalletBinder = mockk(relaxed = true),
         nonInteractiveWalletUnlock = mockk(relaxed = true),
@@ -177,7 +183,7 @@ class PlatformSyncIntegrityPassTest {
         verify(atLeast = 1) { documents.create(any(), Identifier.from(ownId), any()) }
         verify(exactly = 1) { platform.getContactIdentity(Identifier.from(contactId)) }
         // ... and the contact's missing profile was re-fetched on its own.
-        coVerify(atLeast = 1) { sdkProfileQueries.getProfileDocumentsOrNull(listOf(Identifier.from(contactId))) }
+        coVerify(atLeast = 1) { sdkProfileQueries.profilesOfIdentitiesOrNull(listOf(Identifier.from(contactId))) }
     }
 
     @Test
@@ -192,7 +198,7 @@ class PlatformSyncIntegrityPassTest {
         verify(exactly = 0) { documents.create(any(), any(), any()) }
         verify(exactly = 0) { platform.getContactIdentity(any<Identifier>()) }
         // Profile repair does not need the contract.
-        coVerify(atLeast = 1) { sdkProfileQueries.getProfileDocumentsOrNull(listOf(Identifier.from(contactId))) }
+        coVerify(atLeast = 1) { sdkProfileQueries.profilesOfIdentitiesOrNull(listOf(Identifier.from(contactId))) }
     }
 
     @Test
@@ -220,5 +226,53 @@ class PlatformSyncIntegrityPassTest {
 
         verify(exactly = 0) { contracts.get(any<Identifier>()) }
         verify(exactly = 0) { platform.getContactIdentity(any<Identifier>()) }
+    }
+
+    // ── The contact's profile is read through the Kotlin SDK only ────────
+
+    private val contactName = DpnsName("Bob", DpnsNames.normalizeLabel("Bob"), Identifier.from(contactId))
+    private val contactNames = mockk<SdkUsernameQueries>(relaxed = true) {
+        coEvery { namesOfIdentitiesOrNull(any()) } returns listOf(contactName)
+    }
+
+    @Test
+    fun aContactProfileThatCouldNotBeRead_storesNoBlankProfile_andAsksNoLegacyClient() = runBlocking {
+        // Unknown is not "no profile": a blank row would replace the profile the contact has.
+        every { contracts.get(dashpayContractId) } throws NullPointerException()
+        val unreadable = mockk<SdkProfileQueries> {
+            coEvery { profilesOfIdentitiesOrNull(any()) } returns null
+        }
+
+        withTimeout(30_000) { service(unreadable, contactNames).updateContactRequests(initialSync = false) }
+
+        coVerify(atLeast = 1) { unreadable.profilesOfIdentitiesOrNull(listOf(Identifier.from(contactId))) }
+        coVerify(exactly = 0) { profileDao.insert(match { it.userId == contactId }) }
+        verify(exactly = 0) { platform.profiles }
+    }
+
+    @Test
+    fun aContactProfilePlatformHolds_isStoredUnderTheContactsName() = runBlocking {
+        every { contracts.get(dashpayContractId) } throws NullPointerException()
+        val held = PlatformProfile(
+            ownerId = Identifier.from(contactId),
+            displayName = "Bob B.",
+            avatarUrl = "https://x/bob.png",
+            updatedAt = 1700000001000L
+        )
+        val readable = mockk<SdkProfileQueries> {
+            coEvery { profilesOfIdentitiesOrNull(any()) } returns listOf(held)
+        }
+
+        withTimeout(30_000) { service(readable, contactNames).updateContactRequests(initialSync = false) }
+
+        coVerify(atLeast = 1) {
+            profileDao.insert(
+                match {
+                    it.userId == contactId && it.username == "Bob" && it.displayName == "Bob B." &&
+                        it.avatarUrl == "https://x/bob.png" && it.updatedAt == 1700000001000L
+                }
+            )
+        }
+        verify(exactly = 0) { platform.profiles }
     }
 }

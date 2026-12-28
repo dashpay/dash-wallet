@@ -66,7 +66,8 @@ class BroadcastIdentityVerifyTest {
         sdkIdentityVerifyWrites = writes,
         sdkWalletBinder = binder,
         sdkMasternodeQueries = mockk(),
-        sdkVoteCasting = mockk()
+        sdkVoteCasting = mockk(),
+        sdkProfileQueries = mockk()
     )
 
     private fun identityLoaded() {

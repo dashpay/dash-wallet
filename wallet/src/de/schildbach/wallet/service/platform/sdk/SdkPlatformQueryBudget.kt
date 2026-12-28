@@ -132,6 +132,18 @@ internal const val SDK_IDENTITY_READ_TIMEOUT_MS = 45_000L
 internal const val SDK_DPNS_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
 
 /**
+ * Wall-clock ceiling for ONE Kotlin-SDK DashPay profile round trip in
+ * [SdkProfileQueries] (one identity's profile, and each chunk of a batch).
+ *
+ * The profile reads have no legacy fallback, so, like the identity reads, they
+ * take the bound that covers the SDK's own failover instead of
+ * [SDK_PLATFORM_QUERY_TIMEOUT_MS]: see [SDK_IDENTITY_READ_TIMEOUT_MS] for the
+ * reasoning and where the figure comes from. A timeout is unknown, never an
+ * identity without a profile.
+ */
+internal const val SDK_PROFILE_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
+
+/**
  * Wall-clock ceiling for ONE Kotlin-SDK contested-name round trip in
  * [SdkVotingQueries] (a name's vote state, and the devnet recovery listing).
  *

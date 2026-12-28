@@ -55,6 +55,7 @@ import de.schildbach.wallet.service.platform.sdk.boundedLegacyPlatformQuery
 import de.schildbach.wallet.service.platform.sdk.CutoverTxSeamService
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
 import de.schildbach.wallet.service.platform.sdk.DpnsName
+import de.schildbach.wallet.service.platform.sdk.PlatformProfile
 import de.schildbach.wallet.service.platform.sdk.SdkBlockchainStateService
 import de.schildbach.wallet.service.platform.sdk.BindHealL1Starter
 import de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService
@@ -1724,19 +1725,14 @@ class PlatformSynchronizationService @Inject constructor(
         try {
             if (userIdList.isNotEmpty()) {
                 val identifierList = userIdList.map { Identifier.from(it) }
-                // Phase 3d (docs/kotlin-sdk-migration-plan.md): profile
-                // retrieval via the Kotlin SDK behind USE_KOTLIN_SDK_DPNS_READS
-                // (default off). Null means "flag off or SDK path failed" —
-                // fall through to the unchanged dashj-platform query. dashj's
-                // getList ignores lastContactRequestTime (getListHelper builds
-                // only whereIn($ownerId) + orderBy), so parity needs no
-                // $updatedAt clause on the SDK path.
-                val profileDocuments = sdkProfileQueries.getProfileDocumentsOrNull(identifierList)
-                    ?: platform.profiles.getList(
-                        identifierList,
-                        lastContactRequestTime
-                    )
-                val profileById = profileDocuments.associateBy({ it.ownerId }, { it })
+                // The contacts' profiles through the Kotlin SDK. Null is unknown for the whole
+                // batch, not "no profiles": it ends this pass (the catch below) so stored
+                // profiles are not replaced by blank ones from a partial answer. The query
+                // takes no time filter: every profile of the listed identities is read.
+                val profiles = checkNotNull(
+                    sdkProfileQueries.profilesOfIdentitiesOrNull(identifierList)
+                ) { "profile lookup unavailable" }
+                val profileById = profiles.associateBy({ it.ownerId }, { it })
 
                 // The contacts' names through the Kotlin SDK, one query per identity. Null
                 // is unknown for the whole batch, not "no names": it ends this pass (the
@@ -1817,20 +1813,15 @@ class PlatformSynchronizationService @Inject constructor(
     private suspend fun updateDashPayProfile(
         nameById: HashMap<Identifier, DpnsName>,
         id: Identifier,
-        profileById: Map<Identifier, Document>,
+        profileById: Map<Identifier, PlatformProfile>,
         checkingIntegrity: Boolean
     ) {
         val name = nameById[id]!! // what happens if there is no username for the identity? crash
         val username = name.label
         val identityId = name.identityId
 
-        val profileDocument = profileById[id]
-
-        val profile = if (profileDocument != null) {
-            DashPayProfile.fromDocument(profileDocument, username)
-        } else {
-            DashPayProfile(identityId.toString(), username)
-        }
+        val profile = profileById[id]?.toDashPayProfile(username)
+            ?: DashPayProfile(identityId.toString(), username)
 
         dashPayProfileDao.insert(profile)
         if (checkingIntegrity) {
