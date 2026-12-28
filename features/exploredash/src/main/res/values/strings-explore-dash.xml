@@ -311,7 +311,9 @@
     <string name="purchase_order_number">Order Number</string>
     <string name="gift_card_contact_ctx">Contact CTX Support</string>
     <string name="gift_card_contact_piggycards">Contact PiggyCards Support</string>
+    <string name="gift_card_contact_cardsrelay">Contact CardsRelay Support</string>
     <string name="gift_card_contact_support">Contact Support</string>
+    <string name="gift_card_order_help">Order help</string>
     <!-- ctx spend login-->
     <string name="create_ctx_spend_account">Create account</string>
     <string name="log_in_to_ctxspend_account">Log in to your account</string>

@@ -16,6 +16,7 @@
  */
 package org.dash.wallet.features.exploredash.ui.dashspend.dialogs
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -93,6 +94,7 @@ import org.dash.wallet.common.util.Qr
 import org.dash.wallet.common.util.copy
 import org.dash.wallet.common.util.deepLinkNavigate
 import org.dash.wallet.common.util.findFragmentActivity
+import org.dash.wallet.common.util.openCustomTab
 import org.dash.wallet.features.exploredash.BuildConfig
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.Barcode
@@ -152,6 +154,7 @@ class GiftCardDetailsDialog : ComposeBottomSheet() {
                 deepLinkNavigate(DeepLinkDestination.Transaction(viewModel.transactionId))
             },
             onContactSupport = { contactSupport() },
+            onOrderHelp = { url -> openOrderHelp(url) },
             onErrorLogged = { error, message -> ctxSpendViewModel.logError(error, message) }
         )
     }
@@ -178,6 +181,16 @@ class GiftCardDetailsDialog : ComposeBottomSheet() {
         )
         val chooser = Intent.createChooser(intent, getString(R.string.report_issue_dialog_mail_intent_chooser))
         launcher.launch(chooser)
+    }
+
+    private fun openOrderHelp(url: String) {
+        // only that it was used: neither the order nor the user
+        viewModel.logEvent(AnalyticsConstants.DashSpend.ORDER_HELP)
+        try {
+            requireActivity().openCustomTab(url)
+        } catch (e: ActivityNotFoundException) {
+            log.warn("no browser to open the order help page")
+        }
     }
 
     private fun setMaxBrightness(enable: Boolean) {
@@ -221,6 +234,7 @@ private fun GiftCardDetailsContent(
     onMaxBrightness: (Boolean) -> Unit,
     onViewTransaction: () -> Unit,
     onContactSupport: () -> Unit,
+    onOrderHelp: (String) -> Unit,
     onErrorLogged: (Exception, String) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -236,9 +250,12 @@ private fun GiftCardDetailsContent(
         }
     }
 
+    val orderHelpUrl = remember(uiState.serviceName, uiState.giftCard?.note) { viewModel.orderHelpUrl(uiState) }
+
     GiftCardDetailsView(
         uiState = uiState,
         waitLimitForError = waitLimitForError,
+        onOrderHelp = orderHelpUrl?.let { url -> { onOrderHelp(url) } },
         onCloseClick = onCloseClick,
         onMaxBrightness = onMaxBrightness,
         onViewTransaction = onViewTransaction,
@@ -296,6 +313,8 @@ internal fun GiftCardDetailsView(
     onMaxBrightness: (Boolean) -> Unit = {},
     onViewTransaction: () -> Unit = {},
     onContactSupport: () -> Unit = {},
+    // null when the order has no help page
+    onOrderHelp: (() -> Unit)? = null,
     onHowToUse: () -> Unit = {},
     onBalanceCheck: (String) -> Unit = {},
     onCopyNumber: (String) -> Unit = {},
@@ -361,11 +380,18 @@ internal fun GiftCardDetailsView(
                 val supportLabel = when ((uiState.error as? CTXSpendException)?.serviceName) {
                     ServiceName.CTXSpend -> stringResource(R.string.gift_card_contact_ctx)
                     ServiceName.PiggyCards -> stringResource(R.string.gift_card_contact_piggycards)
-                    ServiceName.CardsRelay -> stringResource(R.string.gift_card_contact_support)
+                    ServiceName.CardsRelay -> stringResource(R.string.gift_card_contact_cardsrelay)
                     else -> stringResource(R.string.gift_card_contact_support)
                 }
                 DashList {
                     NavigationRow(label = supportLabel, onClick = onContactSupport)
+                }
+            }
+
+            // also for a delivered card (its code may not work) and a refund, which have no support row
+            onOrderHelp?.let { onClick ->
+                DashList {
+                    NavigationRow(label = stringResource(R.string.gift_card_order_help), onClick = onClick)
                 }
             }
 

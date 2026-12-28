@@ -741,6 +741,18 @@ class DashSpendViewModelTest {
     }
 
     @Test
+    fun aCardsRelayReport_goesToCardsRelay_andToDash() {
+        val viewModel = viewModel(mock())
+
+        assertEquals(
+            listOf("dash@support.cardsrelay.com", "support@dash.org"),
+            viewModel.getSupportEmail(true, ServiceName.CardsRelay).toList()
+        )
+        // a problem that is not the provider's stays with Dash
+        assertEquals(listOf("support@dash.org"), viewModel.getSupportEmail(false, ServiceName.CardsRelay).toList())
+    }
+
+    @Test
     fun setGiftCardMerchant_publishesARefreshThatOnlyChangesTheLimits() {
         val viewModel = viewModel(mock())
         viewModel.setGiftCardMerchant(merchant())
