@@ -1668,10 +1668,15 @@ class SdkWalletBinder internal constructor(
             // when nothing retryable is left.
             completed = healIdentityKeys(walletId, identityId) && orphansChecked
         } else {
-            // Scan ran but our identity wasn't on the probed keys — e.g. a
-            // dashj identity whose registered master key doesn't match the
-            // DIP-9 slot-0 derivation. Not retried in-process (the scan is
-            // deterministic); logged for the Phase 3f live-test report.
+            // Scan ran but did not attach our identity. This is not a key
+            // mismatch: the scan looks an identity up by the key at identity
+            // index 0, key index 0 (m/9'/coin'/5'/0'/0'/0'/0'), and that is
+            // the key every shipped legacy client registered as the master
+            // key and restored the identity by (the key-parity note in
+            // SdkDashPayWrites). What is left is a lookup Platform did not
+            // answer, or a stored identity id that is not this seed's. Not
+            // retried in this pass: maybeRetryIdentityDiscovery and
+            // rearmIdentityDiscovery scan again.
             log.warn(
                 "SDK identity discovery did NOT find the app identity {}… on wallet {}… " +
                     "({} other identity(ies) discovered); SDK writes are refused, or fall back to dashj " +
