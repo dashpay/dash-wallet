@@ -112,8 +112,8 @@ interface TransactionMetadataChangeCacheDao {
     )
 
     @Query(
-        """INSERT INTO transaction_metadata_cache (txId, cacheTimestamp, giftCardNumber, giftCardPin, merchantName, originalPrice, merchantUrl, `order`, giftCardChallenge, `index`)
-           VALUES (:txId, :cacheTimestamp, :giftCardNumber, :giftCardPin, :merchantName, :originalPrice, :merchantUrl, :order, :giftCardChallenge, :index)"""
+        """INSERT INTO transaction_metadata_cache (txId, cacheTimestamp, giftCardNumber, giftCardPin, merchantName, originalPrice, merchantUrl, `order`, giftCardChallenge, `index`, service)
+           VALUES (:txId, :cacheTimestamp, :giftCardNumber, :giftCardPin, :merchantName, :originalPrice, :merchantUrl, :order, :giftCardChallenge, :index, :service)"""
     )
     suspend fun insertGiftCardData(
         txId: TxId,
@@ -125,6 +125,7 @@ interface TransactionMetadataChangeCacheDao {
         order: String?,
         giftCardChallenge: String?,
         index: Int,
+        service: String?,
         cacheTimestamp: Long = System.currentTimeMillis()
     )
 

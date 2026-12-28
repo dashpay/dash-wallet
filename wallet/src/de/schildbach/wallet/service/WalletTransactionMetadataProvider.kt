@@ -636,14 +636,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 0
             )
             // The order is saved before it is paid. Queued now, not when the card arrives, or a wallet
-            // restored before then has a gift card payment without its merchant, price or order id
-            try {
-                giftCardDao.getCardForTransaction(txId.bytes).forEach { queueGiftCardData(it) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log.error("could not queue the gift card order of {} for the network", txId, e)
-            }
+            // restored before then has a gift card payment without its merchant, price or order id. A
+            // failure is thrown: the payment's recovery record is then kept, and marks it again
+            giftCardDao.getCardForTransaction(txId.bytes).forEach { queueGiftCardData(it) }
         }
 
         if (!iconUrl.isNullOrEmpty()) {
@@ -735,7 +730,10 @@ class WalletTransactionMetadataProvider @Inject constructor(
         queueGiftCardData(merged)
     }
 
-    /** Queues [giftCard] to be saved to the network. For now, only the first card of an order is. */
+    /**
+     * Queues [giftCard] to be saved to the network. For now, only the first card of an order is. Its provider
+     * goes with it: the change that marked the payment can have been published while providers were not saved.
+     */
     private suspend fun queueGiftCardData(giftCard: GiftCard) {
         if (giftCard.index != 0) return
         transactionMetadataChangeCacheDao.insertGiftCardData(
@@ -748,7 +746,8 @@ class WalletTransactionMetadataProvider @Inject constructor(
             giftCard.merchantUrl,
             giftCard.note,
             giftCard.redeemUrlChallenge,
-            giftCard.index
+            giftCard.index,
+            transactionMetadataDao.load(giftCard.txId)?.service
         )
     }
 

@@ -22,6 +22,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,9 +110,9 @@ class GiftCardDetailsViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun viewModel() = GiftCardDetailsViewModel(
+    private fun viewModel(applicationScope: CoroutineScope = mockk(relaxed = true)) = GiftCardDetailsViewModel(
         mockk(relaxed = true),
-        mockk(relaxed = true),
+        applicationScope,
         giftCardDao,
         metadataProvider,
         analyticsService,
@@ -302,6 +303,35 @@ class GiftCardDetailsViewModelTest {
         // asked once, and not counted as a purchase
         coVerify(exactly = 1) { piggyCardsRepository.getGiftCard(orderId) }
         verify(exactly = 0) { analyticsService.logEvent(any(), any()) }
+    }
+
+    /** Whether the delivery of the waiting PiggyCards [card] is counted as a purchase. */
+    private fun TestScope.countsAsPurchase(card: GiftCard): Boolean {
+        val rows = restoredFirstCard()
+        rows.value = listOf(card)
+        coEvery { piggyCardsRepository.getAccountEmail() } returns "buyer@example.com"
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } returns listOf(deliveredInfo("1111"))
+        coEvery { metadataProvider.updateGiftCardMetadata(any()) } answers { rows.value = listOf(firstArg()) }
+
+        // saving a card needs a scope that runs
+        val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        val counted = mutableListOf<String>()
+        verify(atLeast = 0) { analyticsService.logEvent(capture(counted), any()) }
+        return AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE in counted
+    }
+
+    @Test
+    fun aPurchaseIsCounted_whenItsCardArrives() = runTest(dispatcher) {
+        assertTrue(countsAsPurchase(pendingCard))
+    }
+
+    @Test
+    fun aRecoveredOrder_isNotCountedAsAPurchase_afterTheSheetIsReopened() = runTest(dispatcher) {
+        // a new view model finds the row that the lookup saved: it has no merchant and no price
+        assertEquals(false, countsAsPurchase(GiftCard.fromHex(txId, note = orderId)))
     }
 
     @Test

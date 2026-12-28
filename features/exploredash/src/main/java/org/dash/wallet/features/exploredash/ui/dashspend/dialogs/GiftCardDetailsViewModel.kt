@@ -1206,8 +1206,9 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     private fun logOnPurchaseEvents(giftCard: GiftCard) {
-        // bought earlier, only found again now
-        if (isRestoredOrder) return
+        // Bought earlier, only found again now. The saved card says so after the sheet is reopened: a purchase
+        // saves its merchant and price, a recovered order lacks one of them
+        if (isRestoredOrder || giftCard.merchantName.isBlank() || giftCard.price == 0.0) return
         analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, mapOf())
         analyticsService.logEvent(
             AnalyticsConstants.DashSpend.MERCHANT_NAME,

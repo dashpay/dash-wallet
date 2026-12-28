@@ -111,17 +111,30 @@ class WalletTransactionMetadataProviderGiftCardTest {
         provider.markGiftCardTransaction(txId, "cardsrelay", null)
 
         coVerify(exactly = 1) {
-            cacheDao.insertGiftCardData(txId, null, null, "Acme", 25.0, null, "order-123", null, 0, any())
+            cacheDao.insertGiftCardData(txId, null, null, "Acme", 25.0, null, "order-123", null, 0, any(), any())
         }
     }
 
     @Test
-    fun `an order that cannot be read does not fail marking its payment`() = runTest {
+    fun `an order that cannot be queued fails marking its payment, so it is marked again`() = runTest {
         coEvery { giftCardDao.getCardForTransaction(txId.bytes) } throws IllegalStateException("closed")
 
-        provider.markGiftCardTransaction(txId, "cardsrelay", null)
+        val result = runCatching { provider.markGiftCardTransaction(txId, "cardsrelay", null) }
 
-        coVerify { metadataDao.updateService(txId, "cardsrelay") }
+        assertEquals("closed", result.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun `a delivered card is queued with its provider`() = runTest {
+        val marked = mockk<TransactionMetadata>(relaxed = true) { every { service } returns "cardsrelay" }
+        coEvery { metadataDao.load(txId) } returns marked
+        coEvery { giftCardDao.getCardForTransaction(txId.bytes) } returns emptyList()
+
+        provider.updateGiftCardMetadata(GiftCard(txId = txId, merchantName = "Acme", price = 25.0, number = "1"))
+
+        coVerify {
+            cacheDao.insertGiftCardData(txId, "1", null, "Acme", 25.0, null, null, null, 0, "cardsrelay", any())
+        }
     }
 
     @Test
@@ -130,7 +143,7 @@ class WalletTransactionMetadataProviderGiftCardTest {
 
         provider.updateGiftCardMetadata(GiftCard(txId = txId, price = 25.0, number = "1", note = "order-123"))
 
-        coVerify { cacheDao.insertGiftCardData(txId, "1", null, null, 25.0, null, "order-123", null, 0, any()) }
+        coVerify { cacheDao.insertGiftCardData(txId, "1", null, null, 25.0, null, "order-123", null, 0, any(), any()) }
     }
 
     @Test
@@ -325,6 +338,7 @@ class WalletTransactionMetadataProviderGiftCardTest {
                 order = "order-9",
                 index = 0,
                 giftCardChallenge = null,
+                service = any(),
                 cacheTimestamp = any()
             )
         }
@@ -344,7 +358,7 @@ class WalletTransactionMetadataProviderGiftCardTest {
         provider.updateGiftCardMetadata(existing.copy(number = "N", pin = "P"))
 
         coVerify(exactly = 0) {
-            cacheDao.insertGiftCardData(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+            cacheDao.insertGiftCardData(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
         }
     }
 

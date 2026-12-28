@@ -54,8 +54,9 @@ private fun TransactionMetadataCacheItem.onlySaved(
         customIconUrl = customIconUrl.takeIf { giftCards },
         giftCardNumber = giftCardNumber.takeIf { giftCards },
         giftCardPin = giftCardPin.takeIf { giftCards },
-        merchantName = merchantName.takeIf { giftCards },
-        originalPrice = originalPrice.takeIf { giftCards },
+        // blank and 0 mean unknown, and must not replace what was saved earlier
+        merchantName = merchantName.takeIf { giftCards && !it.isNullOrEmpty() },
+        originalPrice = originalPrice.takeIf { giftCards && it != 0.0 },
         barcodeValue = barcodeValue.takeIf { giftCards },
         barcodeFormat = barcodeFormat.takeIf { giftCards },
         merchantUrl = merchantUrl.takeIf { giftCards },

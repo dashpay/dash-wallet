@@ -65,8 +65,9 @@ data class TransactionMetadataCacheItem(
         customIconUrl,
         giftCard?.number,
         giftCard?.pin,
-        giftCard?.merchantName,
-        giftCard?.price,
+        // an unknown name or price must not replace one saved earlier
+        giftCard?.merchantName?.ifEmpty { null },
+        giftCard?.price?.takeIf { it != 0.0 },
         giftCard?.barcodeValue,
         giftCard?.barcodeFormat?.toString(),
         giftCard?.merchantUrl,
@@ -127,9 +128,9 @@ data class TransactionMetadataCacheItem(
                     this.giftCardPin == giftCard.pin &&
                     this.barcodeValue == giftCard.barcodeValue &&
                     this.barcodeFormat == giftCard.barcodeFormat.toString() &&
-                    this.merchantName == giftCard.merchantName &&
+                    this.merchantName.orEmpty() == giftCard.merchantName &&
                     this.merchantUrl == giftCard.merchantUrl &&
-                    this.originalPrice == giftCard.price &&
+                    (this.originalPrice ?: 0.0) == giftCard.price &&
                     this.order == giftCard.note &&
                     this.giftCardChallenge == giftCard.redeemUrlChallenge &&
                     this.index == giftCard.index

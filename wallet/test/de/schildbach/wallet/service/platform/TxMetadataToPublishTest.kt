@@ -22,6 +22,10 @@ import de.schildbach.wallet.ui.dashpay.utils.TransactionMetadataSettings
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.TxId
+import org.dash.wallet.common.data.entity.GiftCard
+import org.dash.wallet.common.data.entity.TransactionMetadata
+import org.dash.wallet.common.money.Coin
+import org.dash.wallet.common.transactions.TransactionCategory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -120,6 +124,26 @@ class TxMetadataToPublishTest {
         assertEquals("USD", item.currencyCode)
         // nothing changed: nothing to publish
         assertTrue((full - full).isEmpty())
+    }
+
+    @Test
+    fun `an unknown name or price is never published, not even with saveAll`() {
+        val saved = full.copy().apply { id = 1 }
+        val unknown = TransactionMetadataCacheItem(2, txId, merchantName = "", originalPrice = 0.0, order = "order-2")
+            .apply { id = 2 }
+
+        val item = metadataToPublish(listOf(saved, unknown), nothing, saveAll = true).getValue(txId)
+
+        assertEquals("Acme", item.merchantName)
+        assertEquals(10.0, item.originalPrice)
+        assertEquals("order-2", item.order)
+
+        // nor taken from a saved card that lacks them
+        val metadata = TransactionMetadata(txId, 1, Coin.ZERO, TransactionCategory.Sent)
+        val past = TransactionMetadataCacheItem(metadata, GiftCard(txId, note = "order-1"))
+        assertNull(past.merchantName)
+        assertNull(past.originalPrice)
+        assertEquals("order-1", past.order)
     }
 
     @Test
