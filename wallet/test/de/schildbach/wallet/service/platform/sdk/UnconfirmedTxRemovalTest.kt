@@ -190,6 +190,30 @@ class UnconfirmedTxRemovalTest {
     }
 
     @Test
+    fun theWalletsOwnDirectionCanOnlyForbidARemoval_neverAllowOneTheSharedRowForbids() {
+        fun account(owner: ByteArray, direction: Int) = exec(
+            "INSERT OR REPLACE INTO transaction_accounting (walletId, txid, netAmount, direction, fee, lastUpdated) " +
+                "VALUES (?, ?, 0, ?, NULL, 0)",
+            owner, stuckTxid, direction
+        )
+        fun eligibility() = unconfirmedTxRemovalEligibility(
+            readUnconfirmedTxRemovalRow(store, stuckTxid, walletId), instantSendLocked = false, touchesWallet = true
+        )
+        seedStuckPayment()
+        account(otherWalletId, direction = 2)
+        assertEquals("another wallet's row", UnconfirmedTxRemovalEligibility.ELIGIBLE, eligibility())
+
+        // The shared row says outgoing, the wallet's own a move inside the wallet.
+        account(walletId, direction = 2)
+        assertEquals(UnconfirmedTxRemovalEligibility.NOT_A_REMOVABLE_KIND, eligibility())
+
+        account(walletId, direction = TX_DIRECTION_OUTGOING)
+        assertEquals(UnconfirmedTxRemovalEligibility.ELIGIBLE, eligibility())
+        exec("UPDATE transactions SET direction = 2 WHERE txid = ?", stuckTxid)
+        assertEquals(UnconfirmedTxRemovalEligibility.NOT_A_REMOVABLE_KIND, eligibility())
+    }
+
+    @Test
     fun onlyAnExplorerThatAnsweredNotFoundSaysTheNetworkDoesNotHaveIt() {
         assertEquals(ExplorerTxStatus.KNOWN, insightTxStatus(200))
         assertEquals(ExplorerTxStatus.UNKNOWN, insightTxStatus(404))

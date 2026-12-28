@@ -164,6 +164,20 @@ object SdkIdentityJson {
         return array.map { parseIdentity(it) }
     }
 
+    /**
+     * Parses the public keys `identities.fetchPublicKeys` returns: a JSON object keyed by each key's
+     * id in decimal, every value a key in the shape above. A key whose `id` differs from its name,
+     * or any other shape problem, throws [SdkIdentityJsonException]. Sorted by key id.
+     */
+    fun parsePublicKeys(text: String): List<SdkIdentityKeyRecord> {
+        val obj = parseElement(text) as? JsonObject ?: fail("identity public keys are not a JSON object")
+        val keys = obj.entrySet().map { (name, value) ->
+            parseKey(value).also { if (it.id.toString() != name) fail("identity key $name holds key id ${it.id}") }
+        }
+        if (keys.map { it.id }.toSet().size != keys.size) fail("identity has duplicate key ids")
+        return keys.sortedBy { it.id }
+    }
+
     fun parseIdentity(element: JsonElement): SdkIdentityRecord {
         val obj = element as? JsonObject ?: fail("identity is not a JSON object")
         val format = obj.string("\$formatVersion")

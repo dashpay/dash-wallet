@@ -1279,10 +1279,10 @@ class InternalTransferViewModelTest {
         // 2 DASH in many notes: the largest legal sweep delivers 0.6.
         planner.maxCredits = 60_000_000_000L
         for ((from, to) in shieldedSourcePairs) {
-            // The SDK refuses a typed amount above it as too many notes: a failed plan.
+            // The SDK refuses a typed amount above it as too many notes.
             planner.answer = { ask ->
                 val exact = ask.amount as? ShieldedSpendAmount.Exact
-                if (exact != null && exact.credits > 60_000_000_000L) ShieldedSpendPlan.Failed else null
+                if (exact != null && exact.credits > 60_000_000_000L) ShieldedSpendPlan.TooManyNotes else null
             }
             val viewModel = shieldedViewModel(from, to)
             assertEquals(Dash(60_000_000L), viewModel.state.maxAvailable)
@@ -1304,7 +1304,7 @@ class InternalTransferViewModelTest {
 
     @Test
     fun `an unavailable or failed plan blocks Continue and Max, and is asked again until it is known`() {
-        for (unknown in listOf(ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed)) {
+        for (unknown in listOf(ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed, ShieldedSpendPlan.TooManyNotes)) {
             for ((from, to) in shieldedSourcePairs) {
                 val pair = "$from → $to ($unknown)"
                 planner.answer = { unknown }

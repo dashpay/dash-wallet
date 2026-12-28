@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import javax.inject.Inject;
 
@@ -49,9 +50,18 @@ public class UpholdClient {
 
     private static UpholdClient instance;
     final UpholdService service;
-    final SharedPreferences prefs;
+    private final Supplier<SharedPreferences> prefsFactory;
+    // The same file read without decryption: enough to see which keys are
+    // set, and no key derivation.
+    private final Supplier<SharedPreferences> rawPrefsFactory;
+    private final Supplier<String> accessTokenPrefKey;
+    private final Object prefsLock = new Object();
+    // Written under prefsLock, once, by getPrefs(); volatile so that
+    // hasStoredAccessToken() can see it without waiting for the lock.
+    private volatile SharedPreferences prefs;
     private final String encryptionKey;
-    String accessToken;
+    // Loaded from prefs together with them; read through getAccessToken().
+    private volatile String accessToken;
     private String otpToken;
     UpholdCard dashCard;
     final Map<String, List<String>> requirements = new HashMap<>();
@@ -69,6 +79,7 @@ public class UpholdClient {
 
         @Override
         public okhttp3.Response intercept(Interceptor.Chain chain) throws IOException {
+            String accessToken = getAccessToken();
             if (accessToken != null) {
                 Request.Builder requestBuilder = chain.request().newBuilder();
                 requestBuilder.addHeader("Authorization", "Bearer " + accessToken);
@@ -82,9 +93,27 @@ public class UpholdClient {
     };
 
     private UpholdClient(Context context, String prefsEncryptionKey, UpholdConfig config) {
+        this(
+                prefsEncryptionKey,
+                config,
+                () -> new SecurePreferences(context, prefsEncryptionKey, UPHOLD_PREFS),
+                () -> context.getSharedPreferences(UPHOLD_PREFS, Context.MODE_PRIVATE),
+                // SecurePreferences stores each value under this hash of its key.
+                () -> SecurePreferences.hashPrefKey(UPHOLD_ACCESS_TOKEN)
+        );
+    }
+
+    UpholdClient(
+            String prefsEncryptionKey,
+            UpholdConfig config,
+            Supplier<SharedPreferences> prefsFactory,
+            Supplier<SharedPreferences> rawPrefsFactory,
+            Supplier<String> accessTokenPrefKey
+    ) {
+        this.prefsFactory = prefsFactory;
+        this.rawPrefsFactory = rawPrefsFactory;
+        this.accessTokenPrefKey = accessTokenPrefKey;
         this.encryptionKey = prefsEncryptionKey;
-        this.prefs = new SecurePreferences(context, prefsEncryptionKey, UPHOLD_PREFS);
-        this.accessToken = UpholdClientExtKt.getStoredAccessToken(this);
 
         String baseUrl = UpholdConstants.CLIENT_BASE_URL;
         HttpLoggingInterceptor loggingIntercepter = new HttpLoggingInterceptor(message -> log.info(message));
@@ -99,9 +128,71 @@ public class UpholdClient {
         this.config = config;
     }
 
+    /**
+     * Cheap: builds the HTTP client only. The encrypted prefs, whose key is a
+     * 10,000-round PBKDF2 derivation, are built on first use by
+     * {@link #getPrefs()}, so this is safe to call on the main thread.
+     */
     public static UpholdClient init(Context context, String prefsEncryptionKey, UpholdConfig config) {
         instance = new UpholdClient(context, prefsEncryptionKey, config);
         return instance;
+    }
+
+    /**
+     * The encrypted Uphold prefs, built on the first call. That call derives
+     * the key (PBKDF2), which can take seconds on a slow device, so make it
+     * from a background thread first (see the app's startup warm-up). A
+     * caller that arrives while another thread is building them waits for
+     * that build instead of deriving the key again.
+     */
+    SharedPreferences getPrefs() {
+        synchronized (prefsLock) {
+            if (prefs == null) {
+                SharedPreferences built = prefsFactory.get();
+                accessToken = built.getString(UPHOLD_ACCESS_TOKEN, null);
+                prefs = built;
+            }
+            return prefs;
+        }
+    }
+
+    /**
+     * Whether an access token is stored. Never derives the key, so it is safe
+     * on the main thread. Before the encrypted prefs are built it can only
+     * see that a token is present; once they are built it decrypts it, so a
+     * token that cannot be decrypted (its key is gone) does not count.
+     */
+    public boolean hasStoredAccessToken() {
+        SharedPreferences loaded = prefs;
+        if (loaded != null) {
+            return loaded.getString(UPHOLD_ACCESS_TOKEN, null) != null;
+        }
+        return rawPrefsFactory.get().contains(accessTokenPrefKey.get());
+    }
+
+    /**
+     * The prefs file without decryption, for change listeners. Keys are
+     * hashed ({@link SecurePreferences#hashPrefKey}) and values encrypted.
+     */
+    public SharedPreferences getRawPreferences() {
+        return rawPrefsFactory.get();
+    }
+
+    /** Builds the encrypted prefs now. Call it off the main thread. */
+    public void warmUpPrefs() {
+        getPrefs();
+    }
+
+    String getAccessToken() {
+        getPrefs();
+        return accessToken;
+    }
+
+    void setAccessToken(String accessToken) {
+        // Load first, or a later first load would overwrite this token with
+        // the stored one.
+        getPrefs();
+        this.accessToken = accessToken;
     }
 
     @Deprecated(message = "Inject instead")

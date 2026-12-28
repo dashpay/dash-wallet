@@ -32,12 +32,12 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.spyk
+import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.NetworkParameters
-import org.bitcoinj.core.Transaction
 import org.bitcoinj.params.TestNet3Params
 import org.bitcoinj.wallet.Wallet
 import org.bitcoinj.wallet.WalletProtobufSerializer
@@ -47,6 +47,7 @@ import org.dash.wallet.common.services.PaymentSubmissionPendingException
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertSame
 import org.junit.Assert.fail
 import org.junit.Before
@@ -79,6 +80,7 @@ class SendCoinsTaskRunnerSdkRoutingTest {
 
     private lateinit var walletDataProvider: WalletData
     private lateinit var sdkL1SendService: SdkL1SendService
+    private lateinit var bridgeFactory: de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory
     private lateinit var runner: SendCoinsTaskRunner
     private lateinit var wallet: Wallet
     private lateinit var recipientAddress: String
@@ -97,10 +99,13 @@ class SendCoinsTaskRunnerSdkRoutingTest {
         every { walletDataProvider.networkParameters } returns networkParams
 
         sdkL1SendService = mockk()
+        bridgeFactory = mockk(relaxed = true)
         // Phase 5d: pre-cutover in every routing test — the typed overload's
         // route decision, the neutral overload's NotBroadcast fall-through,
         // and the SendRequest-funnel backstop all read it.
         coEvery { sdkL1SendService.cutoverCommitted() } returns false
+        // The routing decisions read the strict state; the tests set it through cutoverCommitted.
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } coAnswers { sdkL1SendService.cutoverCommitted() }
 
         runner = spyk(
             SendCoinsTaskRunner(
@@ -118,9 +123,8 @@ class SendCoinsTaskRunnerSdkRoutingTest {
                 // 5c.0/5c.1 debug probes: relaxed — fire-and-forget observation
                 // that must never affect routing.
                 mockk(relaxed = true),
-                // Phase 5d bridge factory: only reached under a committed
-                // cutover (SDK_BRIDGED route), which these tests never take.
-                mockk(relaxed = true),
+                // The bridge factory: here only the send analytics of an SDK send.
+                bridgeFactory,
                 // Pending-payment barrier: relaxed, so awaitRestored() passes straight through;
                 // the installed wallet is still the one each send resolved.
                 mockk<PendingDirectPaymentVerifier>(relaxed = true) {
@@ -132,13 +136,12 @@ class SendCoinsTaskRunnerSdkRoutingTest {
     }
 
     /** Stubs the dashj-typed overload so the fall-through is observable without a live send. */
-    private fun stubDashjSend(): Transaction {
-        val tx = mockk<Transaction>()
-        every { tx.txId } returns org.bitcoinj.core.Sha256Hash.wrap("cd".repeat(32))
+    private fun stubDashjSend(): org.bitcoinj.core.Sha256Hash {
+        val txId = org.bitcoinj.core.Sha256Hash.wrap("cd".repeat(32))
         coEvery {
-            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any(), any())
-        } returns tx
-        return tx
+            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any())
+        } returns txId
+        return txId
     }
 
     @Test
@@ -152,7 +155,27 @@ class SendCoinsTaskRunnerSdkRoutingTest {
 
         assertEquals(sdkTxid, txid)
         coVerify(exactly = 0) {
-            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any(), any())
+            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any())
+        }
+        // its send analytics, as every other SDK send's
+        verify(exactly = 1) { bridgeFactory.logSendInBackground(sdkTxid) }
+    }
+
+    @Test
+    fun sdkNotBroadcast_withTheCutoverStateUnreadable_neverFallsThroughToDashj() = runTest {
+        // After the cutover dashj still shows the SDK's spent inputs as unspent: an unreadable
+        // state refuses the payment rather than funding it from dashj.
+        stubDashjSend()
+        coEvery {
+            sdkL1SendService.sendToAddress(recipientAddress, amount, false, any())
+        } returns SdkWriteResult.NotBroadcast("refused")
+        coEvery { sdkL1SendService.cutoverCommittedOrThrow() } throws IllegalStateException("unreadable")
+
+        val thrown = runCatching { runner.sendCoins(recipientAddress, amount) }.exceptionOrNull()
+
+        assertTrue("refused, not sent: $thrown", thrown is IllegalStateException)
+        coVerify(exactly = 0) {
+            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any())
         }
     }
 
@@ -167,7 +190,7 @@ class SendCoinsTaskRunnerSdkRoutingTest {
 
         assertEquals("cd".repeat(32), txid)
         coVerify(exactly = 1) {
-            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any(), any())
+            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any())
         }
     }
 
@@ -187,7 +210,7 @@ class SendCoinsTaskRunnerSdkRoutingTest {
             assertSame(cause, e.cause)
         }
         coVerify(exactly = 0) {
-            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any(), any())
+            runner.sendCoins(any<Address>(), any<Coin>(), any(), any(), any(), any())
         }
     }
 
@@ -195,11 +218,9 @@ class SendCoinsTaskRunnerSdkRoutingTest {
     fun dashjParameters_matchTheNeutralArguments_onFallThrough() = runTest {
         val addressSlot = slot<Address>()
         val amountSlot = slot<Coin>()
-        val tx = mockk<Transaction>()
-        every { tx.txId } returns org.bitcoinj.core.Sha256Hash.wrap("ef".repeat(32))
         coEvery {
-            runner.sendCoins(capture(addressSlot), capture(amountSlot), any(), any(), any(), any(), any())
-        } returns tx
+            runner.sendCoins(capture(addressSlot), capture(amountSlot), any(), any(), any(), any())
+        } returns org.bitcoinj.core.Sha256Hash.wrap("ef".repeat(32))
         coEvery {
             sdkL1SendService.sendToAddress(any(), any(), any(), any())
         } returns SdkWriteResult.NotBroadcast("gate closed")

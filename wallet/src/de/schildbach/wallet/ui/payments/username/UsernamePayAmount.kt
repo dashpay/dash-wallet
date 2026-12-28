@@ -193,6 +193,16 @@ sealed interface UsernamePayProblem {
         override fun toString(): String = "NotAboveFee(<redacted>)"
     }
 
+    /** Even the source's Max is not above its [fee]: no amount from this source can be sent. */
+    data class BalanceTooSmall(val fee: Dash) : UsernamePayProblem {
+        override fun toString(): String = "BalanceTooSmall(<redacted>)"
+    }
+
+    /** The amount needs more notes than one payment can spend; [max] is the most one can send. */
+    data class TooManyNotes(val max: Dash) : UsernamePayProblem {
+        override fun toString(): String = "TooManyNotes(<redacted>)"
+    }
+
     /**
      * The fee cannot be calculated yet: there is nothing to plan from now (the shielded runtime
      * or the source account is not ready).
@@ -206,9 +216,18 @@ sealed interface UsernamePayProblem {
 /**
  * Why a payment of [amount] from a source holding [balance] cannot continue, given the [plan]
  * made for exactly this amount, source and balance (null while it is made): null when it can,
- * or while nothing is known yet (zero amount, balance loading, plan pending).
+ * or while nothing is known yet (zero amount, balance loading, plan pending). [isMax]: the amount
+ * is the source's Max, and [plan] its plan. [maxPlan] is the source's current Max plan: an amount
+ * of too many notes names its amount, or says why not even that can be sent; while it is not
+ * planned the fee is only not known, never a guessed Max.
  */
-internal fun usernamePayProblem(amount: Dash, balance: SourceBalance, plan: ShieldedSpendPlan?): UsernamePayProblem? {
+internal fun usernamePayProblem(
+    amount: Dash,
+    balance: SourceBalance,
+    plan: ShieldedSpendPlan?,
+    isMax: Boolean = false,
+    maxPlan: ShieldedSpendPlan? = null
+): UsernamePayProblem? {
     if (!amount.isPositive) return null
     val known = when (balance) {
         SourceBalance.Loading -> return null
@@ -222,12 +241,23 @@ internal fun usernamePayProblem(amount: Dash, balance: SourceBalance, plan: Shie
         ShieldedSpendPlan.Unavailable -> UsernamePayProblem.FeeUnavailable
         ShieldedSpendPlan.Failed -> UsernamePayProblem.FeeFailed
         ShieldedSpendPlan.InsufficientFunds -> UsernamePayProblem.InsufficientFunds
-        is ShieldedSpendPlan.Planned -> when {
-            plan.recipientCredits <= plan.feeCredits -> UsernamePayProblem.NotAboveFee(feeDashOf(plan.feeCredits))
-            plan.totalDebitedCredits > maxCreditsOf(known) -> UsernamePayProblem.InsufficientFunds
-            else -> null
+        ShieldedSpendPlan.TooManyNotes -> if (maxPlan is ShieldedSpendPlan.Planned) {
+            plannedPayProblem(maxPlan, known, isMax = true)
+                ?: UsernamePayProblem.TooManyNotes(dashOfCredits(maxPlan.recipientCredits))
+        } else {
+            UsernamePayProblem.FeeFailed
         }
+        is ShieldedSpendPlan.Planned -> plannedPayProblem(plan, known, isMax)
     }
+}
+
+/** Why the payment [plan] describes cannot be made from a source holding [known]; null when it can. */
+internal fun plannedPayProblem(plan: ShieldedSpendPlan.Planned, known: Dash, isMax: Boolean): UsernamePayProblem? = when {
+    plan.recipientCredits <= plan.feeCredits -> feeDashOf(plan.feeCredits).let { fee ->
+        if (isMax) UsernamePayProblem.BalanceTooSmall(fee) else UsernamePayProblem.NotAboveFee(fee)
+    }
+    plan.totalDebitedCredits > maxCreditsOf(known) -> UsernamePayProblem.InsufficientFunds
+    else -> null
 }
 
 // ── Confirm (MO-1247) ───────────────────────────────────────────────────────

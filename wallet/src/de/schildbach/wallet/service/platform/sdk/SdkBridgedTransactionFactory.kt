@@ -116,16 +116,16 @@ sealed class BridgedTxResult {
  * txid-only behavior where dashj learns of the spend via its own bloom
  * delivery.
  *
- * ## Wiring (Phase 5c.2)
+ * ## Before the cutover only
  *
- * Not yet routed into any user-facing flow — 5c.4/5c.5 cut callers over
- * after GAP-1. The ONE live consumer is [SdkL1SendService]'s broadcast
- * path, fire-and-forget in the application scope and gated on
- * `BuildConfig.DEBUG` (bridging mutates dashj wallet state; production
- * stays txid-only until 5c.4), so Phase 5b soak sends exercise the
- * bridge-commit for real. The 5c.1 probe runs concurrently on the same
- * sends — it only READS, so they cannot fight; its `preexistedInDashj`
- * now usually reports this factory's commit (see [bridgeProbeLine]).
+ * Once the cutover is committed the SDK owns L1 and dashj runs only as the Tools sync
+ * diagnostic, so nothing commits an SDK send into the dashj wallet any more: the commit
+ * (`maybeCommitTx` checks the whole wallet's consistency and saves it under the write lock) held
+ * sends for minutes on large wallets, and dashj, which does not know the SDK-owned inputs,
+ * counted each one as a receive of its change. The bridge remains for the SDK payments made
+ * before the cutover, while dashj is still the wallet of record: a BIP70 payment's acked tail
+ * and the pending-payment watch's commit. After the cutover this factory only runs the send
+ * analytics of a send that reported nothing but its txid ([logSendInBackground]).
  */
 @Singleton
 class SdkBridgedTransactionFactory internal constructor(
@@ -133,12 +133,6 @@ class SdkBridgedTransactionFactory internal constructor(
     private val scope: CoroutineScope,
     /** The dashj wallet-of-record; null (→ NotBridged) while unavailable. */
     private val wallet: () -> Wallet?,
-    /**
-     * The process-wide wipe barrier; see [de.schildbach.wallet.payments.FundingSelectionLock].
-     * [bridgeInBackground] commits under a shared hold of it, so a Reset Wallet never has it
-     * mutate a wallet that is being detached. No default: a private instance no wipe raises.
-     */
-    private val fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock,
     /** Lazy per call: [Constants] untouched until a bridge actually runs. */
     private val networkParameters: () -> NetworkParameters = { Constants.NETWORK_PARAMETERS },
     /** Tail hook: [WalletApplication.broadcastTransaction] on the live instance. */
@@ -146,7 +140,7 @@ class SdkBridgedTransactionFactory internal constructor(
     /** Tail hook: [L1ShadowSyncService.noteSelfSpendBroadcast]. */
     private val onSelfSpendBroadcast: () -> Unit = {},
     /** Tail hook: the shared [de.schildbach.wallet.payments.logSendTxEvent] analytics. */
-    private val logSendTx: suspend (Transaction, Wallet) -> Unit = { _, _ -> },
+    private val logSendTx: suspend (Transaction) -> Unit = {},
     private val nowMs: () -> Long = System::currentTimeMillis,
     /** Bytes-resolution poll cadence/bound — the probe's Room intervals. */
     private val pollIntervalMs: Long = L1SendProbeService.ROOM_POLL_INTERVAL_MS,
@@ -161,53 +155,51 @@ class SdkBridgedTransactionFactory internal constructor(
         identityConfig: BlockchainIdentityConfig,
         identityRepository: IdentityRepository,
         analyticsService: AnalyticsService,
-        scope: CoroutineScope,
-        fundingSelection: de.schildbach.wallet.payments.FundingSelectionLock
+        scope: CoroutineScope
     ) : this(
         source = DashSdkTxRowSource(sdkService),
         scope = scope,
         wallet = { walletData.wallet },
-        fundingSelection = fundingSelection,
         onCommitted = { walletApplication.broadcastTransaction(it) },
         onSelfSpendBroadcast = { l1ShadowSyncService.noteSelfSpendBroadcast() },
-        logSendTx = { tx, wallet ->
-            logSendTxEvent(tx, wallet, identityConfig, identityRepository, analyticsService)
-        }
+        logSendTx = { tx -> logSendTxEvent(tx, identityConfig, identityRepository, analyticsService) }
     )
 
     /**
-     * Fire-and-forget [bridge] pass, detached in the application scope —
-     * the shape the 5c.2 debug consumer uses. Contains every failure;
-     * can never block or fail the send it follows.
-     *
-     * Bound to the wallet installed when this is called (the one that just broadcast), and run
-     * under a shared hold of the wipe barrier with that wallet asked again under it: a Reset
-     * Wallet either refuses the pass, or cancels it and waits for it before detaching the wallet,
-     * and a pass that starts after a replacement was installed commits nothing.
+     * The send analytics ([logSendTx]) of an SDK send that reported only its txid, detached in the
+     * application scope once the SDK store has the transaction's bytes (a bounded poll; the store
+     * records a broadcast shortly after it). Commits nothing anywhere, contains every failure, and
+     * can never block or fail the send it follows. Nothing is logged when the bytes never appear.
      */
-    fun bridgeInBackground(
-        txidHex: String,
-        rawTxBytes: ByteArray? = null,
-        memo: String? = null,
-        exchangeRate: ExchangeRate? = null
-    ): Job {
-        val origin = walletOrNull()
-        return scope.launch {
-            try {
-                fundingSelection.withShared {
-                    if (origin == null || walletOrNull() !== origin) {
-                        log.info("bridge pass for txid {} skipped: the wallet that sent it is gone", txidHex)
-                    } else {
-                        bridge(txidHex, rawTxBytes, memo, exchangeRate, originWallet = origin)
-                    }
-                }
-            } catch (e: de.schildbach.wallet.payments.WalletWipedException) {
-                log.info("bridge pass for txid {} skipped: the wallet is being wiped", txidHex)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                // bridge() already contains everything; this is belt-and-braces.
-                log.warn("bridge pass failed unexpectedly for txid {}; send unaffected", txidHex, t)
+    fun logSendInBackground(txidHex: String): Job = scope.launch { logSendInBackgroundContained(txidHex) }
+
+    /** The send analytics ([logSendTx]) of [tx]. Contains every failure but cancellation. */
+    suspend fun logSend(tx: Transaction) {
+        try {
+            logSendTx(tx)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("send analytics failed for {}; send unaffected", tx.txId, t)
+        }
+    }
+
+    private suspend fun logSendInBackgroundContained(txidHex: String) {
+        try {
+            val bytes = resolveBytesFromSdkStore(txidHex)
+            if (bytes == null) {
+                log.info("send analytics for {} skipped: the SDK store has no bytes for it", txidHex)
+                return
             }
+            walletOrNull()?.let { org.bitcoinj.core.Context.propagate(it.context) }
+            val tx = Transaction(networkParameters(), bytes)
+            if (!tx.txId.toString().equals(txidHex, ignoreCase = true)) {
+                log.warn("send analytics for {} skipped: the stored bytes are another transaction", txidHex)
+                return
+            }
+            logSendTx(tx)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("send analytics failed for {}; send unaffected", txidHex, t)
         }
     }
 
@@ -287,7 +279,7 @@ class SdkBridgedTransactionFactory internal constructor(
             if (committed) "committed" else "adopted the wallet's existing instance"
         )
 
-        runDashjSendTail(live, wallet)
+        runDashjSendTail(live)
         return BridgedTxResult.Bridged(live, adoptedWalletInstance = !committed)
     }
 
@@ -296,13 +288,13 @@ class SdkBridgedTransactionFactory internal constructor(
      * individually contained: the bridge is already a success and a tail
      * failure must not undo it.
      */
-    private suspend fun runDashjSendTail(live: Transaction, wallet: Wallet) {
+    private suspend fun runDashjSendTail(live: Transaction) {
         runCatching { onCommitted(live) }
             .onFailure { log.warn("bridged tx {}: broadcastTransaction hook failed", live.txId, it) }
         runCatching { onSelfSpendBroadcast() }
             .onFailure { log.warn("failed to record the self-spend marker", it) }
         try {
-            logSendTx(live, wallet)
+            logSendTx(live)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("bridged tx {}: send analytics failed", live.txId, t)

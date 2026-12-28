@@ -2072,12 +2072,13 @@ internal class DashSdkL1ShadowSource(
 
     override suspend fun isSpvRunning(): Boolean = manager().isSpvRunning()
 
-    override suspend fun startSpv(dataDir: String) =
-        // Example-app conventions (SyncStatusScreen.startSync): default
-        // peer discovery (no peer override in this app), default user
-        // agent, no height override — Rust resumes from its persisted
-        // state in dataDir.
-        manager().startSpv(dataDir = dataDir)
+    override suspend fun startSpv(dataDir: String) {
+        // Starting or restarting a bound wallet must not require another DAPI feed request.
+        sdkNetworkSettings(
+            Constants.NETWORK_PARAMETERS, BuildConfig.DEVNET_QUORUM_URL,
+            BuildConfig.DEVNET_LLMQ_SIZE, BuildConfig.DEVNET_LLMQ_THRESHOLD
+        ).startSpv(manager(), dataDir)
+    }
 
     override suspend fun stopSpv() = manager().stopSpv()
 
@@ -2517,8 +2518,8 @@ class L1ShadowSyncService internal constructor(
         scope = scope,
         // Lazy: Constants/native untouched at construction (inertness).
         spvDataDirPath = {
-            val network = toSdkNetwork(Constants.NETWORK_PARAMETERS)
-            File(context.filesDir, "l1_shadow_spv/${network.networkName}").absolutePath
+            val directory = sdkSpvDirectory(Constants.NETWORK_PARAMETERS)
+            File(context.filesDir, "l1_shadow_spv/$directory").absolutePath
         },
         recreator = DashSdkShadowWalletRecreator(
             sdkService = sdkService,

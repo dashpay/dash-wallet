@@ -32,7 +32,6 @@ import de.schildbach.wallet_test.R
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.ui.components.DashWalletTheme
-import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import org.dash.wallet.common.ui.toastIfStillAttached
 import org.dash.wallet.common.util.openCustomTab
 import org.dash.wallet.common.util.safeNavigate
@@ -55,10 +54,6 @@ class BuyAndSellIntegrationsFragment : Fragment() {
         savedInstanceState: Bundle?
     ): View {
         log.info("starting Buy and Sell Dash fragment")
-
-        lifecycleScope.launchWhenResumed {
-            checkLiquidStatus()
-        }
 
         return ComposeView(requireContext()).apply {
             setContent {
@@ -127,17 +122,5 @@ class BuyAndSellIntegrationsFragment : Fragment() {
         super.onResume()
         viewModel.updateBalances()
         viewModel.updateServicesStatus()
-    }
-
-    private fun checkLiquidStatus() {
-        val liquidClient = LiquidClient.getInstance()
-
-        if (liquidClient.isAuthenticated) {
-            AdaptiveDialog.custom(R.layout.dialog_liquid_unavailable).apply {
-                isCancelable = false
-            }.show(requireActivity()) {
-                liquidClient.clearLiquidData()
-            }
-        }
     }
 }

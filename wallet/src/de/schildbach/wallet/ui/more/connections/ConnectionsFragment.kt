@@ -27,6 +27,8 @@ import android.view.ViewGroup
 import android.widget.Toast
 import de.schildbach.wallet_test.R
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.fragment.app.Fragment
@@ -38,12 +40,12 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.ui.compose_views.ApproveConnectionDialog
-import de.schildbach.wallet.ui.compose_views.ApproveTokenPurchaseDialog
 import de.schildbach.wallet.ui.compose_views.ConnectionDetailsDialog
 import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.ui.main.MainViewModel
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -60,6 +62,7 @@ class ConnectionsFragment : Fragment() {
     private val mainViewModel: MainViewModel by activityViewModels()
     // A list row's Disconnect confirmation; one at a time, and dropped on lock like the details sheet's.
     private var rowDisconnect: Job? = null
+    private val identityMismatch = MutableStateFlow<ConnectionsViewModel.ScanOutcome.IdentityMismatch?>(null)
 
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -94,6 +97,8 @@ class ConnectionsFragment : Fragment() {
                             mainViewModel.joinDashPay()
                         }
                     )
+                    val mismatch by identityMismatch.collectAsState()
+                    mismatch?.let { shown -> IdentityMismatchDialog(shown) { viewModel.resetScanOutcome(shown) } }
                 }
             }
         }
@@ -136,10 +141,24 @@ class ConnectionsFragment : Fragment() {
                             ).show()
                             viewModel.resetScanOutcome()
                         }
+                        is ConnectionsViewModel.ScanOutcome.LegacyCodeRefused -> {
+                            Toast.makeText(requireContext(), R.string.dash_connect_legacy_code_refused, Toast.LENGTH_LONG).show()
+                            viewModel.resetScanOutcome()
+                        }
+                        is ConnectionsViewModel.ScanOutcome.IdentityMismatch,
                         is ConnectionsViewModel.ScanOutcome.Idle -> Unit
                     }
                 }
             }
+        }
+        if (host != null) {
+            viewLifecycleOwner.lifecycleScope.launch {
+                identityMismatchToShow(viewModel.scanOutcome, host.lifecycle, viewLifecycleOwner.lifecycle,
+                    host.walletLocked) { viewModel.isWalletUnlocked }
+                    .collect { identityMismatch.value = it }
+            }
+        } else if (viewModel.scanOutcome.value is ConnectionsViewModel.ScanOutcome.IdentityMismatch) {
+            viewModel.resetScanOutcome()
         }
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -148,7 +167,7 @@ class ConnectionsFragment : Fragment() {
                     if (locked || !viewModel.isWalletUnlocked || state.recordsStatus == ConnectionRecordsStatus.UNAVAILABLE ||
                         state.recordsStatus == ConnectionRecordsStatus.NO_IDENTITY) {
                         rowDisconnect?.cancel()
-                        listOf(APPROVAL_DIALOG, PURCHASE_DIALOG, DETAILS_DIALOG).forEach { tag ->
+                        listOf(APPROVAL_DIALOG, DETAILS_DIALOG).forEach { tag ->
                             (childFragmentManager.findFragmentByTag(tag) as? androidx.fragment.app.DialogFragment)?.let {
                                 it.dialog?.hide()
                                 it.dismissAllowingStateLoss()
@@ -165,11 +184,6 @@ class ConnectionsFragment : Fragment() {
                         state.pendingRequest == null && childFragmentManager.findFragmentByTag(DETAILS_DIALOG) == null &&
                         !childFragmentManager.isStateSaved) {
                         ConnectionDetailsDialog().showNow(childFragmentManager, DETAILS_DIALOG)
-                    }
-                    if (state.recordsStatus == ConnectionRecordsStatus.READY && state.pendingPurchase != null &&
-                        childFragmentManager.findFragmentByTag(PURCHASE_DIALOG) == null &&
-                        !childFragmentManager.isStateSaved) {
-                        ApproveTokenPurchaseDialog().showNow(childFragmentManager, PURCHASE_DIALOG)
                     }
                 }
             }
@@ -219,13 +233,13 @@ class ConnectionsFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        identityMismatch.value = null
         viewModel.bindWalletUnlockCheck { false }
         super.onDestroyView()
     }
 
     companion object {
         private const val APPROVAL_DIALOG = "approve_connection_dialog"
-        private const val PURCHASE_DIALOG = "approve_token_purchase_dialog"
         private const val DETAILS_DIALOG = "connection_details_dialog"
         /** Matches the `scannedUri` argument in nav_home.xml. */
         const val ARG_SCANNED_URI = "scannedUri"

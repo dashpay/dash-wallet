@@ -124,6 +124,13 @@ sealed interface ShieldedSpendPlan {
     data object InsufficientFunds : ShieldedSpendPlan
 
     /**
+     * The [ShieldedSpendAmount.Exact] amount needs more notes than one spend can take, though the
+     * source may hold it: the most one can send is the Max. Never the answer for
+     * [ShieldedSpendAmount.SweepAll], which takes only as many notes as fit.
+     */
+    data object TooManyNotes : ShieldedSpendPlan
+
+    /**
      * There is nothing to plan from now: the shielded runtime is not ready, or the Identity
      * Shielded account is not proved or established yet (or there is no identity).
      */
@@ -185,11 +192,13 @@ internal fun plannedShieldedSpendOf(
  * A refused plan. The SDK does not type a shortfall of the source's notes: Rust's
  * `ShieldedInsufficientBalance` and `ShieldedNoUnspentNotes` reach the host as an untyped
  * Platform-wallet error with their Display text (as for the invite claim's
- * `isNoteBelowDenominationFailure`), matched here until the SDK types them. Every other failure
- * (`ShieldedSpendTooManyNotes`, an unsupported protocol version, an unbound account, a runtime
- * that went away) is [ShieldedSpendPlan.Failed].
+ * `isNoteBelowDenominationFailure`), matched here until the SDK types them. The typed
+ * `ShieldedSpendTooManyNotes` is [ShieldedSpendPlan.TooManyNotes], by its type alone. Every other
+ * failure (an unsupported protocol version, an unbound account, a runtime that went away) is
+ * [ShieldedSpendPlan.Failed].
  */
 internal fun shieldedSpendPlanFailureOf(error: Throwable): ShieldedSpendPlan {
+    if (error is DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes) return ShieldedSpendPlan.TooManyNotes
     val message = (error as? DashSdkError.PlatformWallet)?.message.orEmpty()
     return if (NOTE_SHORTFALL_MESSAGES.any { message.contains(it) }) {
         ShieldedSpendPlan.InsufficientFunds
@@ -246,6 +255,12 @@ class SdkShieldedSpendPlanner internal constructor(
             ) {
                 // Everything the source holds is less than the least withdrawal.
                 ShieldedSpendPlan.InsufficientFunds
+            } else if (
+                amount == ShieldedSpendAmount.SweepAll &&
+                e is DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes
+            ) {
+                // A sweep takes only the notes that fit: there is no Max to name instead.
+                ShieldedSpendPlan.Failed
             } else {
                 shieldedSpendPlanFailureOf(e)
             }

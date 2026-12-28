@@ -1333,7 +1333,7 @@ class ShieldedHistoryRowsTest {
         assertEquals(TxDisplayCacheEntry.ICON_INTERNAL, row.iconType)
         assertTrue(row.signless)
         assertEquals(-5_000L, row.valueSatoshis)
-        assertEquals(resolve(R.string.transaction_route_shielded), row.routeLabel)
+        assertEquals(resolve(R.string.transaction_route_shielded_to_identity_shielded), row.routeLabel)
         assertEquals(TxDisplayCacheEntry.FLAG_SHIELDED_SENT or TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, row.filterFlags)
         assertEquals(mapOf(ShieldedRowSkip.OWN_ACCOUNT_TRANSFER to 1), plan.skipped)
 
@@ -1344,6 +1344,7 @@ class ShieldedHistoryRowsTest {
         )!!
         assertEquals(R.string.external_send_balance_name_shielded, detail.fromBalanceRes)
         assertEquals(R.string.username_pay_source_identity_shielded, detail.toBalanceRes)
+        assertEquals(row.routeLabel, platformActivityTypeText(detail, resolve))
         assertNull(detail.toAddress)
         assertNull(detail.toRecipient)
         assertTrue(detail.signless)
@@ -1364,10 +1365,12 @@ class ShieldedHistoryRowsTest {
         val row = planOwn(entries).rows.single()
         assertEquals("shielded:$identityAccount:${"aa".repeat(32)}", row.rowId)
         assertEquals(resolve(R.string.transaction_row_internal_transfer), row.title)
+        assertEquals(resolve(R.string.transaction_route_identity_shielded_to_shielded), row.routeLabel)
         val detail = platformActivityDetailOf(
             entries[0], CounterpartyOwnership.UNKNOWN, ownShieldedAddress = walletAddress,
             ownTransfer = ownShieldedAccountTransfers(entries)[shieldedHistoryRowId(identityAccount, "aa".repeat(32))]
         )!!
+        assertEquals(row.routeLabel, platformActivityTypeText(detail, resolve))
         assertEquals(R.string.username_pay_source_identity_shielded, detail.fromBalanceRes)
         assertEquals(R.string.external_send_balance_name_shielded, detail.toBalanceRes)
     }
@@ -1693,6 +1696,7 @@ class ShieldedHistoryRowsTest {
             ownTransfer = OwnShieldedTransferRole.Paid(identityAccount)
         )!!
         assertEquals("savings", detail.memo)
+        assertEquals("savings", platformActivityTypeText(detail, resolve))
         assertNull(detail.toRecipient)
     }
 }

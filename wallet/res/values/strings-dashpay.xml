@@ -941,6 +941,10 @@
     <string name="username_pay_problem_balance_unavailable">This balance isn\'t available right now</string>
     <string name="username_pay_problem_insufficient">Insufficient funds to pay the amount and its fee</string>
     <string name="username_pay_problem_not_above_fee">The amount must be more than the fee of %s DASH</string>
+    <!-- Max is selected, and even it is not more than the fee. %s: the fee -->
+    <string name="username_pay_problem_balance_too_small">This balance is too small to send. The fee is %s DASH</string>
+    <!-- One payment can spend only so many of a balance's notes. %s: the Max amount -->
+    <string name="username_pay_problem_too_many_notes">This balance is in many small amounts. The most you can send at once is %s DASH</string>
     <string name="username_pay_problem_fee_unavailable">The fee can\'t be calculated yet</string>
     <string name="username_pay_problem_fee_failed">The fee couldn\'t be calculated. Change the amount to try again</string>
 
@@ -961,6 +965,6 @@
     <string name="username_pay_recipient_changed">This user\'s private payment address changed. Nothing was sent; review the payment and confirm it again.</string>
     <string name="username_pay_earlier_payment_pending">An earlier private payment to this user may still go through. Nothing was sent; check your history before paying them again.</string>
     <string name="username_pay_wallet_changed">Your wallet changed while you confirmed. Nothing was sent.</string>
-    <string name="username_pay_plan_changed_title">Fee changed</string>
-    <string name="username_pay_plan_changed">Your shielded balance changed since you confirmed, so the fee or amount changed. Nothing was sent; review the new amount and fee and confirm again.</string>
+    <string name="username_pay_plan_changed_title">Review payment again</string>
+    <string name="username_pay_plan_changed">Your shielded balance changed since you confirmed. Nothing was sent; review the amount and fee and confirm again.</string>
 </resources>

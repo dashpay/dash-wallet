@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.bitcoinj.params.DevNetParams
 import org.bitcoinj.core.Address
 import org.bitcoinj.core.Base58
 import org.bitcoinj.core.Coin
@@ -174,12 +175,12 @@ interface IdentityRepository {
                                              state: IdentityCreationState,
                                              exception: Throwable? = null)
     suspend fun upgradeIdentity(keyParameter: KeyParameter?): Boolean
-    suspend fun ensureCriticalAuthenticationKey(expectedIdentity: Identifier, keyParameter: KeyParameter?, checkAuthorized: () -> Unit)
 
     /**
      * Discovers this wallet's identity on Platform from its first identity key, through the
      * Kotlin SDK. Null only when Platform proves no identity owns that key, or when the wallet has
-     * no BLOCKCHAIN_IDENTITY authentication key chain to derive it from. Every failure propagates,
+     * no BLOCKCHAIN_IDENTITY authentication key chain on a non-devnet network. On devnet a missing
+     * key must not bypass proof verification on a resumed registration. Every failure propagates,
      * network failures and timeouts included (an unreached Platform is never "no identity"), as
      * does an encrypted wallet whose encryption key cannot be read
      * ([IdentityDiscoveryKeyUnavailableException]) and cancellation. An unencrypted wallet derives
@@ -695,30 +696,17 @@ class IdentityRepositoryImpl @Inject constructor(
         }
     }
 
-    /** assumes that the blockchainIdentity has been synced against platform */
-    override suspend fun ensureCriticalAuthenticationKey(expectedIdentity: Identifier, keyParameter: KeyParameter?, checkAuthorized: () -> Unit) {
-        checkAuthorized()
-        val identity = checkNotNull(_blockchainIdentity) { "Identity unavailable" }
-        check(identity.uniqueIdentifier == expectedIdentity) { "Purchase identity changed" }
-        addMissingKeys(keyParameter, identity, includeCriticalAuthenticationKey = true, checkAuthorized = checkAuthorized)
-        check(_blockchainIdentity === identity) { "Purchase identity changed" }
-        check(identity.hasCriticalAuthenticationKey()) {
-            "Unable to register the wallet purchase signing key. Check the identity balance and try again."
-        }
-    }
-
     private suspend fun addMissingKeys(keyParameter: KeyParameter?, identity: BlockchainIdentity? = _blockchainIdentity,
-                                       includeCriticalAuthenticationKey: Boolean = false, checkAuthorized: () -> Unit = {}): Boolean {
+                                       checkAuthorized: () -> Unit = {}): Boolean {
         if (hasBlockchainIdentity && identity != null) {
             walletDataProvider.wallet?.let { wallet ->
                 check(identity.wallet === wallet && _blockchainIdentity === identity) { "Wallet or identity changed" }
-                fun keysMissing() = !identity.hasTransferKey() || !identity.hasEncryptionKey() ||
-                    (includeCriticalAuthenticationKey && !identity.hasCriticalAuthenticationKey())
+                fun keysMissing() = !identity.hasTransferKey() || !identity.hasEncryptionKey()
                 if (keysMissing()) {
                     // Identities the Kotlin SDK created reach dashj without their keys issued on
                     // the identity chain, and both the key checks and the MASTER-key signature
-                    // only find issued keys. Without this an SDK identity's existing CRITICAL key
-                    // looks absent and a duplicate would be registered.
+                    // only find issued keys. Without this an SDK identity's existing keys look
+                    // absent and duplicates would be registered.
                     checkAuthorized()
                     try {
                         platformRepo.requireIdentityChainKeys(identity.identity, keyParameter)
@@ -728,13 +716,6 @@ class IdentityRepositoryImpl @Inject constructor(
                         // adds duplicates. Register nothing; the next upgrade check retries.
                         log.error("cannot verify the identity's existing keys; not adding missing keys", e)
                         dashPayConfig.set(UPGRADE_IDENTITY_REQUIRED, true)
-                        if (includeCriticalAuthenticationKey) {
-                            throw IllegalStateException(
-                                "Unable to read this wallet's identity keys, so no purchase signing key was " +
-                                    "registered. Try again.",
-                                e
-                            )
-                        }
                         return false
                     }
                     check(walletDataProvider.wallet === wallet && _blockchainIdentity === identity) {
@@ -756,7 +737,7 @@ class IdentityRepositoryImpl @Inject constructor(
                             checkAuthorized()
                             check(walletDataProvider.wallet === wallet && _blockchainIdentity === identity) { "Wallet or identity changed" }
                             WalletSignerCallback(wallet, keyParameter, checkAuthorized).use { signer ->
-                                identity.addMissingKeys(signer, includeCriticalAuthenticationKey)
+                                identity.addMissingKeys(signer)
                             }
                             updateBlockchainIdentityData()
                             dashPayConfig.set(UPGRADE_IDENTITY_REQUIRED, false)
@@ -1345,7 +1326,13 @@ class IdentityRepositoryImpl @Inject constructor(
                         Names::normalizeString
                     )
                     // recovery will only get the information and place it in the database
-                    val profile = blockchainIdentity.getProfile()
+                    val profile = if (blockchainIdentity.params is DevNetParams) {
+                        checkNotNull(sdkProfileQueries.readProfile(blockchainIdentity.uniqueIdString)) {
+                            "Devnet profile recovery unavailable"
+                        }.orElse(null)
+                    } else {
+                        blockchainIdentity.getProfile()
+                    }
 
 
                     // blockchainIdentity doesn't yet keep track of the profile, so we will load it
@@ -1403,7 +1390,12 @@ class IdentityRepositoryImpl @Inject constructor(
         } else {
             null // the identity key chain is not encrypted; no key needed to derive the first key
         }
-        val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey) ?: return@withContext null
+        val firstIdentityKey = platformRepo.getBlockchainIdentityKey(0, encryptionKey) ?: run {
+            if (wallet.params is DevNetParams) {
+                throw IdentityDiscoveryKeyUnavailableException("devnet identity discovery: missing first identity key")
+            }
+            return@withContext null
+        }
         val found = sdkIdentityQueries.identityByPublicKeyHash(firstIdentityKey.pubKeyHash)
         if (found == null) {
             log.info("identity discovery: Platform proved no identity owns the first identity key")

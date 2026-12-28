@@ -315,6 +315,10 @@ private fun problemText(problem: UsernamePayProblem): String = when (problem) {
     UsernamePayProblem.InsufficientFunds -> stringResource(R.string.username_pay_problem_insufficient)
     is UsernamePayProblem.NotAboveFee ->
         stringResource(R.string.username_pay_problem_not_above_fee, problem.fee.toDisplayString())
+    is UsernamePayProblem.BalanceTooSmall ->
+        stringResource(R.string.username_pay_problem_balance_too_small, problem.fee.toDisplayString())
+    is UsernamePayProblem.TooManyNotes ->
+        stringResource(R.string.username_pay_problem_too_many_notes, problem.max.toDisplayString())
     UsernamePayProblem.FeeUnavailable -> stringResource(R.string.username_pay_problem_fee_unavailable)
     UsernamePayProblem.FeeFailed -> stringResource(R.string.username_pay_problem_fee_failed)
 }

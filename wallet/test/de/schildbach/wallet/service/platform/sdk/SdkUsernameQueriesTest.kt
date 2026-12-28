@@ -30,6 +30,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 /**
@@ -208,6 +209,21 @@ class SdkUsernameQueriesTest {
             usernamesIds.add(identityId)
             usernamesLimit = limit
             return usernamesResult(identityId)
+        }
+    }
+
+    @Test
+    fun recoveryRequiresACompleteAnswerEvenWhenOptionalReadsAreOff() {
+        val id = Identifier.from(identityId)
+        val row = """{"normalizedLabel":"a11ce","recordsIdentityId":"$identityId","ownerId":"$otherIdentityId"}"""
+        fun recover(json: String?) = runBlocking {
+            queries(FakeSource(usernamesResult = { json }), enabled = false).recoveryLabels(id)
+        }
+        assertEquals(listOf("a11ce"), recover("[$row]"))
+        assertTrue(recover("[]").isEmpty())
+        for (answer in listOf(null, "[{}]", "[$row,{}]", "[${row.replace(identityId, otherIdentityId)}]",
+            List(100) { row }.joinToString(",", "[", "]"))) {
+            assertThrows(IllegalStateException::class.java) { recover(answer) }
         }
     }
 

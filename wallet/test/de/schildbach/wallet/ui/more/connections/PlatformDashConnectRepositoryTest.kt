@@ -18,9 +18,8 @@
 package de.schildbach.wallet.ui.more.connections
 
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.data.WalletData
 import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.PlatformService
-import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUriException
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import io.mockk.coEvery
@@ -42,20 +41,22 @@ import org.junit.Test
 import java.math.BigInteger
 
 /**
- * Repository-level tests for the parts of [PlatformDashConnectRepository] that do not touch the
- * native Platform SDK: QR classification, network gating and testnet gating. The full
- * approve/complete paths require a live rust SDK and are exercised on-device.
- *
- * These run only under the testnet flavor (where the feature is enabled).
+ * Repository-level tests for the parts of [PlatformDashConnectRepository] above the SDK (a fake
+ * [ConnectPlatform]): QR classification, network gating and the protocol-version gate.
  */
 class PlatformDashConnectRepositoryTest {
 
-    private val platform = mockk<PlatformService>(relaxed = true)
-    private val platformRepo = mockk<PlatformRepo>(relaxed = true)
+    /** The SDK's protocol-version read, swappable mid-test. */
+    private var readVersion: suspend () -> Int? = { ConnectAvailability.MIN_PROTOCOL_VERSION }
+    private val fake = FakeConnectPlatform(identityId = id32(7))
+    private val platform = object : ConnectPlatform by fake {
+        override suspend fun protocolVersion(): Int? = readVersion()
+    }
+    private val walletData = mockk<WalletData>(relaxed = true)
     private val identityRepository = mockk<IdentityRepository>(relaxed = true)
     private val config = mockk<DashConnectConfig>(relaxed = true)
 
-    private val repository = PlatformDashConnectRepository(platform, platformRepo, identityRepository, config)
+    private val repository = PlatformDashConnectRepository(platform, walletData, identityRepository, config)
 
     private val originalSupportsPlatform = Constants.SUPPORTS_PLATFORM
 
@@ -64,9 +65,8 @@ class PlatformDashConnectRepositoryTest {
         // Platform support depends on the device ABI, which a plain JVM test does not report.
         Constants.SUPPORTS_PLATFORM = true
         ConnectAvailability.resetForTest()
-        every { identityRepository.blockchainIdentity?.uniqueIdentifier } returns
-            org.dashj.platform.dpp.identifier.Identifier.from(ByteArray(32) { 7 })
-        coEvery { platformRepo.readProtocolVersion() } returns ConnectAvailability.MIN_PROTOCOL_VERSION
+        ConnectAvailability.setCutoverForTest(true)
+        every { identityRepository.blockchainIdentity?.uniqueIdString } returns Base58.encode(id32(7))
     }
 
     @After
@@ -78,7 +78,7 @@ class PlatformDashConnectRepositoryTest {
     private fun appPublicKey(): ByteArray =
         ECKey.fromPrivate(BigInteger(1, ByteArray(32) { 0x01 }), true).pubKey
 
-    private fun testnetKeyUri(): String {
+    private fun testnetBody(): ByteArray {
         val payload = ByteArray(67)
         payload[0] = 0x02
         System.arraycopy(appPublicKey(), 0, payload, 1, 33)
@@ -86,22 +86,19 @@ class PlatformDashConnectRepositoryTest {
         payload[66] = 0 // empty label
         val grant = byteArrayOf(0, 2) + ByteArray(32) { 0xcd.toByte() } + ByteArray(16)
         val createdAt = java.nio.ByteBuffer.allocate(8).putLong(System.currentTimeMillis()).array()
-        val v2 = payload + byteArrayOf(2, grant.size.toByte()) + grant + byteArrayOf(6, 8) + createdAt
-        return "dash-key:${Base58.encode(v2)}?n=t&v=2"
+        return payload + byteArrayOf(2, grant.size.toByte()) + grant + byteArrayOf(6, 8) + createdAt
     }
 
     @Test
-    fun parseQr_classifiesKeyUriAsLogin_onTestnet() = runBlocking {
+    fun parseQr_refusesDashKeyCodes() {
         assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
-        val result = repository.parseQr(testnetKeyUri())
-        assertEquals("cd".repeat(32), org.bitcoinj.core.Utils.HEX.encode(result.request.contractId))
+        val error = assertThrows(DashConnectUriException::class.java) {
+            runBlocking { repository.parseQr("dash-key:${Base58.encode(testnetBody())}?n=t&v=2") }
+        }
+        assertEquals("Not a DashConnect QR code", error.message)
     }
 
-    private fun testnetConnectUri(network: String = "t"): String {
-        val body = Base58.decode(testnetKeyUri().substringAfter("dash-key:").substringBefore('?'))
-        val r = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(body)
-        return "dashpay://connect?v=2&n=$network&r=$r"
-    }
+    private fun testnetConnectUri(network: String = "t"): String = ConnectVectors.connectUri(testnetBody(), network)
 
     @Test
     fun parseQr_acceptsDashPayConnectCarrier_onTestnet() = runBlocking {
@@ -131,7 +128,7 @@ class PlatformDashConnectRepositoryTest {
     @Test
     fun parseQr_rejectsMainnetQrOnTestnet() = runBlocking {
         assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
-        val mainnetUri = testnetKeyUri().replace("?n=t", "?n=m")
+        val mainnetUri = testnetConnectUri("m")
         val error = assertThrows(DashConnectUriException::class.java) {
             runBlocking { repository.parseQr(mainnetUri) }
         }
@@ -145,10 +142,10 @@ class PlatformDashConnectRepositoryTest {
         val original = network.id
         org.robolectric.util.ReflectionHelpers.setField(network, "id", org.bitcoinj.core.NetworkParameters.ID_MAINNET)
         try {
-            val result = repository.parseQr(testnetKeyUri().replace("?n=t", "?n=m"))
+            val result = repository.parseQr(testnetConnectUri("m"))
             assertEquals("cd".repeat(32), org.bitcoinj.core.Utils.HEX.encode(result.request.contractId))
             val error = assertThrows(DashConnectUriException::class.java) {
-                runBlocking { repository.parseQr(testnetKeyUri()) }
+                runBlocking { repository.parseQr(testnetConnectUri()) }
             }
             assertEquals("QR network does not match wallet network", error.message)
         } finally {
@@ -168,9 +165,9 @@ class PlatformDashConnectRepositoryTest {
         assumeTrue(ConnectAvailability.isSupported)
         // An older probe finishes after a newer one has read 14.
         val olderRead = CompletableDeferred<Int?>()
-        coEvery { platformRepo.readProtocolVersion() } coAnswers { olderRead.await() }
+        readVersion = { olderRead.await() }
         val older = async(Dispatchers.Unconfined) { repository.isAvailable() }
-        coEvery { platformRepo.readProtocolVersion() } returns ConnectAvailability.MIN_PROTOCOL_VERSION
+        readVersion = { ConnectAvailability.MIN_PROTOCOL_VERSION }
         assertEquals(true, repository.isAvailable())
         olderRead.complete(olderResult)
         assertEquals(true, older.await())
@@ -187,9 +184,9 @@ class PlatformDashConnectRepositoryTest {
     @Test
     fun parseQr_refusesWhilePlatformIsBelowProtocol14() {
         assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
-        coEvery { platformRepo.readProtocolVersion() } returns 13
+        readVersion = { 13 }
         val error = assertThrows(IllegalStateException::class.java) {
-            runBlocking { repository.parseQr(testnetKeyUri()) }
+            runBlocking { repository.parseQr(testnetConnectUri()) }
         }
         assertEquals("DashConnect requires Platform protocol version 14", error.message)
     }
@@ -198,21 +195,28 @@ class PlatformDashConnectRepositoryTest {
     fun parseQr_asksToRetryWhenThePlatformVersionCannotBeRead() {
         assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
         // The network did not answer, so the SDK's starting version was never confirmed.
-        coEvery { platformRepo.readProtocolVersion() } returns null
+        readVersion = { null }
         val error = assertThrows(IllegalStateException::class.java) {
-            runBlocking { repository.parseQr(testnetKeyUri()) }
+            runBlocking { repository.parseQr(testnetConnectUri()) }
         }
         assertEquals(ConnectAvailability.VERSION_UNKNOWN_ERROR, error.message)
     }
 
     @Test
-    fun parseQr_rejectsLegacyLoginInsteadOfClassifyingItAsUsable() {
-        assumeTrue("testnet-only feature", Constants.IS_TESTNET_BUILD)
-        val legacy = testnetKeyUri().replace("&v=2", "&v=1")
-        val error = assertThrows(DashConnectUriException::class.java) {
-            runBlocking { repository.parseQr(legacy) }
+    fun parseQr_refusedBeforeTheCutover() {
+        ConnectAvailability.setCutoverForTest(false)
+        val error = assertThrows(IllegalStateException::class.java) {
+            runBlocking { repository.parseQr(testnetConnectUri()) }
         }
-        assertEquals(DashConnectUri.LEGACY_KEY_REQUEST_ERROR, error.message)
+        assertEquals(ConnectAvailability.VERSION_TOO_OLD_ERROR, error.message)
+    }
+
+    @Test
+    fun resolveWalletUsername_readsTheSdkDpnsName() = runBlocking {
+        fake.username = "John.Doe"
+        assertEquals("John.Doe", repository.resolveWalletUsername())
+        every { identityRepository.blockchainIdentity } returns null
+        assertEquals(null, repository.resolveWalletUsername())
     }
 
     @Test

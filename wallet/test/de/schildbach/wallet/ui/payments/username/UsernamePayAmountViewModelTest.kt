@@ -168,6 +168,9 @@ class UsernamePayAmountViewModelTest {
         /** When set, what a Max plan answers instead of a plan. */
         var maxAnswer: ShieldedSpendPlan? = null
 
+        /** When set, what an exact amount's plan answers instead of a plan. */
+        var exactAnswer: ShieldedSpendPlan? = null
+
         override suspend fun plan(
             source: ShieldedPaySource,
             amount: ShieldedSpendAmount,
@@ -177,6 +180,7 @@ class UsernamePayAmountViewModelTest {
             calls += source to amount
             gate?.await()
             if (amount == ShieldedSpendAmount.SweepAll) maxAnswer?.let { return it }
+            if (amount is ShieldedSpendAmount.Exact) exactAnswer?.let { return it }
             return when (amount) {
                 is ShieldedSpendAmount.Exact ->
                     plannedForTest(feeCredits, amount.credits, amount.credits + feeCredits)
@@ -453,6 +457,69 @@ class UsernamePayAmountViewModelTest {
         assertTrue(vm.state.isMax)
         assertEquals(UsernamePayProblem.InsufficientFunds, vm.state.problem)
         assertFalse(vm.state.offersMax)
+    }
+
+    @Test
+    fun aMaxNotAboveTheFee_saysTheBalanceIsTooSmall_typingTheSameAmountSaysTheAmountIs() = runTest {
+        val planner = FakePlanner()
+        planner.maxRecipientCredits = feeCredits
+        val vm = viewModel(planner)
+        vm.onMaxClick()
+        assertEquals(Dash(1_000), vm.state.amount)
+        assertEquals(UsernamePayProblem.BalanceTooSmall(Dash(1_000)), vm.state.problem)
+        assertFalse(vm.state.canContinue)
+
+        repeat(vm.state.amountText.length) { vm.onKeyInput("back") }
+        vm.type("0.00001")
+        assertFalse(vm.state.isMax)
+        assertEquals(UsernamePayProblem.NotAboveFee(Dash(1_000)), vm.state.problem)
+        assertFalse(vm.state.canContinue)
+    }
+
+    @Test
+    fun aMaxOfLessThanADuff_saysTheBalanceIsTooSmall() = runTest {
+        val planner = FakePlanner()
+        planner.maxRecipientCredits = 999
+        val vm = viewModel(planner)
+        assertNull(vm.state.problem) // nothing chosen yet
+        vm.onMaxClick()
+        assertEquals(Dash.ZERO, vm.state.amount)
+        assertEquals(UsernamePayProblem.BalanceTooSmall(Dash(1_000)), vm.state.problem)
+        assertFalse(vm.state.canContinue)
+    }
+
+    @Test
+    fun anAmountOfTooManyNotes_namesTheMax_onceItIsPlanned() = runTest {
+        val planner = FakePlanner()
+        planner.exactAnswer = ShieldedSpendPlan.TooManyNotes
+        planner.maxAnswer = ShieldedSpendPlan.Failed
+        val vm = viewModel(planner)
+        vm.type("0.08")
+        // No Max to name: as any plan that failed.
+        assertEquals(UsernamePayProblem.FeeFailed, vm.state.problem)
+        assertFalse(vm.state.canContinue)
+
+        planner.maxAnswer = null
+        planner.maxRecipientCredits = 6_000_000_000L
+        shielded.value = Dash(10_000_001) // a new balance plans both again
+        assertEquals(UsernamePayProblem.TooManyNotes(Dash(6_000_000)), vm.state.problem)
+        assertFalse(vm.state.canContinue)
+
+        // The Max it names is the one the Max button sends.
+        vm.onMaxClick()
+        assertEquals(Dash(6_000_000), vm.state.amount)
+        assertTrue(vm.state.canContinue)
+    }
+
+    @Test
+    fun anAmountOfTooManyNotes_withAMaxBelowTheFee_saysTheBalanceIsTooSmall() = runTest {
+        val planner = FakePlanner()
+        planner.exactAnswer = ShieldedSpendPlan.TooManyNotes
+        planner.maxRecipientCredits = feeCredits
+        val vm = viewModel(planner)
+        vm.type("0.08")
+        assertEquals(UsernamePayProblem.BalanceTooSmall(Dash(1_000)), vm.state.problem)
+        assertFalse(vm.state.canContinue)
     }
 
     @Test

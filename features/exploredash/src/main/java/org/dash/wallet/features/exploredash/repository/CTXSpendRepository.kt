@@ -17,9 +17,12 @@
 
 package org.dash.wallet.features.exploredash.repository
 
+import androidx.annotation.StringRes
 import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.util.ResourceString
+import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GetMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.LoginRequest
@@ -50,7 +53,11 @@ class CTXSpendException(
     var txId: String? = null
     private val errorMap: Map<String, Any>
 
-    constructor(message: ResourceString, giftCardResponse: GiftCardInfo? = null) : this("") {
+    constructor(
+        message: ResourceString,
+        giftCardResponse: GiftCardInfo? = null,
+        serviceName: String? = null
+    ) : this("", serviceName) {
         this.resourceString = message
         this.giftCardResponse = giftCardResponse
     }
@@ -73,10 +80,26 @@ class CTXSpendException(
         }
     }
 
+    /** CTX's key for the error, from a body of the shape {"error": "<key>", "message": "<text>"}. */
+    val errorKey: String?
+        get() = errorMap["error"] as? String
+
+    /** CTX's English text for the error. For logs and support reports; the screen shows [errorKeyMessage]. */
+    val errorKeyText: String?
+        get() = (errorMap["message"] as? String)?.takeIf { it.isNotBlank() }
+
+    /** The translated message for [errorKey], or null when the key is absent or has none. */
+    @get:StringRes
+    val errorKeyMessage: Int?
+        get() = ERROR_KEY_MESSAGES[errorKey]
+
     val isLimitError: Boolean
         get() {
             val fiatAmount = ((errorMap["fields"] as? Map<*, *>)?.get("fiatAmount") as? List<*>)?.firstOrNull()
-            return errorCode == 400 && (fiatAmount == "above threshold" || fiatAmount == "below threshold")
+            return errorCode == 400 && (
+                fiatAmount == "above threshold" || fiatAmount == "below threshold" ||
+                    errorKey == ERR_AMOUNT_ABOVE_MAXIMUM || errorKey == ERR_AMOUNT_BELOW_MINIMUM
+                )
         }
     val isNetworkError: Boolean
         get() = cause?.let { it is SSLHandshakeException } ?: false
@@ -87,7 +110,8 @@ class CTXSpendException(
         get() {
             val message = errorMap["message"] as? String ?: ""
             val outOfStockRegex = Regex("Gift card \\d+ is out of stock")
-            return errorCode == 500 && outOfStockRegex.matches(message) || outOfStockRegex.matches(errorBody ?: "")
+            return errorCode == 500 && outOfStockRegex.matches(message) || outOfStockRegex.matches(errorBody ?: "") ||
+                errorKey == ERR_NO_AVAILABLE_STOCK
         }
 
     val orderId: String?
@@ -95,6 +119,34 @@ class CTXSpendException(
 
     override fun toString(): String {
         return "DashSpend error: $message\n  $giftCardResponse\n  $errorCode: $errorBody"
+    }
+
+    companion object {
+        // CTX error keys the purchase screen has its own message for
+        private const val ERR_AMOUNT_ABOVE_MAXIMUM = "ErrAmountAboveMaximum"
+        private const val ERR_AMOUNT_BELOW_MINIMUM = "ErrAmountBelowMinimum"
+        private const val ERR_NO_AVAILABLE_STOCK = "ErrNoAvailableStock"
+
+        // CTX error keys a buyer can meet that have no screen of their own; several keys share a message
+        private val ERROR_KEY_MESSAGES = mapOf(
+            "ErrAmountDenominationInvalid" to R.string.gift_card_error_denomination,
+            "ErrAmountFractional" to R.string.gift_card_error_fractional_amount,
+            "ErrPurchaseLimitExceeded" to R.string.gift_card_error_purchase_limit,
+            "ErrDiscountsExpired" to R.string.gift_card_error_discount_changed,
+            "ErrProviderDiscountNotFound" to R.string.gift_card_error_discount_changed,
+            "ErrDiscountsUnavailable" to R.string.gift_card_error_discount_unavailable,
+            "ErrNoDiscountsAvailable" to R.string.gift_card_error_discount_unavailable,
+            "ErrMerchantDisabled" to R.string.gift_card_error_merchant_unavailable,
+            "ErrMerchantNotFound" to R.string.gift_card_error_merchant_unavailable,
+            "ErrMaintenanceMode" to R.string.gift_card_error_service_unavailable,
+            "ErrKillSwitchActive" to R.string.gift_card_error_service_unavailable,
+            "ErrChainUnavailable" to R.string.gift_card_error_service_unavailable,
+            "ErrRateUnavailable" to R.string.gift_card_error_service_unavailable,
+            "ErrServerError" to R.string.gift_card_error_service_unavailable,
+            "ErrRateLimitReached" to R.string.gift_card_error_rate_limit,
+            "ErrPaymentCancelled" to R.string.gift_card_error_payment_expired,
+            "ErrUserDisabled" to R.string.gift_card_error_account_disabled
+        )
     }
 }
 
@@ -174,11 +226,17 @@ class CTXSpendRepository @Inject constructor(
             cryptoCurrency = cryptoCurrency
         )
 
+        val status = GiftCardStatus.valueOf(response.status.uppercase())
+        // An order that is already over must not reach the payment step
+        if (status == GiftCardStatus.REJECTED || status == GiftCardStatus.EXPIRED) {
+            throw CTXSpendException("CTX order ${response.id} is ${response.status}", ServiceName.CTXSpend)
+        }
+
         return listOf(
             GiftCardInfo(
                 response.id,
                 response.merchantName,
-                status = GiftCardStatus.valueOf(response.status.uppercase()),
+                status = status,
                 cryptoAmount = response.cryptoAmount,
                 cryptoCurrency = response.cryptoCurrency,
                 paymentCryptoNetwork = response.paymentCryptoNetwork,

@@ -295,9 +295,6 @@
     <string name="menu_invite_subtitle">Help your friends and family join Dash</string>
     <string name="menu_buy_and_sell_title">Buy &amp; Sell Dash</string>
     <string name="menu_buy_and_sell_subtitle">Connect with third party exchanges</string>
-    <string name="liquid" translatable="false">Liquid</string>
-    <string name="liquid_unavailable">Liquid integration with Dash Wallet is no longer available</string>
-    <string name="liquid_unavailable_details">If you have any questions regarding your Dash holdings at Liquid, please contact Liquid support center</string>
     <string name="menu_security_title">Security</string>
     <string name="menu_security_subtitle">View passphrase, backup wallet…</string>
     <string name="menu_settings_title">Settings</string>

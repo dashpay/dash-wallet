@@ -598,16 +598,27 @@ private fun ShieldedKindSpec.withShieldedAccountOf(entry: ShieldedActivityEntry)
 
 /**
  * A move between the wallet's own two shielded accounts (Shielded ↔ Identity Shielded,
- * [ownShieldedAccountTransfers]): one "Internal Transfer", unsigned, From / To named after
- * the two accounts. It never leaves the pool.
+ * [ownShieldedAccountTransfers]): one "Internal Transfer", unsigned, From / To and the route
+ * named after the two accounts. It never leaves the pool.
  */
 private fun ownShieldedAccountTransferSpec(fromAccount: Int, toAccount: Int) = ShieldedKindSpec(
     R.string.transaction_row_internal_transfer, R.string.transaction_row_internal_transfer,
     TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = true,
-    routeRes = R.string.transaction_route_shielded,
+    routeRes = ownShieldedAccountTransferRouteRes(fromAccount, toAccount),
     fromBalanceRes = shieldedBalanceNameRes(fromAccount),
     toBalanceRes = shieldedBalanceNameRes(toAccount)
 )
+
+/** The route of a move between two own shielded accounts; "Shielded" between two of the same kind. */
+@StringRes
+private fun ownShieldedAccountTransferRouteRes(fromAccount: Int, toAccount: Int): Int {
+    val fromIdentity = isIdentityShieldedAccount(fromAccount)
+    return when {
+        fromIdentity == isIdentityShieldedAccount(toAccount) -> R.string.transaction_route_shielded
+        fromIdentity -> R.string.transaction_route_identity_shielded_to_shielded
+        else -> R.string.transaction_route_shielded_to_identity_shielded
+    }
+}
 
 /** The part an entry plays in a move between the wallet's own shielded accounts. */
 sealed interface OwnShieldedTransferRole {

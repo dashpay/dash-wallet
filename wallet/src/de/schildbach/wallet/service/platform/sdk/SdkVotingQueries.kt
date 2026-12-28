@@ -37,6 +37,9 @@ import java.util.Optional
 import javax.inject.Inject
 import javax.inject.Singleton
 
+// Both SDK voting queries return a single page without a continuation cursor.
+private const val RECOVERY_PAGE_LIMIT = 100
+
 /**
  * Seam over the Kotlin SDK's native contested-resource vote-state query
  * (`sdk.voting.contestedResourceVoteState`), so the mapping/orchestration in
@@ -44,6 +47,8 @@ import javax.inject.Singleton
  * call itself needs `libdash_sdk`.
  */
 interface SdkVotingSource {
+    suspend fun contestedNames(contractId: String, count: Int): String?
+
     /**
      * Vote state (contenders + tallies + winner) for one contested resource,
      * as the FFI's JSON object (see [SdkVotingMapping.contendersFromVoteStateJson]),
@@ -69,6 +74,9 @@ internal class DashSdkVotingSource(private val service: DashSdkService) : SdkVot
         service.ensureStarted()
         return checkNotNull(service.sdkOrNull()) { "SDK runtime missing after ensureStarted()" }
     }
+
+    override suspend fun contestedNames(contractId: String, count: Int): String? =
+        sdk().voting.contestedResources(contractId, "domain", "parentNameAndLabel", """["dash"]""", "[]", count, true)
 
     override suspend fun contestedResourceVoteState(
         contractId: String,
@@ -120,15 +128,15 @@ object SdkVotingMapping {
 
     /**
      * Map a vote-state payload to dashj [Contenders], or null if the JSON is
-     * malformed (caller falls back to dashj). Contender entries missing
-     * required fields are skipped defensively.
+     * malformed. Ordinary reads skip invalid entries. Recovery requires a
+     * complete, untruncated list before it can conclude an identity is absent.
      *
      * The winner pair's [BlockInfo] is filled from `block_info` when present;
      * the epoch (not reported by the FFI) is a zero placeholder — no wallet
      * caller reads it (they read only the winner info: `isLocked`,
      * `isWinner`, `noWinner`).
      */
-    fun contendersFromVoteStateJson(json: String): Contenders? {
+    fun contendersFromVoteStateJson(json: String, requireComplete: Boolean = false): Contenders? {
         val root = parseOrNull(json)?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
 
         val map = LinkedHashMap<Identifier, ContenderWithSerializedDocument>()
@@ -154,6 +162,12 @@ object SdkVotingMapping {
         }
 
         val winner = winnerFromJson(root) ?: return null
+        if (requireComplete) {
+            val rows = contendersElement?.asJsonArray?.size() ?: return null
+            if (rows != map.size) return null
+            // The SDK pages active contests but returns a finalized poll's entire stored record.
+            if (!winner.isPresent && rows >= RECOVERY_PAGE_LIMIT) return null
+        }
 
         return Contenders(
             winner,
@@ -291,15 +305,33 @@ class SdkVotingQueries internal constructor(
      * blocking network I/O of its own.
      */
     fun getVoteContendersOrNull(username: String): Contenders? = try {
-        runBlocking { voteContenders(username) }
+        runBlocking { if (isEnabled()) voteContenders(username) else null }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
         log.warn("SDK vote-state query failed; falling back to dashj for getVoteContenders", t)
         null
     }
 
-    private suspend fun voteContenders(username: String): Contenders? {
-        if (!isEnabled()) return null
+    internal suspend fun recoveryContenders(username: String): Contenders =
+        checkNotNull(voteContenders(username, requireComplete = true)) { "Devnet vote state unavailable" }
+
+    /** The FFI returns NoData for a proved empty index and currently exposes no page cursor. */
+    internal suspend fun recoveryContestedNames(): List<String> {
+        val contract = checkNotNull(dpnsContractId()).toString()
+        val response = checkNotNull(boundedSdkPlatformQuery("voting.contestedResources") {
+            source.contestedNames(contract, RECOVERY_PAGE_LIMIT)
+        }) { "Devnet contested-name lookup timed out" }
+        val json = response.orElse(null) ?: return emptyList()
+        val rows = JsonParser.parseString(json).asJsonArray
+        check(rows.size() < RECOVERY_PAGE_LIMIT) { "Devnet contested-name index may be incomplete" }
+        return rows.map {
+            val value = it.asJsonObject.get("id").asJsonPrimitive
+            check(value.isString && value.asString.isNotBlank()) { "Invalid contested name" }
+            value.asString.removePrefix("\\")
+        }
+    }
+
+    private suspend fun voteContenders(username: String, requireComplete: Boolean = false): Contenders? {
         val contractId = dpnsContractId()
         if (contractId == null) {
             log.warn("DPNS contract id unavailable; falling back to dashj")
@@ -318,15 +350,15 @@ class SdkVotingQueries internal constructor(
                 indexValuesJson = indexValuesJson(normalized),
                 resultType = RESULT_TYPE_DOCUMENTS_AND_VOTE_TALLY,
                 allowIncludeLockedAndAbstaining = true,
-                count = 0
+                count = if (requireComplete) RECOVERY_PAGE_LIMIT else 0
             )
         } ?: return null
         // The SDK's own null still means "definitively no contenders" (dashj
         // parity), untouched by the budget.
         val json = payload.orElse(null) ?: return SdkVotingMapping.emptyContenders()
-        val contenders = SdkVotingMapping.contendersFromVoteStateJson(json)
+        val contenders = SdkVotingMapping.contendersFromVoteStateJson(json, requireComplete)
         if (contenders == null) {
-            log.warn("SDK vote-state returned malformed payload; falling back to dashj")
+            log.warn("SDK vote-state response is malformed or incomplete")
         }
         return contenders
     }
@@ -354,7 +386,11 @@ class SdkVotingQueries internal constructor(
          * safe even for un-validated input).
          */
         internal fun indexValuesJson(normalizedLabel: String): String {
-            val escaped = normalizedLabel.replace("\\", "\\\\").replace("\"", "\\\"")
+            // The pinned FFI treats an unescaped 0x prefix as binary, even for DPNS labels.
+            val text = if (normalizedLabel.startsWith("0x") || normalizedLabel.startsWith("\\")) {
+                "\\$normalizedLabel"
+            } else normalizedLabel
+            val escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
             return "[\"dash\",\"$escaped\"]"
         }
     }

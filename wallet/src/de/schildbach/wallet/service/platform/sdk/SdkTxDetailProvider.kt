@@ -23,7 +23,6 @@ import de.schildbach.wallet_test.R
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.TransactionMetadata
@@ -32,6 +31,7 @@ import org.dash.wallet.common.transactions.TransactionCategory
 import org.dashfoundation.dashsdk.keywallet.DecodedTransaction
 import org.dashfoundation.dashsdk.keywallet.TransactionDecoder
 import org.dashfoundation.dashsdk.persistence.DashDatabase
+import org.dashfoundation.dashsdk.persistence.WalletTransaction
 import org.dashfoundation.dashsdk.persistence.entities.TransactionEntity
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -96,7 +96,22 @@ data class SdkTxDetail(
      * sheet shows as "Amount locked" and To. Null for every other transaction, or when
      * the lock could not be read.
      */
-    val shieldLock: ShieldLockDetail? = null
+    val shieldLock: ShieldLockDetail? = null,
+    /**
+     * True when [outputAddresses] is withheld or may be incomplete because
+     * ownership of an output could not be resolved — an own output's TXO
+     * mirror row hasn't landed yet, the bound-wallet count is ambiguous, or
+     * an ownership read failed ([buildSdkTxDetail]'s `ownershipUnknown`).
+     * A reload can resolve these once the mirror write lands, the wallet
+     * binding settles or the read succeeds, so [sdkTxDetailFeed] keeps
+     * polling. OUTGOING ("Sent to"): the whole list is withheld, and it is
+     * not pending when a payment output's address could never be resolved,
+     * which withholds the list permanently. INCOMING ("Received at"): an own
+     * address is missing or may be; an unresolvable output is not one the
+     * list shows, so it never stops the retry. False by default, and always
+     * for the directions that list every output (INTERNAL, COINJOIN).
+     */
+    val recipientsPendingMirror: Boolean = false
 ) {
     /** True when the wallet's balance decreased (sent / internal move). */
     val isSent: Boolean get() = netAmountDuffs < 0 || direction == L1TxUiDirection.OUTGOING ||
@@ -191,6 +206,12 @@ private fun defaultSdkTxMetadata(
  *   the wallet owns/tracks it, else null. Parallel to `decoded.inputs`.
  * @param inputTxoValues per decoded input: the spent TXO's value in duffs
  *   when known, else null. Parallel to `decoded.inputs`.
+ * @param inputTxoForeign per decoded input: true when the caller's resolved
+ *   TXO is a contact's foreign mirror (the same verdict [inputTxoValues]
+ *   already excludes from the fee) — its address is never shown as a sender
+ *   address, not even via the decoded scriptSig hint. Defaults to "none
+ *   foreign" for callers that never resolve a TXO at all. Parallel to
+ *   `decoded.inputs`.
  */
 internal fun buildSdkTxDetail(
     record: L1TxUiRecord,
@@ -198,17 +219,18 @@ internal fun buildSdkTxDetail(
     myOutputAddresses: Set<String>,
     inputTxoAddresses: List<String?>,
     inputTxoValues: List<Long?>,
+    inputTxoForeign: List<Boolean> = emptyList(),
     // Platform-funding role when this internal move is an identified asset lock
     // (identity upgrade / top-up / invite), else null — see [SdkTxDetail.assetLockKind].
     assetLockKind: AssetLockKind? = null,
     // True when the caller could not resolve the foreign-contact TXO exclusion
-    // (ambiguous/unbound SDK wallet, or the account/address read failed) — so
-    // [myOutputAddresses] may be missing a contact's foreign output. Unknown
-    // must not be read as "nothing to exclude" (the same principle the project
-    // already applies to amounts): an OUTGOING send withholds its recipient
-    // list rather than risk showing the contact's own output as ours and
-    // falling back to "entirely self", the exact bug this fixes for a known,
-    // recurring wallet state.
+    // (ambiguous/unbound SDK wallet, or the account/address read failed), in
+    // which case the caller leaves [myOutputAddresses] EMPTY rather than guess —
+    // unknown must not be read as "nothing to exclude" (the same principle the
+    // project already applies to amounts). An OUTGOING send withholds its
+    // recipient list via the check below; an INCOMING one withholds via
+    // [myOutputAddresses] being empty, since its filter only ever admits a
+    // provably-ours address. Either way, no foreign output is ever shown as ours.
     ownershipUnknown: Boolean = false,
     // The Core → Shielded lock of a [AssetLockKind.isShieldSend] payment, see [SdkTxDetail.shieldLock].
     shieldLock: ShieldLockDetail? = null
@@ -219,6 +241,13 @@ internal fun buildSdkTxDetail(
     val fee = record.feeDuffs ?: derivedFeeDuffs(decoded, inputTxoValues)
 
     val allOutputAddresses = outputs.mapNotNull { it.address }.distinct()
+    // An OUTGOING recipient's concern only, but hoisted above the `when` so
+    // `recipientsPendingMirror` below can tell "withheld because a mirror
+    // write is still in flight" (reload-able) apart from "withheld because
+    // an output's address could never be resolved" (permanent).
+    val hasUnresolvedPaymentOutput = outputs.any {
+        it.address == null && it.scriptPubkey.firstOrNull() != OP_RETURN
+    }
     val outputAddresses = when (record.direction) {
         L1TxUiDirection.OUTGOING -> {
             // External recipients; when every output pays the wallet back
@@ -236,9 +265,6 @@ internal fun buildSdkTxDetail(
             // excluded from that check — they are known data-only outputs,
             // not unresolved recipients.
             val external = allOutputAddresses.filter { it !in myOutputAddresses }
-            val hasUnresolvedPaymentOutput = outputs.any {
-                it.address == null && it.scriptPubkey.firstOrNull() != OP_RETURN
-            }
             when {
                 hasUnresolvedPaymentOutput || ownershipUnknown -> emptyList()
                 external.isNotEmpty() -> external
@@ -250,18 +276,28 @@ internal fun buildSdkTxDetail(
         // showing the sender's change address as "received at" would lie.
         L1TxUiDirection.INCOMING -> allOutputAddresses.filter { it in myOutputAddresses }
     }
+    val recipientsPendingMirror = ownershipUnknown && when (record.direction) {
+        L1TxUiDirection.OUTGOING -> !hasUnresolvedPaymentOutput
+        // An output of the sender's that never resolves must not leave our own address missing.
+        L1TxUiDirection.INCOMING -> true
+        L1TxUiDirection.INTERNAL, L1TxUiDirection.COINJOIN -> false
+    }
 
     // Sender addresses: shown for wallet-authored spends only (dashj detail
     // parity — a received tx shows no "from"). Wallet TXO rows are the
     // authoritative source; the decoded P2PKH scriptSig hint fills gaps for
     // our own inputs (self-authored, so the hint is our own address), and
     // is never used for INCOMING txs where it would be an unauthenticated
-    // third-party claim.
+    // third-party claim. A known-foreign input (contact's mirror TXO) is
+    // dropped outright — the hint is skipped for it too, since restoring it
+    // would show a non-wallet address as if it funded this spend; the hint
+    // still fills in for a genuinely unresolved input (no TXO row at all).
     val inputAddresses = if (record.direction == L1TxUiDirection.INCOMING || decoded == null) {
         emptyList()
     } else {
         decoded.inputs.mapIndexedNotNull { i, input ->
-            inputTxoAddresses.getOrNull(i) ?: input.address
+            if (inputTxoForeign.getOrNull(i) == true) null
+            else inputTxoAddresses.getOrNull(i) ?: input.address
         }.distinct()
     }
 
@@ -277,7 +313,8 @@ internal fun buildSdkTxDetail(
         hasOpReturn = outputs.any { it.scriptPubkey.firstOrNull() == OP_RETURN },
         decodeFailed = decoded == null,
         assetLockKind = assetLockKind,
-        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true }
+        shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true },
+        recipientsPendingMirror = recipientsPendingMirror
     )
 }
 
@@ -332,8 +369,8 @@ internal fun detailSignedNet(cachedValue: Long, isContactRow: Boolean, record: L
 /**
  * The bound SDK wallet's record for [displayHex] through [SdkTxStoreWalker.recordFor],
  * or null when the manager is not up, no single wallet is bound, the tx is not
- * the wallet's, or the read fails — the detail sheet then falls back to the raw
- * store row.
+ * the wallet's, or the read fails. The detail sheet then uses the bound wallet's
+ * accounting row ([walletStoreRecordOf]), and shows nothing when that is missing too.
  *
  * The lookup reattributes like any walk, so it can rewrite the stored net;
  * [onStoredNetsRepaired] is the walker's report of that (production:
@@ -385,6 +422,56 @@ internal suspend fun boundWalletRecordsOrEmpty(
     emptyMap()
 }
 
+/**
+ * The bound SDK wallet's own view of the stored transactions [wireTxids]
+ * (platform#7456, `TransactionDao.getWalletTransactions`): each shared
+ * `transactions` row with THIS wallet's amount, direction and fee, which stay
+ * null until Rust writes the wallet's accounting row. Only the transactions the
+ * wallet has a part in come back.
+ *
+ * Empty when the manager is not up or not exactly one wallet is loaded (a
+ * post-restore orphan not pruned yet): no wallet's figures rather than a guess
+ * at which wallet's. Callers treat a missing row as unknown, never as zero.
+ */
+internal suspend fun boundWalletTransactions(
+    sdkService: DashSdkService,
+    db: DashDatabase,
+    wireTxids: List<ByteArray>
+): List<WalletTransaction> {
+    if (wireTxids.isEmpty()) return emptyList()
+    val walletId = sdkService.walletManagerOrNull()?.wallets?.value?.keys?.singleOrNull()
+        ?.let(::walletIdFromHex) ?: return emptyList()
+    return db.transactionDao().getWalletTransactions(walletId, wireTxids)
+}
+
+/**
+ * The neutral record of [tx] as its wallet sees it, or null while Rust has not
+ * written the wallet's accounting row (amount or direction unknown): unknown,
+ * never a 0 amount or a guessed direction. Its fee is the wallet's own, null for
+ * a payment it did not fund in full.
+ */
+internal fun walletStoreRecordOf(tx: WalletTransaction): L1TxUiRecord? {
+    val net = tx.netAmount ?: return null
+    val direction = tx.direction ?: return null
+    return l1TxUiRecord(
+        txidWireBytes = tx.record.txid,
+        netAmountDuffs = net,
+        feeDuffs = tx.fee,
+        contextCode = tx.record.context,
+        directionCode = direction,
+        firstSeenSec = tx.record.firstSeen,
+        blockTimestampSec = tx.record.blockTimestamp
+    )
+}
+
+/**
+ * Whether [entity] is the SDK's TXO-parent stub ([L1TxUiRecord.isStoreStub]): no
+ * timestamp at all, written when an output lands before its transaction. Read from
+ * the shared row, so it needs no wallet accounting.
+ */
+internal fun isStoreStubRow(entity: TransactionEntity): Boolean =
+    entity.firstSeen <= 0L && entity.blockTimestamp <= 0
+
 /** Display-order txid hex → 32 wire-order bytes, or null when malformed. */
 internal fun displayTxIdToWireBytes(txIdDisplayHex: String): ByteArray? {
     if (txIdDisplayHex.length != 64 || !txIdDisplayHex.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
@@ -408,11 +495,13 @@ internal fun txoOutpoint(wireTxid: ByteArray, vout: Int): ByteArray =
 /**
  * Account ids and addresses of this wallet's watch-only DIP-15 external
  * friendship accounts — the contact's own funds, never ours (see
- * [SdkTxContactResolver.ACCOUNT_TYPE_DASHPAY_EXTERNAL]'s KDoc and
- * `txoIsForeignSql`). [load]'s `myOutputAddresses` needs the same exclusion
- * [SdkTxContactResolver.signedNetsFor] already applies to its TXO sums, so a
- * contact's mirrored TXO (persisted so an outgoing payment is displayable) is
- * never counted as this wallet's own output.
+ * [isForeignTxo] and [txoIsForeignSql]'s KDoc, the single rule this,
+ * [SdkTxContactResolver.foreignExclusionContext] and
+ * [SdkTxStoreWalker.txoIsForeignSql] all apply). [load]'s
+ * `myOutputAddresses` needs the same exclusion [SdkTxContactResolver.signedNetsFor]
+ * already applies to its TXO sums, so a contact's mirrored TXO (persisted so
+ * an outgoing payment is displayable) is never counted as this wallet's own
+ * output.
  *
  * Null — not a crash — when the wallet isn't resolvable or the read fails:
  * callers must treat that as UNKNOWN, not "nothing to exclude" ([load] then
@@ -432,21 +521,45 @@ internal suspend fun foreignContactTxoExclusion(
                 loadedWalletIds.size
             )
         }
-    val externalAccountIds = db.accountDao()
-        .observeByWalletAndType(walletId, SdkTxContactResolver.ACCOUNT_TYPE_DASHPAY_EXTERNAL)
-        .first()
-        .map { it.id }
-        .toSet()
-    val externalAddresses = HashSet<String>()
-    for (accountId in externalAccountIds) {
-        db.coreAddressDao().observeByAccount(accountId).first().mapTo(externalAddresses) { it.address }
-    }
-    externalAccountIds to externalAddresses
+    foreignTxoExclusionSets(db, walletId)
 } catch (e: CancellationException) {
     throw e
 } catch (t: Throwable) {
     LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
         .warn("foreign-contact TXO exclusion unavailable; ownership left unknown", t)
+    null
+}
+
+/**
+ * Which of [candidates] are this wallet's own tracked addresses —
+ * [SdkTxStoreWalker]'s own wallet-scoped, external-account-excluded
+ * `core_addresses` query ([knownWalletAddressesAmong]), resolved to this
+ * bound SDK wallet. [load]'s output walk uses this to tell a not-yet-
+ * persisted TXO row for an output THIS WALLET actually tracks (an in-flight
+ * mirror write for, e.g., a change output — DW-1659) apart from an output
+ * that genuinely pays an external party, whose absence from `txos` is
+ * expected and permanent. [candidates] is this transaction's own output
+ * addresses, never the whole wallet — an ordinary external payee's output
+ * also has no TXO row, so the lookup runs on most outgoing detail views and
+ * must stay bounded to this one transaction's candidates.
+ *
+ * Null — not empty — when the wallet isn't resolvable or the read fails:
+ * an empty result would read as "nothing is ours", which is exactly the
+ * wrong default for a guard whose job is to catch outputs that ARE ours.
+ */
+internal suspend fun knownWalletAddressesOrNull(
+    sdkService: DashSdkService,
+    db: DashDatabase,
+    candidates: Collection<String>
+): Set<String>? = try {
+    val loadedWalletIds = sdkService.walletManagerOrNull()?.wallets?.value?.keys ?: emptySet()
+    val walletId = loadedWalletIds.singleOrNull()?.let(::walletIdFromHex) ?: return null
+    withContext(Dispatchers.IO) { knownWalletAddressesAmong(db, walletId, candidates) }
+} catch (e: CancellationException) {
+    throw e
+} catch (t: Throwable) {
+    LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
+        .warn("known-wallet-address lookup failed; the TXO mirror-completeness guard is left unknown", t)
     null
 }
 
@@ -479,6 +592,12 @@ class SdkTxDetailProvider internal constructor(
     // rewrote; production passes [L1ShadowSyncService.storedNetsRepaired].
     // Used only by the two defaults that build walkers.
     onStoredNetsRepaired: (Int) -> Unit = {},
+    // The bound wallet's own amount, direction and fee for stored txids
+    // ([boundWalletTransactions], platform#7456): the per-wallet accounting the
+    // shared `transactions` row no longer exposes. A seam so host tests can
+    // supply it without a Room store.
+    private val walletTransactionsFor: suspend (DashDatabase, List<ByteArray>) -> List<WalletTransaction> =
+        { db, wireTxids -> boundWalletTransactions(sdkService, db, wireTxids) },
     // Batch form of [walletRecordFor] for bulk metadata imports: one walker pass
     // for many txids ([SdkTxStoreWalker.recordsByHex]), keyed by lowercase display hex.
     private val walletRecordsFor: suspend (DashDatabase, Collection<String>) -> Map<String, L1TxUiRecord> =
@@ -508,7 +627,8 @@ class SdkTxDetailProvider internal constructor(
     /**
      * Load the detail for [txIdDisplayHex] (display-order hex, i.e.
      * `Sha256Hash.toString()`), or null when the SDK holds no such
-     * transaction (or the SDK store is unavailable).
+     * transaction, holds only its TXO-parent stub so far, or the SDK store
+     * is unavailable ([presenceOf] tells these apart).
      */
     suspend fun load(txIdDisplayHex: String): SdkTxDetail? {
         val wireTxid = displayTxIdToWireBytes(txIdDisplayHex.lowercase()) ?: return null
@@ -528,6 +648,9 @@ class SdkTxDetailProvider internal constructor(
         }
 
         val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+        // The SDK's TXO-parent stub is not the transaction yet ([L1TxUiRecord.isStoreStub]): no
+        // detail rather than a fabricated "Received +0", as the history list skips it.
+        if (isStoreStubRow(entity)) return null
 
         val decoded = try {
             TransactionDecoder.decode(
@@ -549,39 +672,102 @@ class SdkTxDetailProvider internal constructor(
         val txoDao = db.txoDao()
         val myOutputAddresses = mutableSetOf<String>()
         var ownershipUnknown = false
-        if (!decoded?.outputs.isNullOrEmpty()) {
-            val exclusion = foreignContactTxoExclusion(sdkService, db)
-            if (exclusion == null) {
-                // OUTGOING still withholds (ownershipUnknown is fail-closed there), but
-                // the raw walk below must still run with no exclusion so INCOMING keeps
-                // attributing outputs from the persisted TXO rows — see foreignContactTxoExclusion's
-                // own KDoc: null means "exclusion unavailable", not "skip the walk".
-                ownershipUnknown = true
-            }
-            val (externalAccountIds, externalAddresses) = exclusion ?: (emptySet<Long>() to emptySet<String>())
-            decoded?.outputs?.forEachIndexed { index, _ ->
-                val txo = txoDao.getByOutpoint(txoOutpoint(wireTxid, index)) ?: return@forEachIndexed
-                // Mirrors SdkTxContactResolver.signedNetsFor's NULL-accountId classification:
-                // a friendship-send TXO persists with accountId NULL, so coreAddressId (the
-                // core_addresses PK, always populated) is the authoritative fallback — address
-                // alone misses it whenever the TXO's own address column doesn't match.
-                val isForeign = (txo.accountId != null && txo.accountId in externalAccountIds) ||
-                    (txo.accountId == null && (txo.coreAddressId ?: txo.address) in externalAddresses)
-                if (!isForeign) myOutputAddresses += txo.address
-            }
-        }
         val inputTxos = decoded?.inputs.orEmpty().map { input ->
             txoDao.getByOutpoint(txoOutpoint(input.prevTxid, input.prevVout))
+        }
+        // Resolved once for both walks below: the output walk needs it to tell
+        // a contact's mirrored output from ours, and the input walk needs the
+        // same sets to tell a contact's mirrored INPUT from ours (DW-1658 round
+        // 2 finding 2) — a foreign input must not fund derivedFeeDuffs's Σin
+        // any more than a foreign output may be shown as ours.
+        val exclusion = if (!decoded?.outputs.isNullOrEmpty() || inputTxos.isNotEmpty()) {
+            foreignContactTxoExclusion(sdkService, db)
+        } else {
+            null
+        }
+        if (!decoded?.outputs.isNullOrEmpty()) {
+            if (exclusion == null) {
+                // Fail-closed for BOTH directions: without the exclusion sets, no TXO
+                // row can be told apart from a contact's foreign output, so the walk
+                // is skipped entirely rather than risk counting one as ours.
+                // myOutputAddresses stays empty, which OUTGOING's ownershipUnknown
+                // check and INCOMING's "only provably-ours" filter both already treat
+                // as withholding the recipient list.
+                ownershipUnknown = true
+            } else {
+                val (externalAccountIds, externalAddresses) = exclusion
+                val outputAddressCandidates = decoded?.outputs.orEmpty().mapNotNull { it.address }.distinct()
+                var knownWalletAddresses: Set<String>? = null
+                var knownWalletAddressesAttempted = false
+                decoded?.outputs?.forEachIndexed { index, output ->
+                    val txo = txoDao.getByOutpoint(txoOutpoint(wireTxid, index))
+                    if (txo == null) {
+                        // A missing TXO row is ordinarily just an external payee (never
+                        // mirrored at all), but when the output pays an address THIS
+                        // WALLET tracks, the row is still in flight (the SDK's async
+                        // mirror write for a just-broadcast change output, DW-1659) —
+                        // not a real external recipient. Same completeness guard as
+                        // SdkTxStoreWalker.firstUnmirroredKnownOutput, applied per-output;
+                        // resolved lazily since the common case never needs it.
+                        if (output.address != null && !ownershipUnknown) {
+                            if (!knownWalletAddressesAttempted) {
+                                knownWalletAddresses =
+                                    knownWalletAddressesOrNull(sdkService, db, outputAddressCandidates)
+                                knownWalletAddressesAttempted = true
+                            }
+                            val known = knownWalletAddresses
+                            if (known == null || output.address in known) ownershipUnknown = true
+                        }
+                        return@forEachIndexed
+                    }
+                    val isForeign = isForeignTxo(
+                        txo.accountId, txo.coreAddressId, txo.address, externalAccountIds, externalAddresses
+                    )
+                    if (!isForeign) myOutputAddresses += txo.address
+                }
+            }
+        }
+
+        // Per-input foreign verdict (DIP-15, the same rule the output walk
+        // applies above): true when the resolved TXO is a contact's foreign
+        // mirror, never for a genuinely UNRESOLVED input (no TXO row at all —
+        // that one still gets its decoded scriptSig hint, below). Exclusion
+        // unavailable → fail closed like the output walk: every RESOLVED
+        // input is treated as foreign, since none can be told apart from it;
+        // an unresolved one stays false (no TXO row to classify as foreign).
+        val inputIsForeign: List<Boolean> = if (exclusion == null) {
+            inputTxos.map { it != null }
+        } else {
+            val (externalAccountIds, externalAddresses) = exclusion
+            inputTxos.map { txo ->
+                txo != null && isForeignTxo(
+                    txo.accountId, txo.coreAddressId, txo.address, externalAccountIds, externalAddresses
+                )
+            }
+        }
+
+        // Input values feeding the derived fee ([derivedFeeDuffs]): a foreign
+        // input is not this wallet's coin, so it must not fund Σin — treated
+        // the same as an UNRESOLVED input (null), which fails
+        // derivedFeeDuffs's all-non-null precondition and leaves the fee null
+        // rather than built from the contact's own money.
+        val inputFeeValues: List<Long?> = inputTxos.mapIndexed { i, txo ->
+            if (inputIsForeign[i]) null else txo?.amount
         }
 
         // The fee the history list used: the store's, or — while the store still has it
         // NULL — Σin−Σout from the wallet's input TXOs, which the walker also uses
         // (persisted, or in memory for a pending send). See [correctedRecord].
+        // The wallet's own figures (platform#7456): the walker's record, else the wallet's
+        // accounting row. With neither, the amount and direction are unknown: no detail
+        // rather than a zero or a guessed direction.
+        val walletRecord = walletRecordFor(db, txIdDisplayHex.lowercase())
+        val storeRecord = walletStoreRecordFor(db, wireTxid)
         val record = correctedRecord(
-            storeRecordOf(entity),
-            walletRecord = walletRecordFor(db, txIdDisplayHex.lowercase()),
+            storeRecord ?: walletRecord ?: return null,
+            walletRecord = walletRecord,
             cacheEntry = cacheEntryFor(txIdDisplayHex),
-            derivedFee = derivedFeeDuffs(decoded, inputTxos.map { it?.amount })
+            derivedFee = derivedFeeDuffs(decoded, inputFeeValues)
         )
 
         // Classify a wallet-authored internal move as a Platform-funding asset
@@ -609,7 +795,8 @@ class SdkTxDetailProvider internal constructor(
             decoded = decoded,
             myOutputAddresses = myOutputAddresses,
             inputTxoAddresses = inputTxos.map { it?.address },
-            inputTxoValues = inputTxos.map { it?.amount },
+            inputTxoValues = inputFeeValues,
+            inputTxoForeign = inputIsForeign,
             assetLockKind = assetLockKind,
             ownershipUnknown = ownershipUnknown,
             shieldLock = shieldLock
@@ -617,18 +804,19 @@ class SdkTxDetailProvider internal constructor(
     }
 
     /**
-     * The neutral record of the SDK store row [entity], without its serialized
-     * transaction. Its fee is the stored one, which may be null.
+     * The bound wallet's record of the stored transaction [wireTxid] from its
+     * accounting row ([walletStoreRecordOf]), or null when no wallet is bound, the
+     * wallet has no part in it, Rust has not written the row yet, or the read fails.
+     * Null is unknown: the caller falls back to the walker's record or shows nothing.
      */
-    private fun storeRecordOf(entity: TransactionEntity): L1TxUiRecord = l1TxUiRecord(
-        txidWireBytes = entity.txid,
-        netAmountDuffs = entity.netAmount,
-        feeDuffs = entity.fee,
-        contextCode = entity.context,
-        directionCode = entity.direction,
-        firstSeenSec = entity.firstSeen,
-        blockTimestampSec = entity.blockTimestamp
-    )
+    private suspend fun walletStoreRecordFor(db: DashDatabase, wireTxid: ByteArray): L1TxUiRecord? = try {
+        walletTransactionsFor(db, listOf(wireTxid)).firstOrNull()?.let(::walletStoreRecordOf)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("wallet accounting read failed ({}); amount left unknown", e.javaClass.simpleName)
+        null
+    }
 
     /** The tx_display_cache row for [txIdDisplayHex], keyed by lowercase display hex. */
     private suspend fun cacheEntryFor(txIdDisplayHex: String): TxDisplayCacheEntry? =
@@ -636,7 +824,8 @@ class SdkTxDetailProvider internal constructor(
 
     /**
      * The record the history list was built from: the bound wallet's [walletRecord]
-     * when there is one, else [storeRecord] (the store row, see [storeRecordOf]),
+     * (its accounting row plus the walker's corrections) when there is one, else
+     * [storeRecord] (that accounting row as stored, see [walletStoreRecordOf]),
      * with the tx_display_cache [cacheEntry] correction applied. [derivedFee] is the
      * Σin−Σout fee when the caller decoded the transaction, else null. Pure: the
      * caller fetches the inputs, one at a time for the detail sheet or once per
@@ -653,12 +842,12 @@ class SdkTxDetailProvider internal constructor(
         // (persisted, or in memory for a pending send). It must be known before the
         // cached principal is turned back into a net below, or a pending send's fee is
         // read as 0 and its amount sent shows without it (D-M-01).
-        // The record the history list was built from: the walker's, which corrects a
-        // misattributed stored row (a contact send stored INCOMING +change becomes
+        // The record the history list was built from: the walker's, which starts from the
+        // wallet's accounting row and corrects a misattributed one (a contact send stored INCOMING +change becomes
         // OUTGOING with the whole-wallet net) and carries the recovered fee, persisted
         // or in memory for a pending send. Reading it here keeps the sheet and the
-        // list on the same net and fee (D-M-01). The raw store row is the fallback
-        // when no wallet is bound.
+        // list on the same net and fee (D-M-01). The bound wallet's accounting row is
+        // the fallback when the walker has no record.
         val effectiveFee = walletRecord?.feeDuffs ?: storeRecord.feeDuffs ?: derivedFee
         val baseRecord = (walletRecord ?: storeRecord).copy(feeDuffs = effectiveFee)
 
@@ -703,7 +892,8 @@ class SdkTxDetailProvider internal constructor(
 
     /**
      * [SdkTxMetadataSource]: the default metadata row for a tx the SDK store holds,
-     * from the same corrected record the history list shows.
+     * from the same corrected record the history list shows. Null for its TXO-parent
+     * stub ([L1TxUiRecord.isStoreStub]), as for a tx it does not hold.
      *
      * Never starts the SDK. When it is not running there is no SDK store to consult,
      * and starting it as a side effect of a metadata lookup (for example a platform
@@ -719,9 +909,15 @@ class SdkTxDetailProvider internal constructor(
         return try {
             val db = sdkService.databaseOrNull() ?: return null
             val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+            // A TXO-parent stub is not the transaction yet: a caller's own fallback row (or none)
+            // rather than a row dated 1970 with a zero value.
+            if (isStoreStubRow(entity)) return null
+            // No amount and direction for the wallet yet (no walker record, no accounting row):
+            // the caller's fallback row rather than a zero value.
+            val walletRecord = walletRecordFor(db, txIdDisplayHex)
             correctedRecord(
-                storeRecordOf(entity),
-                walletRecord = walletRecordFor(db, txIdDisplayHex),
+                walletStoreRecordFor(db, wireTxid) ?: walletRecord ?: return null,
+                walletRecord = walletRecord,
                 cacheEntry = cacheEntryFor(txIdDisplayHex),
                 derivedFee = null
             ).toDefaultMetadata()
@@ -729,6 +925,49 @@ class SdkTxDetailProvider internal constructor(
             throw e
         } catch (e: Exception) {
             log.warn("SDK store lookup for metadata of {} failed", txIdDisplayHex, e)
+            null
+        }
+    }
+
+    /**
+     * [SdkTxMetadataSource.addressesOf]: the stored transaction's decoded outputs and, for a
+     * spend, its inputs' addresses (as [buildSdkTxDetail] reads them). Like
+     * [defaultMetadataFor] it never starts the SDK, and it skips the detail's per-output
+     * ownership lookups and record correction: a metadata read can run once per transaction.
+     * For the same reason the walker is read only while the wallet's accounting row is missing.
+     * Null when neither gives the direction.
+     */
+    override suspend fun addressesOf(txId: TxId): SdkTxAddresses? {
+        val txIdDisplayHex = txId.toString().lowercase()
+        val wireTxid = displayTxIdToWireBytes(txIdDisplayHex) ?: return null
+        return try {
+            val db = sdkService.databaseOrNull() ?: return null
+            val entity = db.transactionDao().getByTxid(wireTxid) ?: return null
+            if (isStoreStubRow(entity)) return null
+            // Whether to read the inputs follows the wallet's direction: its accounting row's,
+            // else the walker's. With neither it is unknown, so no addresses rather than a
+            // received payment's sender inputs counted as ours.
+            val record = walletStoreRecordFor(db, wireTxid)
+                ?: walletRecordFor(db, txIdDisplayHex)
+                ?: return null
+            val decoded = TransactionDecoder.decode(
+                entity.transactionData,
+                toSdkNetwork(Constants.NETWORK_PARAMETERS)
+            )
+            val inputAddresses = if (record.direction == L1TxUiDirection.INCOMING) {
+                emptyList()
+            } else {
+                val txoDao = db.txoDao()
+                decoded.inputs.mapNotNull { input ->
+                    txoDao.getByOutpoint(txoOutpoint(input.prevTxid, input.prevVout))?.address ?: input.address
+                }.distinct()
+            }
+            SdkTxAddresses(inputAddresses, decoded.outputs.mapNotNull { it.address }.distinct())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            // Throwable, as in [load]: the decoder is native and may fail to link on this ABI.
+            log.warn("SDK store address lookup for {} failed", txIdDisplayHex, t)
             null
         }
     }
@@ -759,14 +998,28 @@ class SdkTxDetailProvider internal constructor(
         if (txIds.isEmpty()) return emptyMap()
         return try {
             val db = sdkService.databaseOrNull() ?: return emptyMap()
-            val txDao = db.transactionDao()
-            // Only the payload-free record is kept per txid: an entity carries the
-            // serialized transaction, and a restore's re-merge can batch thousands.
-            val storeRecords = LinkedHashMap<String, Pair<TxId, L1TxUiRecord>>()
+            val txIdByHex = LinkedHashMap<String, Pair<TxId, ByteArray>>()
             for (txId in txIds) {
                 val hex = txId.toString().lowercase()
                 val wire = displayTxIdToWireBytes(hex) ?: continue
-                txDao.getByTxid(wire)?.let { storeRecords[hex] = txId to storeRecordOf(it) }
+                txIdByHex[hex] = txId to wire
+            }
+            // The wallet's own rows (platform#7456), one chunk at a time. Only the
+            // payload-free record is kept per txid: a row carries the serialized
+            // transaction, and a restore's re-merge can batch thousands. A TXO-parent
+            // stub is not the transaction yet: no metadata from it. A null record is a
+            // transaction whose accounting row Rust has not written yet.
+            val heldRecords = HashMap<String, L1TxUiRecord?>()
+            for (chunk in txIdByHex.values.map { it.second }.chunked(CACHE_READ_CHUNK)) {
+                for (tx in walletTransactionsFor(db, chunk)) {
+                    if (isStoreStubRow(tx.record)) continue
+                    heldRecords[displayHexOf(tx.record.txid)] = walletStoreRecordOf(tx)
+                }
+            }
+            // In the caller's order, not the history order the read returns.
+            val storeRecords = LinkedHashMap<String, L1TxUiRecord?>()
+            for (hex in txIdByHex.keys) {
+                if (hex in heldRecords) storeRecords[hex] = heldRecords[hex]
             }
             if (storeRecords.isEmpty()) return emptyMap()
 
@@ -774,15 +1027,19 @@ class SdkTxDetailProvider internal constructor(
             val cacheEntries = storeRecords.keys.chunked(CACHE_READ_CHUNK)
                 .flatMap { txDisplayCacheDao.getEntriesByIds(it) }
                 .associateBy { it.rowId.lowercase() }
-            storeRecords.entries.associate { (hex, txIdAndRecord) ->
-                val (txId, storeRecord) = txIdAndRecord
+            // No amount and direction for the wallet yet (no walker record, no accounting
+            // row): left out, so the caller keeps its own fallback row.
+            storeRecords.entries.mapNotNull { (hex, storeRecord) ->
+                val txId = txIdByHex[hex]?.first ?: return@mapNotNull null
+                val walletRecord = walletRecords[hex]
+                val base = storeRecord ?: walletRecord ?: return@mapNotNull null
                 txId to correctedRecord(
-                    storeRecord,
-                    walletRecord = walletRecords[hex],
+                    base,
+                    walletRecord = walletRecord,
                     cacheEntry = cacheEntries[hex],
                     derivedFee = null
                 ).toDefaultMetadata()
-            }
+            }.toMap()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

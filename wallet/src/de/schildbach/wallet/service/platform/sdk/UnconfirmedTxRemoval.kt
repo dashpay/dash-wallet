@@ -59,7 +59,9 @@ internal data class UnconfirmedTxRemovalRow(
     val direction: Int,
     val transactionTypeKind: Int,
     /** When the wallet first recorded it, Unix seconds; 0 when the store does not know. */
-    val firstSeenSecs: Long
+    val firstSeenSecs: Long,
+    /** The shared row's direction, which may differ from the wallet's own [direction]. */
+    val sharedDirection: Int = direction
 ) {
     /** Neither a block nor a lock in the row itself; the app's InstantSend table is asked separately. */
     val unconfirmedInStore: Boolean get() = context == TX_CONTEXT_MEMPOOL && blockHeight <= 0
@@ -110,7 +112,11 @@ internal fun unconfirmedTxRemovalEligibility(
     else -> UnconfirmedTxRemovalEligibility.ELIGIBLE
 }
 
-private fun isRemovableKind(row: UnconfirmedTxRemovalRow): Boolean = when (row.direction) {
+/** Both directions must allow it: a removal deletes the shared row, so a disagreement keeps it. */
+private fun isRemovableKind(row: UnconfirmedTxRemovalRow): Boolean =
+    isRemovableKind(row, row.direction) && isRemovableKind(row, row.sharedDirection)
+
+private fun isRemovableKind(row: UnconfirmedTxRemovalRow, direction: Int): Boolean = when (direction) {
     TX_DIRECTION_OUTGOING -> row.transactionTypeKind == TX_TYPE_KIND_STANDARD
     // Not the not-yet-populated sentinel either: it could stand for any special kind, an asset
     // lock included, whose recovery would then track and send it again.
@@ -121,12 +127,21 @@ private fun isRemovableKind(row: UnconfirmedTxRemovalRow): Boolean = when (row.d
     else -> false
 }
 
-/** Reads what [unconfirmedTxRemovalEligibility] needs for [wireTxid]; null when there is no row. */
-internal fun readUnconfirmedTxRemovalRow(db: SupportSQLiteDatabase, wireTxid: ByteArray): UnconfirmedTxRemovalRow? =
+/**
+ * Reads what [unconfirmedTxRemovalEligibility] needs for [wireTxid]; null when there is no row.
+ * [walletId] picks whose direction is read ([walletFigureSql]); a caller that reads no direction
+ * leaves it out.
+ */
+internal fun readUnconfirmedTxRemovalRow(
+    db: SupportSQLiteDatabase,
+    wireTxid: ByteArray,
+    walletId: ByteArray? = null
+): UnconfirmedTxRemovalRow? =
     db.query(
         SimpleSQLiteQuery(
-            "SELECT context, blockHeight, direction, transactionTypeKind, firstSeen FROM transactions WHERE txid = ?",
-            arrayOf<Any?>(wireTxid)
+            "SELECT tx.context, tx.blockHeight, ${walletFigureSql("direction")}, tx.transactionTypeKind, " +
+                "tx.firstSeen, tx.direction FROM transactions tx $WALLET_ACCOUNTING_JOIN_SQL WHERE tx.txid = ?",
+            arrayOf<Any?>(walletId, wireTxid)
         )
     ).use { cursor ->
         if (cursor.moveToFirst()) {
@@ -135,7 +150,8 @@ internal fun readUnconfirmedTxRemovalRow(db: SupportSQLiteDatabase, wireTxid: By
                 blockHeight = cursor.getInt(1),
                 direction = cursor.getInt(2),
                 transactionTypeKind = cursor.getInt(3),
-                firstSeenSecs = cursor.getLong(4).coerceAtLeast(0L)
+                firstSeenSecs = cursor.getLong(4).coerceAtLeast(0L),
+                sharedDirection = cursor.getInt(5)
             )
         } else {
             null

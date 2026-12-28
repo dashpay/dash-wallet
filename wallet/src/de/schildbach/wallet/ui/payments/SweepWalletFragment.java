@@ -755,8 +755,8 @@ public class SweepWalletFragment extends Fragment {
             return;
         }
 
-        Intent transactionResultIntent = TransactionResultActivity.createIntent(activity,
-                null, sentTransaction, activity.isUserAuthorized());
+        Intent transactionResultIntent = TransactionResultActivity.createSweepIntent(activity,
+                sentTransaction, activity.isUserAuthorized());
         startActivity(transactionResultIntent);
         activity.finish();
     }

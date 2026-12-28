@@ -48,6 +48,7 @@ import org.dash.wallet.common.money.toCoin
 import org.dash.wallet.common.money.toDash
 import org.dash.wallet.common.money.toFiatValue
 import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.ui.LockScreenHost
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
 import org.dash.wallet.common.ui.components.MyTheme
@@ -73,6 +74,7 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
         private const val ARG_SHOW_AMOUNT_RESULT_CONTAINER = "show_amount_result_container"
         private const val ARG_CURRENCY_CODE = "currency_code"
         private const val ARG_REQUIRE_PIN_MAX_BUTTON = "require_pin_max_button"
+        private const val STATE_MAX_BEHIND_PIN = "max_behind_pin"
 
         @JvmStatic
         fun newInstance(
@@ -139,6 +141,17 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
 
     private val requirePinForBalance by lazy {
         requireArguments().getBoolean(ARG_REQUIRE_PIN_MAX_BUTTON)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // The view model restores the amount: the host must know it is Max's ([clearMaxBehindPin]).
+        maxSelected = savedInstanceState?.getBoolean(STATE_MAX_BEHIND_PIN) == true
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_MAX_BEHIND_PIN, requirePinForBalance && maxSelected)
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -257,6 +270,18 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
         }
     }
 
+    /**
+     * The PIN no longer counts: Max's amount, which tells the balance, goes back to zero if Max
+     * asks for the PIN here. True if it did. An amount the user typed stays. Also without a view.
+     */
+    fun clearMaxBehindPin(): Boolean {
+        if (!requirePinForBalance || !maxSelected) return false
+        maxSelected = false
+        viewModel.clearAmount()
+        if (view != null) setAmountFromSavedState()
+        return true
+    }
+
     private fun setAmountFromSavedState() {
         if (binding.amountView.dashToFiat) {
             binding.amountView.input = viewModel.amount.value?.toPlainString() ?: Coin.ZERO.toPlainString()
@@ -318,11 +343,19 @@ class EnterAmountFragment : Fragment(R.layout.fragment_enter_amount) {
             viewModel._amount.value = dash
             fiat?.let { viewModel._fiatAmount.value = it }
         }
+
+        // The user's own amount now, as after a Backspace.
+        binding.amountView.setOnAmountPasted { maxSelected = false }
     }
 
     private suspend fun onMaxAmountButtonClick() {
         if (!didAuthorize && requirePinForBalance) {
+            val locksBefore = (activity as? LockScreenHost)?.lockCount
             authManager.authenticate(requireActivity(), false) ?: return
+            // The wallet locked while the PIN was being checked, here or in another activity: that
+            // lock ends it too.
+            val host = activity as? LockScreenHost
+            if (host?.lockScreenDisplayed == true || host?.lockCount != locksBefore) return
             didAuthorize = true
         }
 
