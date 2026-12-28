@@ -16,6 +16,8 @@
  */
 package de.schildbach.wallet.ui.dashpay.work
 
+import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.ffi.DashSDKException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -136,5 +138,95 @@ class VoteFailureClassificationTest {
     fun `a null or message-less error yields no text and so stays a failure`() {
         assertEquals("", voteFailureText(null))
         assertEquals(VoteFailureVerdict.FAILED, classifyVoteFailure(voteFailureText(Exception())))
+    }
+
+    // ── The error's type is read before its text ─────────────────────────
+
+    @Test
+    fun `an unconfirmed outcome is never read as already cast, whatever its diagnostic says`() {
+        // The SDK could not confirm the vote. Its message embeds what a node said along the
+        // way, and that is not proof: promoted by its text, an unproven vote would be reported
+        // as a success and the screen would stop watching it.
+        val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed(FIELD_ALREADY_PRESENT)
+
+        assertEquals(VoteFailureVerdict.OUTCOME_UNCONFIRMED, voteFailureVerdict(unconfirmed))
+        assertEquals(
+            VoteFailureVerdict.OUTCOME_UNCONFIRMED,
+            voteFailureVerdict(RuntimeException("vote failed", unconfirmed))
+        )
+        assertTrue(VoteFailureVerdict.OUTCOME_UNCONFIRMED.isTerminal)
+    }
+
+    @Test
+    fun `an unconfirmed outcome is not read as a spent vote budget either`() {
+        val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed(DAPI_VOTE_LIMIT)
+
+        assertEquals(VoteFailureVerdict.OUTCOME_UNCONFIRMED, voteFailureVerdict(unconfirmed))
+    }
+
+    // ── The consensus error the SDK reports, read before any wording ──
+
+    /** An SDK error as the native layer raises it for a vote Platform rejected with [code]. */
+    private fun rejectedWith(code: Int, message: String): DashSdkError =
+        DashSdkError.ProtocolError(message, DashSDKException(5, message, code, 4))
+
+    @Test
+    fun `the consensus code decides, whatever the message says`() {
+        // reworded messages: neither marker is in them
+        assertEquals(
+            VoteFailureVerdict.ALREADY_CAST,
+            voteFailureVerdict(rejectedWith(CONSENSUS_VOTE_ALREADY_PRESENT, "this masternode holds that vote"))
+        )
+        assertEquals(
+            VoteFailureVerdict.VOTE_LIMIT_REACHED,
+            voteFailureVerdict(rejectedWith(CONSENSUS_VOTED_TOO_MANY_TIMES, "no votes left on this poll"))
+        )
+    }
+
+    @Test
+    fun `the two codes are the ones rs-dpp assigns`() {
+        assertEquals(40304, CONSENSUS_VOTE_ALREADY_PRESENT)
+        assertEquals(40303, CONSENSUS_VOTED_TOO_MANY_TIMES)
+    }
+
+    @Test
+    fun `another consensus rejection is a failure even when its message holds a marker`() {
+        val other = rejectedWith(40300, "rejected; the diagnostic mentions: $FIELD_ALREADY_PRESENT")
+
+        assertEquals(VoteFailureVerdict.FAILED, voteFailureVerdict(other))
+    }
+
+    @Test
+    fun `the consensus code is found through a wrapped cause chain`() {
+        val wrapped = RuntimeException("vote failed", rejectedWith(CONSENSUS_VOTE_ALREADY_PRESENT, "reworded"))
+
+        assertEquals(CONSENSUS_VOTE_ALREADY_PRESENT, consensusCodeOf(wrapped))
+        assertEquals(VoteFailureVerdict.ALREADY_CAST, voteFailureVerdict(wrapped))
+    }
+
+    @Test
+    fun `an SDK error with no consensus error is classified by its message`() {
+        assertEquals(null, consensusCodeOf(DashSdkError.ProtocolError(FIELD_ALREADY_PRESENT)))
+        assertEquals(
+            VoteFailureVerdict.ALREADY_CAST,
+            voteFailureVerdict(DashSdkError.ProtocolError(FIELD_ALREADY_PRESENT))
+        )
+    }
+
+    @Test
+    fun `an unconfirmed outcome stays unconfirmed even with an already-present consensus code`() {
+        val unconfirmed = DashSdkError.StateTransitionResultUnconfirmed(
+            "result unconfirmed",
+            DashSDKException(11, "result unconfirmed", CONSENSUS_VOTE_ALREADY_PRESENT, 4)
+        )
+
+        assertEquals(VoteFailureVerdict.OUTCOME_UNCONFIRMED, voteFailureVerdict(unconfirmed))
+    }
+
+    @Test
+    fun `any other failure is still classified by its message`() {
+        assertEquals(VoteFailureVerdict.ALREADY_CAST, voteFailureVerdict(Exception(FIELD_ALREADY_PRESENT)))
+        assertEquals(VoteFailureVerdict.VOTE_LIMIT_REACHED, voteFailureVerdict(Exception(DAPI_VOTE_LIMIT)))
+        assertEquals(VoteFailureVerdict.FAILED, voteFailureVerdict(Exception("Connection reset")))
     }
 }

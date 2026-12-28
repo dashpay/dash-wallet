@@ -345,6 +345,12 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   nothing else can make this write, its bind skips the flag check (`SdkWalletBinder.bindForSdkOnlyWriteInBackground`)
   and a refused attempt asks the binder for one more identity scan (`rearmIdentityDiscovery`: one scan per refused
   write, still spaced by the retry's backoff).
+  Masternode votes on contested names (`SdkVoteCasting`, `sdk/SdkVoteCasting.kt`) are SDK-only too:
+  `broadcastUsernameVotes` returns one `CastVoteResult` per masternode and name, and the SDK derives the voter
+  identity and signs with the voting key. Three things a host test cannot prove: the proTxHash goes in **wire
+  order** (`Sha256Hash.reversedBytes`; the wallet holds display order), a label starting with `0x` is escaped
+  (`contestedIndexText`), and `BroadcastUsernameVotesWorker` still classifies a failure by its message text
+  (`classifyVoteFailure`). The vote work's text for a choice (`UsernameVoteChoice.encode`) is the legacy one.
 - **Contacts sync:** `PlatformSynchronizationService` (`service/platform/PlatformSyncService.kt`, 3,204 lines) runs
   a 15 s `TickerFlow` on its own `syncScope = CoroutineScope(Dispatchers.IO + syncJob)` (`:275`, `:488`, `:675`);
   guards concurrent contact passes with an `AtomicBoolean` + owner `Job` CAS and stale take-over (`:410-430`).

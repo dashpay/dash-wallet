@@ -32,6 +32,7 @@ import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
+import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.ui.dashpay.work.BroadcastUsernameVotesOperation
 import de.schildbach.wallet.ui.username.adapters.UsernameRequestGroupView
@@ -69,7 +70,6 @@ import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.ResourceVoteChoice
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
@@ -360,7 +360,7 @@ class UsernameRequestsViewModel @Inject constructor(
                     workId,
                     listOf(request.username),
                     listOf(request.normalizedLabel),
-                    listOf(ResourceVoteChoice.towardsIdentity(Identifier.from(request.identity))),
+                    listOf(UsernameVoteChoice.TowardsIdentity(request.identity)),
                     masternodes.value.map { it.votingPrivateKey },
                     isQuickVoting = false
                 ).enqueue()
@@ -383,7 +383,7 @@ class UsernameRequestsViewModel @Inject constructor(
                     workId,
                     listOf(request.username),
                     listOf(request.normalizedLabel),
-                    listOf(ResourceVoteChoice.abstain()),
+                    listOf(UsernameVoteChoice.Abstain),
                     masternodes.value.map { it.votingPrivateKey },
                     isQuickVoting = false
                 ).enqueue()
@@ -426,14 +426,14 @@ class UsernameRequestsViewModel @Inject constructor(
 
                 val usernames = arrayListOf<String>()
                 val normalizedLabels = arrayListOf<String>()
-                val voteChoices = arrayListOf<ResourceVoteChoice>()
+                val voteChoices = arrayListOf<UsernameVoteChoice>()
                 // ignore the requests that already have been approved or have no votes remaining
                 firstRequests.filterNot {
                     it.isApproved && usernameVoteDao.countVotes(it.normalizedLabel) < UsernameVote.MAX_VOTES
                 }.forEach { request ->
                     usernames.add(request.username)
                     normalizedLabels.add(request.normalizedLabel)
-                    voteChoices.add(ResourceVoteChoice.towardsIdentity(Identifier.from(request.identity)))
+                    voteChoices.add(UsernameVoteChoice.TowardsIdentity(request.identity))
                 }
 
                 BroadcastUsernameVotesOperation(walletApplication).create(
@@ -666,7 +666,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 workId,
                 listOf(username),
                 listOf(username),
-                listOf(ResourceVoteChoice.lock()),
+                listOf(UsernameVoteChoice.Lock),
                 masternodes.value.map { it.votingPrivateKey },
                 isQuickVoting = false
             ).enqueue()

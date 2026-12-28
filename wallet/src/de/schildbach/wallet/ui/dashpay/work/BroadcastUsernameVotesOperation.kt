@@ -25,11 +25,10 @@ import androidx.lifecycle.switchMap
 import androidx.work.*
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.livedata.Resource
-import de.schildbach.wallet.security.SecurityGuard
+import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
 import de.schildbach.wallet.service.work.BaseWorker
 import org.bitcoinj.core.ECKey
 import org.dash.wallet.common.services.analytics.AnalyticsService
-import org.dashj.platform.dpp.voting.ResourceVoteChoice
 import org.slf4j.LoggerFactory
 
 class BroadcastUsernameVotesOperation(val application: Application) {
@@ -127,18 +126,16 @@ class BroadcastUsernameVotesOperation(val application: Application) {
         workId: String,
         usernames: List<String>,
         normalizedLabels: List<String>,
-        voteChoices: List<ResourceVoteChoice>,
+        voteChoices: List<UsernameVoteChoice>,
         masternodeKeys: List<ByteArray>,
         isQuickVoting: Boolean
     ): WorkContinuation {
-        val password = SecurityGuard.getInstance().retrievePassword()
         val verifyIdentityWorker = OneTimeWorkRequestBuilder<BroadcastUsernameVotesWorker>()
             .setInputData(
                 workDataOf(
-                    BroadcastUsernameVotesWorker.KEY_PASSWORD to password,
                     BroadcastUsernameVotesWorker.KEY_NORMALIZED_LABELS to normalizedLabels.toTypedArray(),
                     BroadcastUsernameVotesWorker.KEY_LABELS to usernames.toTypedArray(),
-                    BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES to voteChoices.map { it.toString() }.toTypedArray(),
+                    BroadcastUsernameVotesWorker.KEY_VOTE_CHOICES to voteChoices.map { it.encode() }.toTypedArray(),
                     BroadcastUsernameVotesWorker.KEY_MASTERNODE_KEYS to masternodeKeys.map {
                         ECKey.fromPrivate(it).getPrivateKeyAsWiF(Constants.NETWORK_PARAMETERS)
                     }.toTypedArray(),

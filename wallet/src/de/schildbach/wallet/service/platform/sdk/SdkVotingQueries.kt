@@ -24,6 +24,7 @@ import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import org.dashfoundation.dashsdk.voting.ContestedIndexValue
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
 import java.util.Optional
@@ -630,12 +631,21 @@ class SdkVotingQueries internal constructor(
          * safe even for un-validated input).
          */
         internal fun indexValuesJson(normalizedLabel: String): String {
-            // The pinned FFI treats an unescaped 0x prefix as binary, even for DPNS labels.
-            val text = if (normalizedLabel.startsWith("0x") || normalizedLabel.startsWith("\\")) {
-                "\\$normalizedLabel"
-            } else normalizedLabel
+            val text = contestedIndexText(normalizedLabel)
             val escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
             return "[\"dash\",\"$escaped\"]"
         }
     }
 }
+
+/**
+ * A text index value as the SDK's contested-resource calls take it, for reading a poll and for
+ * voting on it alike. The FFI reads a value that starts with `0x` as hex bytes, and one that
+ * starts with a backslash as text with that backslash removed. So a label that itself starts
+ * with `0x` (the name "oxford" normalizes to `0xf0rd`) or with a backslash gets one backslash in
+ * front. Without it the call would address another poll, or fail as invalid hex.
+ *
+ * The rule is the SDK's ([ContestedIndexValue.text]); the wallet keeps no copy of it, so reads
+ * and votes cannot drift from the format the SDK's own calls expect.
+ */
+internal fun contestedIndexText(value: String): String = ContestedIndexValue.text(value)

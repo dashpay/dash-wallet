@@ -29,19 +29,17 @@ import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.database.entity.UsernameVote
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
 import de.schildbach.wallet.service.platform.PlatformSyncService
+import de.schildbach.wallet.service.platform.sdk.CastVoteResult
+import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
+import de.schildbach.wallet.service.platform.sdk.isSubmissionOutcomeUnconfirmed
 import de.schildbach.wallet.service.work.BaseWorker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.core.DumpedPrivateKey
-import org.bitcoinj.crypto.KeyCrypterException
-import org.bouncycastle.crypto.params.KeyParameter
-import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
-import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.dpp.voting.ContestedDocumentResourceVotePoll
-import org.dashj.platform.dpp.voting.ResourceVote
-import org.dashj.platform.dpp.voting.ResourceVoteChoice
-import org.dashj.platform.dpp.voting.TowardsIdentity
-import org.dashj.platform.dpp.voting.Vote
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.slf4j.LoggerFactory
 
 @HiltWorker
@@ -51,24 +49,36 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
     private val analytics: AnalyticsService,
     private val platformBroadcastService: PlatformBroadcastService,
     private val platformSyncService: PlatformSyncService,
-    private val walletDataProvider: WalletData,
     private val usernameRequestDao: UsernameRequestDao,
     private val usernameVoteDao: UsernameVoteDao
 ) : BaseWorker(context, parameters) {
     companion object {
         private val log = LoggerFactory.getLogger(BroadcastUsernameVotesWorker::class.java)
 
-        const val KEY_PASSWORD = "BroadcastUsernameVotesWorker.PASSWORD"
         const val KEY_NORMALIZED_LABELS = "BroadcastUsernameVotesWorker.NORMALIZED_LABELS"
         const val KEY_LABELS = "BroadcastUsernameVotesWorker.LABELS"
         const val KEY_VOTE_CHOICES = "BroadcastUsernameVotesWorker.VOTE_CHOICES"
         const val KEY_MASTERNODE_KEYS = "BroadcastUsernameVotesWorker.MASTERNODE_KEYS"
         const val KEY_QUICK_VOTING = "BroadcastUsernameVotesWorker.QUICK_VOTING"
+
+        /**
+         * Lets one batch of votes run at a time in this process, from its first cast to its
+         * last row in `username_votes`.
+         *
+         * Every submission is a work of its own (a new id each time), so two batches that
+         * name the same poll can be running together. A batch writes its rows after its last
+         * cast, and for an already-cast vote it reads the table before it writes. Interleaved
+         * with another batch that would
+         * - record a choice Platform has since replaced as the newest one, and
+         * - write the same vote twice, once from each batch, which spends one of the five
+         *   votes the list counts.
+         *
+         * Only this worker casts votes and writes these rows.
+         */
+        private val oneBatchAtATime = Mutex()
     }
 
     override suspend fun doWorkWithBaseProgress(): Result {
-        val password = inputData.getString(KEY_PASSWORD)
-                ?: return Result.failure(workDataOf(KEY_ERROR_MESSAGE to "missing KEY_PASSWORD parameter"))
         val normalizedLabels = inputData.getStringArray(KEY_NORMALIZED_LABELS)
                 ?: return Result.failure(workDataOf(KEY_ERROR_MESSAGE to "missing KEY_USERNAMES parameter"))
         val labels = inputData.getStringArray(KEY_LABELS)
@@ -79,51 +89,33 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             ?: return Result.failure(workDataOf(KEY_ERROR_MESSAGE to "missing KEY_MASTERNODE_KEYS parameter"))
         val isQuickVoting = inputData.getBoolean(KEY_QUICK_VOTING, false)
 
-        // TODO: add decryption later?
-        val encryptionKey: KeyParameter
-        try {
-            encryptionKey = walletDataProvider.wallet!!.keyCrypter!!.deriveKey(password)
-        } catch (ex: KeyCrypterException) {
-            analytics.logError(ex, "Broadcast Username Vote: failed to derive encryption key")
-            val msg = formatExceptionMessage("derive encryption key", ex)
-            return Result.failure(workDataOf(KEY_ERROR_MESSAGE to msg))
+        return oneBatchAtATime.withLock {
+            castAndRecord(normalizedLabels, labels, voteChoices, masternodeKeys, isQuickVoting)
         }
+    }
 
+    /** Casts the batch and writes its rows. Called by one batch at a time: see [oneBatchAtATime]. */
+    private suspend fun castAndRecord(
+        normalizedLabels: Array<String>,
+        labels: Array<String>,
+        voteChoices: Array<String>,
+        masternodeKeys: Array<String>,
+        isQuickVoting: Boolean
+    ): Result {
         return try {
             val labelMap = hashMapOf<String, String>()
             normalizedLabels.forEachIndexed { i, normalizedLabel ->  labelMap[normalizedLabel] = labels[i] }
             log.info("executing BroadcastUsernameVotesWorker({}, {})", normalizedLabels, voteChoices)
             log.info("voting BroadcastUsernameVotesWorker({}, {})", normalizedLabels, voteChoices)
 
-            // comment this out for now
+            // The voting key signs each vote inside the SDK; the wallet's own keys are not
+            // involved, so this work carries no wallet password.
             val votingResults = platformBroadcastService.broadcastUsernameVotes(
                 normalizedLabels.toList(),
-                voteChoices.map { ResourceVoteChoice.from(it) },
-                masternodeKeys.map { DumpedPrivateKey.fromBase58(Constants.NETWORK_PARAMETERS, it).key.privKeyBytes },
-                encryptionKey
+                voteChoices.map { UsernameVoteChoice.decode(it) },
+                masternodeKeys.map { DumpedPrivateKey.fromBase58(Constants.NETWORK_PARAMETERS, it).key.privKeyBytes }
             )
             log.info("voted BroadcastUsernameVotesWorker({}, {})", normalizedLabels, voteChoices)
-            // mock the voting results
-//            val votingResults = arrayListOf<Triple<ResourceVoteChoice, Vote?, Exception?>>()
-//            usernames.forEachIndexed { i, username ->
-//                votingResults.add(
-//                    Triple(
-//                        ResourceVoteChoice.from(voteChoices[i]),
-//                        Vote(
-//                            ResourceVote(
-//                                ResourceVoteChoice.from(voteChoices[i]),
-//                                ContestedDocumentResourceVotePoll(
-//                                    SystemIds.dpnsDataContractId,
-//                                    "domain",
-//                                    "parentDomainAndLabel",
-//                                    listOf("dash", username)
-//                                )
-//                            )
-//                        ),
-//                        null
-//                    )
-//                )
-//            }
             // this will update the DB and trigger observers
             // this is taking too long...
             //platformSyncService.updateUsernameRequestsWithVotes()
@@ -135,37 +127,24 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
             // Now that an empty broadcast or a terminal error returns Result.failure,
             // firing it here would tell Firebase "success" for a vote the user was shown
             // an error for. Both events are emitted below, beside the Result they match.
-            // Results without a Vote still need their submitted name and position.
+            // Failed votes still need their submitted name and position.
             val arrayOfnames = normalizedLabels.copyOf()
-            val votes = hashMapOf<String, UsernameVote>()
-            votingResults.forEach {
-                when (val votePoll = it.second?.resourceVote?.votePoll as? ContestedDocumentResourceVotePoll) {
-                    is ContestedDocumentResourceVotePoll -> {
-                        val normalizedLabel = votePoll.indexValues[1]
-                        val identity = when (it.first) {
-                            is TowardsIdentity -> {
-                                (it.first as TowardsIdentity).identifier
-                            }
-                            else -> null
-                        }
-                        votes[normalizedLabel] = UsernameVote(normalizedLabel, identity.toString(), it.first)
-                    }
-                }
-            }
-            votes.forEach { (_, usernameVote) ->
-                updateUsernameVotes(usernameVote)
-            }
             // A broadcast error is not automatically a lost vote: "vote is already
             // present" means this masternode ALREADY voted this poll, so the end state
             // the user asked for is already true. Only terminal verdicts count against
-            // the broadcast. See [classifyVoteFailure].
+            // the broadcast. See [voteFailureVerdict].
             val verdicts = votingResults.map { result ->
-                result.third?.let { classifyVoteFailure(voteFailureText(it)) }
+                result.error?.let { voteFailureVerdict(it) }
             }
+            // One row per name and vote. The rows that need no look at the table go first,
+            // so a failure to read it cannot lose them.
+            newVotesToRecord(votingResults, verdicts).forEach { updateUsernameVotes(it) }
+            alreadyCastVotesToRecord(votingResults, verdicts) { usernameVoteDao.getVotes(it).lastOrNull() }
+                .forEach { updateUsernameVotes(it) }
             val errorCount = verdicts.count { it?.isTerminal == true }
-            val successCount = votingResults.count { it.second != null && it.third == null }
+            val successCount = votingResults.count { it.accepted }
             val terminalError = votingResults.withIndex()
-                .firstOrNull { verdicts[it.index]?.isTerminal == true }?.value?.third
+                .firstOrNull { verdicts[it.index]?.isTerminal == true }?.value?.error
             val alreadyCastCount = verdicts.count { it == VoteFailureVerdict.ALREADY_CAST }
             if (alreadyCastCount != 0) {
                 log.info(
@@ -175,11 +154,10 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
                 )
             }
             // `broadcastUsernameVotes` returns one entry per (masternode x name) it
-            // actually attempted, so it hands back an EMPTY list for a non-empty
-            // submission whenever no proTxHash matched the voting key, or its
-            // per-masternode catch swallowed an identity fetch before any entry was
-            // added. Nothing was broadcast and nothing was confirmed already cast, so
-            // that is a failure — not a silent success.
+            // attempted, so it hands back an EMPTY list for a non-empty submission
+            // whenever no proTxHash matched the voting key. Nothing was broadcast and
+            // nothing was confirmed already cast, so that is a failure — not a silent
+            // success.
             //
             // It only became user-visible with the label fix above: KEY_VOTE_CHOICES
             // used to be derived from votingResults and so came out empty, and
@@ -247,6 +225,8 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
                     )
                 )
             }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             analytics.logEvent(AnalyticsConstants.UsernameVoting.VOTE_ERROR, mapOf())
             analytics.logError(ex, "Username Voting: failed to broadcast votes")
@@ -275,35 +255,18 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
      * is an expected reconcile, not an error worth a stack trace.
      */
     private fun logVoteFailures(
-        votingResults: List<Triple<ResourceVoteChoice, Vote?, Exception?>>,
+        votingResults: List<CastVoteResult>,
         verdicts: List<VoteFailureVerdict?>
     ) {
         votingResults.forEachIndexed { i, result ->
-            result.third?.let { e ->
+            result.error?.let { e ->
                 if (verdicts[i] == VoteFailureVerdict.ALREADY_CAST) {
-                    log.info("vote already cast, nothing to do: {}: {}", result.first, e.message)
+                    log.info("vote already cast, nothing to send: {}: {}", result.choice, e.message)
                 } else {
-                    log.error("error with vote: {}", result.first, e)
+                    log.error("error with vote: {}", result.choice, e)
                 }
             }
         }
-    }
-
-    private suspend fun updateUsernameVotes(
-        normalizedLabel: String,
-        identity: Identifier?,
-        keyCount: Int,
-        voteType: ResourceVoteChoice
-    ) {
-        // usernameRequestDao.removeApproval(request.username)
-        // usernameRequestDao.update(request.copy(votes = request.votes + keyCount, isApproved = true))
-        usernameVoteDao.insert(
-            UsernameVote(
-                normalizedLabel,
-                identity?.toString() ?: "",
-                voteType
-            )
-        )
     }
 
     private suspend fun updateUsernameVotes(
@@ -314,6 +277,90 @@ class BroadcastUsernameVotesWorker @AssistedInject constructor(
         usernameVoteDao.insert(vote)
     }
 }
+
+/**
+ * The local record of one accepted vote.
+ *
+ * `identity` is the contender voted for. For an abstain or a lock, which name no contender, it is
+ * the text "null": that is what the rows written before this type existed hold, and readers of
+ * the table see one value for it.
+ *
+ * Pure — host-testable.
+ */
+internal fun usernameVoteOf(result: CastVoteResult): UsernameVote = when (val choice = result.choice) {
+    is UsernameVoteChoice.TowardsIdentity -> UsernameVote(result.normalizedLabel, choice.identityId, UsernameVote.APPROVE)
+    UsernameVoteChoice.Abstain -> UsernameVote(result.normalizedLabel, NO_CONTENDER, UsernameVote.ABSTAIN)
+    UsernameVoteChoice.Lock -> UsernameVote(result.normalizedLabel, NO_CONTENDER, UsernameVote.LOCK)
+}
+
+/** What [UsernameVote.identity] holds for a vote that names no contender; see [usernameVoteOf]. */
+internal const val NO_CONTENDER = "null"
+
+/**
+ * The local records owed for names whose vote was new to every masternode that answered: at least
+ * one masternode accepted it and none reported it as already cast. One per name.
+ *
+ * A name with an accepted vote AND an already-cast one is not new: some masternode held that
+ * choice before this batch, so the vote may have its row already. [alreadyCastVotesToRecord]
+ * decides for it.
+ *
+ * @param verdicts the verdict of each entry of [results], by position; null for an accepted vote.
+ */
+internal fun newVotesToRecord(
+    results: List<CastVoteResult>,
+    verdicts: List<VoteFailureVerdict?>
+): List<UsernameVote> {
+    val alreadyCastLabels = alreadyCastLabels(results, verdicts)
+    val owed = linkedMapOf<String, UsernameVote>()
+    results.filter { it.accepted && it.normalizedLabel !in alreadyCastLabels }
+        .forEach { owed[it.normalizedLabel] = usernameVoteOf(it) }
+    return owed.values.toList()
+}
+
+/**
+ * The local records owed for names with a vote Platform reports as already cast, one per name at
+ * most.
+ *
+ * Platform answers "already present" only when the masternode's current vote on the poll is the
+ * choice just submitted. So the vote stands on Platform, and the table must say so: a vote that
+ * landed while its result came back unconfirmed, or in a batch that was cancelled before its
+ * rows were written, is first seen here, on the retry. Without the row the name shows as not
+ * voted on and one of the masternode's five votes goes uncounted.
+ *
+ * No record is owed for a name whose latest record ([latestRecorded]) already holds the same
+ * choice: the vote was recorded when it was first cast, and a second row would count it twice.
+ * That holds when another masternode accepted the vote in this batch too. A vote one masternode
+ * took and another failed has its row from that run; on the retry the first answers "already
+ * present" and the second accepts, and it is still the one vote.
+ *
+ * @param verdicts the verdict of each entry of [results], by position; null for an accepted vote.
+ * @param latestRecorded the newest `username_votes` row of a normalized label, or null.
+ */
+internal suspend fun alreadyCastVotesToRecord(
+    results: List<CastVoteResult>,
+    verdicts: List<VoteFailureVerdict?>,
+    latestRecorded: suspend (normalizedLabel: String) -> UsernameVote?
+): List<UsernameVote> {
+    val owed = linkedMapOf<String, UsernameVote>()
+    val decided = hashSetOf<String>()
+    results.forEachIndexed { i, result ->
+        val label = result.normalizedLabel
+        if (verdicts[i] != VoteFailureVerdict.ALREADY_CAST || !decided.add(label)) {
+            return@forEachIndexed
+        }
+        val vote = usernameVoteOf(result)
+        val latest = latestRecorded(label)
+        if (latest == null || latest.type != vote.type || latest.identity != vote.identity) {
+            owed[label] = vote
+        }
+    }
+    return owed.values.toList()
+}
+
+/** The names with at least one vote Platform reports as already cast. */
+private fun alreadyCastLabels(results: List<CastVoteResult>, verdicts: List<VoteFailureVerdict?>): Set<String> =
+    results.indices.filter { verdicts[it] == VoteFailureVerdict.ALREADY_CAST }
+        .map { results[it].normalizedLabel }.toSet()
 
 /**
  * Display labels for [names], positionally aligned with them.
@@ -337,11 +384,11 @@ internal fun labelsFor(names: Array<String>, labelMap: Map<String, String>): Arr
 /**
  * Literal fragments of the Drive/DAPI vote errors [classifyVoteFailure] keys on.
  *
- * These are matched against message TEXT because that is all the engine gives us — the
- * failure arrives as a plain `java.lang.Exception` with no code to switch on. The full
- * observed messages are pinned in `VoteFailureClassificationTest`, so an SDK reword
- * fails that test loudly rather than silently reclassifying an already-cast vote as
- * fatal (or, worse, a spent vote budget as success).
+ * These are matched against message TEXT only for a failure that carries no consensus
+ * error to switch on ([voteFailureVerdict] reads that first). The full observed messages
+ * are pinned in `VoteFailureClassificationTest`, so an SDK reword fails that test loudly
+ * rather than silently reclassifying an already-cast vote as fatal (or, worse, a spent
+ * vote budget as success).
  */
 internal const val ALREADY_CAST_MARKER = "vote is already present"
 internal const val VOTE_LIMIT_MARKER = "can only vote"
@@ -355,7 +402,8 @@ internal enum class VoteFailureVerdict(val isTerminal: Boolean) {
      * ContestedDocumentResourceVotePoll(...)".
      *
      * This masternode has already voted this poll: the end state the user asked for is
-     * ALREADY TRUE. Reconciles as success — not an error.
+     * ALREADY TRUE. Reconciles as success — not an error. The vote is recorded locally if
+     * it is not yet: see [alreadyCastVotesToRecord].
      */
     ALREADY_CAST(isTerminal = false),
 
@@ -368,8 +416,71 @@ internal enum class VoteFailureVerdict(val isTerminal: Boolean) {
      */
     VOTE_LIMIT_REACHED(isTerminal = true),
 
+    /**
+     * The SDK reports that the vote may have been executed and that it could not confirm the
+     * result. Its message is a diagnostic and proves nothing, so neither "already cast" nor
+     * "limit reached" is read from it: see [voteFailureVerdict]. Reported as a failure. Casting
+     * the same vote again is safe: if it did land, Platform answers "already present".
+     */
+    OUTCOME_UNCONFIRMED(isTerminal = true),
+
     /** Anything else — treat as a real failure. */
     FAILED(isTerminal = true)
+}
+
+/**
+ * Verdict for one failed vote.
+ *
+ * What the error IS is read before what it says, in this order:
+ * 1. A typed "result unconfirmed" outcome ([isSubmissionOutcomeUnconfirmed]). It carries whatever
+ *    a node or the SDK said along the way, and a diagnostic that happens to contain "vote is
+ *    already present" must not turn an unproven vote into a success.
+ * 2. The consensus error Platform rejected the vote with, when the SDK reports one
+ *    ([consensusCodeOf]): its code decides ([classifyVoteRejection]) and the wording is not read.
+ * 3. The message ([classifyVoteFailure]), only for a failure that carries no consensus error.
+ */
+internal fun voteFailureVerdict(error: Throwable): VoteFailureVerdict {
+    if (isSubmissionOutcomeUnconfirmed(error)) {
+        return VoteFailureVerdict.OUTCOME_UNCONFIRMED
+    }
+    val consensusCode = consensusCodeOf(error)
+    return if (consensusCode != null) {
+        classifyVoteRejection(consensusCode)
+    } else {
+        classifyVoteFailure(voteFailureText(error))
+    }
+}
+
+/**
+ * rs-dpp's codes for the two vote rejections the worker tells apart
+ * (`packages/rs-dpp/src/errors/consensus/codes.rs`): `MasternodeVotedTooManyTimesError` and
+ * `MasternodeVoteAlreadyPresentError`.
+ */
+internal const val CONSENSUS_VOTED_TOO_MANY_TIMES = 40303
+internal const val CONSENSUS_VOTE_ALREADY_PRESENT = 40304
+
+/**
+ * Verdict for a vote Platform rejected with consensus error [consensusCode]. Any rejection other
+ * than the two known ones is a failure, whatever its message says.
+ */
+internal fun classifyVoteRejection(consensusCode: Int): VoteFailureVerdict = when (consensusCode) {
+    CONSENSUS_VOTE_ALREADY_PRESENT -> VoteFailureVerdict.ALREADY_CAST
+    CONSENSUS_VOTED_TOO_MANY_TIMES -> VoteFailureVerdict.VOTE_LIMIT_REACHED
+    else -> VoteFailureVerdict.FAILED
+}
+
+/**
+ * The code of the consensus error behind [error], from the first SDK error in its cause chain
+ * that reports one; null when none does. Cycle-safe.
+ */
+internal fun consensusCodeOf(error: Throwable): Int? {
+    val seen = mutableSetOf<Throwable>()
+    var current: Throwable? = error
+    while (current != null && seen.add(current)) {
+        (current as? DashSdkError)?.consensusError?.let { return it.code }
+        current = current.cause
+    }
+    return null
 }
 
 /**
