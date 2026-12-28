@@ -39,6 +39,7 @@ import de.schildbach.wallet.ui.more.tools.ConfirmTopUpDialogFragment
 import de.schildbach.wallet.ui.more.tools.ConfirmTopupDialogViewModel
 import de.schildbach.wallet.ui.verify.VerifySeedActivity
 import de.schildbach.wallet_test.R
+import io.mockk.clearAllMocks
 import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -321,6 +322,9 @@ class SendCoinsSessionLockTest {
     private lateinit var activity: HostActivity
     private lateinit var screen: SendCoinsFragment
 
+    /** Every activity a test builds, for [tearDown] to destroy. */
+    private val hosts = mutableListOf<ActivityController<HostActivity>>()
+
     /**
      * A contact send ([quickScan] false) or a quick scan: both keep unlocked and hide the balance.
      * Without [keepUnlocked], a payment link; [attachLate] as when its request is still parsed
@@ -370,6 +374,7 @@ class SendCoinsSessionLockTest {
                 .putExtra(LockScreenActivity.INTENT_EXTRA_KEEP_UNLOCKED, keepUnlocked)
                 .putExtra(LockScreenActivity.INTENT_EXTRA_NO_BLOCKCHAIN_SERVICE, true)
         )
+        hosts += controller
         val activity = controller.get()
         markHiltInjected(activity)
         activity.walletApplication = mockk(relaxed = true) {
@@ -525,12 +530,32 @@ class SendCoinsSessionLockTest {
     private fun assertSubmitted(count: Int) =
         verify(exactly = count) { sendViewModel.submitPayment(any(), any(), any(), any()) }
 
+    /**
+     * Lets go of every activity a test built. One that stays reachable keeps its themes until the
+     * test JVM ends, about 20 MB a test under Robolectric: the 80 tests here left 1.7 GB behind.
+     */
     @After
     fun tearDown() {
-        if (::controller.isInitialized) {
-            controller.pause().stop().destroy()
-        }
+        // The other windows too, whatever state a test left them in.
+        hosts.forEach { it.close() }
+        // A destroyed window's recomposer leaves Compose's global snapshot observers only once it has run.
+        idle()
+        forgetComposeAnimationScales()
+        // A mock keeps the arguments of the calls it recorded, and MockK keeps the mock.
+        clearAllMocks()
         ReflectionHelpers.setStaticField(WalletApplication::class.java, "instance", null)
+    }
+
+    /**
+     * Compose keeps an animation scale for each application in a static map. Robolectric makes an
+     * application for every test, and each holds the last activity attached to it.
+     */
+    private fun forgetComposeAnimationScales() {
+        val scales = ReflectionHelpers.getStaticField<MutableMap<Context, *>>(
+            Class.forName("androidx.compose.ui.platform.WindowRecomposer_androidKt"),
+            "animationScale"
+        )
+        synchronized(scales) { scales.clear() }
     }
 
     @Test
