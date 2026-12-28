@@ -356,11 +356,11 @@ internal class DashSdkDashPayKeyProvisionSource(
  * ## Trigger, idempotency and cost
  *
  * Driven lazily from [SdkDashPayWrites]'s contact-request preflight — the one
- * write that needs the key — and therefore only when
- * `USE_KOTLIN_SDK_DASHPAY_WRITES` is on, the wallet is bound and the identity
- * is managed. It is FIRE-AND-FORGET: the triggering contact request is NOT
- * blocked; it takes the unchanged dashj fallback while the transition lands,
- * and the NEXT contact request routes through the SDK.
+ * write that needs the key — and therefore only when the wallet is bound and
+ * the identity is managed. It is FIRE-AND-FORGET: the triggering contact
+ * request does not wait for it and is NOT sent (there is no dashj path to
+ * take meanwhile); a request made once the transition has landed goes
+ * through.
  *
  * Idempotency is guaranteed by the DETECTION itself, not by a flag: a
  * successful update makes the SDK persist the pair's `public_keys` rows

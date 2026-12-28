@@ -39,7 +39,8 @@ import javax.inject.Singleton
  *   (database rows, keychains, listeners) instead.
  * - [NotBroadcast] — the SDK path DEFINITIVELY did not submit anything
  *   (flag off, preflight failure, or a pre-broadcast validation error).
- *   Falling back to the unchanged dashj path is safe.
+ *   Sending again is safe, and so is falling back to the dashj path for a
+ *   write that still has one.
  * - [Ambiguous] — the SDK attempt failed in a way that cannot be proven
  *   pre-broadcast (network error, timeout, internal error, …: the
  *   transition MAY have been submitted). The caller must surface this as an
@@ -299,9 +300,10 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // fail here as a Generic "Invalid identity data: Identity has no
     // enabled ECDSA_SECP256K1 encryption key" (observed live: the first
     // contact request from a shielded-created identity). Nothing was
-    // broadcast → the dashj fallback is safe AND sufficient: the legacy
-    // path derives DIP-15 encryption keys from the wallet seed, not from
-    // identity keys. Message-matched until the SDK exposes a typed error.
+    // broadcast, so the request is "not sent"; it has no dashj path, and
+    // goes through once the key is provisioned (see
+    // SdkDashPayWrites.dashPayEncryptionKeyPreflight). Message-matched
+    // until the SDK exposes a typed error.
     t.message?.contains("Invalid identity data") == true ->
         // MO-973: the label used to stop at "identity-key validation failure",
         // which is the CONTACT-REQUEST reading of this message (see above) —
@@ -319,7 +321,8 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // `put_to_platform`), strictly BEFORE `transition.broadcast` — the signer
     // error propagates out before the broadcast line is reached, and no
     // post-broadcast step invokes the identity-key signer. Nothing was
-    // submitted → safe dashj fallback (app-side keys, no Keystore gate).
+    // submitted → NotBroadcast: safe to send again, and for a write that
+    // still has one, safe to take the dashj fallback.
     //
     // MO-972 taught us there are TWO gates behind this, and Android reports
     // both with the same `UserNotAuthenticatedException("User not
@@ -708,9 +711,15 @@ internal class DashSdkDashPayWriteSource(
 
 /**
  * Phase 3e facade: routes the wallet's DashPay WRITES — send contact
- * request and create/update profile — to the Dash Platform Kotlin SDK
- * behind the runtime flag [DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES]
- * (default OFF).
+ * request and create/update profile — to the Dash Platform Kotlin SDK.
+ *
+ * The two writes differ in what stands behind them:
+ * - [sendContactRequest] is made through the SDK ONLY. It consults no flag
+ *   and has no dashj path: [SdkWriteResult.NotBroadcast] means the request
+ *   was not sent, and the call site reports that.
+ * - [createOrUpdateProfile] is still behind the runtime flag
+ *   [DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES] with a dashj fallback at
+ *   its call site.
  *
  * ## Key-derivation parity (the Phase 3e Task A gate)
  *
@@ -731,29 +740,28 @@ internal class DashSdkDashPayWriteSource(
  *
  * Every write returns an [SdkWriteResult]:
  * - [SdkWriteResult.NotBroadcast] whenever the SDK path was not or could
- *   not have been used — flag off, SDK bootstrap failure, app wallet not
- *   bound ([DashSdkService.bindAppWallet] has not run), our identity not
- *   managed by the SDK wallet, unsupported inputs, or a provably
- *   pre-broadcast validation error. The call site then runs its existing
- *   dashj path unchanged.
+ *   not have been used — flag off (profile write only), SDK bootstrap
+ *   failure, app wallet not bound ([DashSdkService.bindAppWallet] has not
+ *   run), our identity not managed by the SDK wallet, unsupported inputs,
+ *   or a provably pre-broadcast validation error. Nothing was submitted.
+ *   The profile call site then runs its dashj path; the contact-request
+ *   call site reports that the request was not sent.
  * - [SdkWriteResult.Broadcast] on confirmed broadcast — the call site
- *   skips the dashj broadcast and reconciles its local state from
- *   Platform.
+ *   reconciles its local state from Platform.
  * - [SdkWriteResult.Ambiguous] when the failed attempt cannot be proven
- *   pre-broadcast ([classifyBroadcastFailure]) — the call site must throw,
- *   like a dashj broadcast failure, and never auto-retry via dashj.
+ *   pre-broadcast ([classifyBroadcastFailure]) — the call site must throw
+ *   and never send again in the same call.
  *
- * Flag off (the default) leaves the dashj path byte-for-byte intact apart
- * from one local DataStore flag read per write; the flag is re-read every
- * call.
+ * For the profile write, flag off leaves the dashj path byte-for-byte
+ * intact apart from one local DataStore flag read per write; the flag is
+ * re-read every call.
  *
  * ## Preconditions (established by the Phase 3f binder)
  *
  * The preflight requires the app wallet bound to the SDK AND our identity
  * managed by it — both are wired by [SdkWalletBinder] (platform-sync start
- * + the broadcast call sites), which is itself gated on the same flags. If
- * the binder has not completed yet (or failed), every write short-circuits
- * to [SdkWriteResult.NotBroadcast] and dashj behavior is unchanged.
+ * + the broadcast call sites). If the binder has not completed yet (or
+ * failed), every write short-circuits to [SdkWriteResult.NotBroadcast].
  *
  * ## Known gaps (deliberate, documented for Phase 3f)
  *
@@ -765,11 +773,11 @@ internal class DashSdkDashPayWriteSource(
  *   fails the profile stays on dashj ([SdkWriteResult.NotBroadcast]), which
  *   carries the precomputed digest.
  * - Contact requests embed a DIP-15 friendship xpub + accountReference
- *   chosen by the SENDING stack. dashj reads both back from the broadcast
- *   document, but dashj's DIP-15 derivation matching the SDK's has NOT
- *   been verified the way DIP-13 has — until it is, enabling this flag on
- *   a wallet whose L1 is still dashj risks watching the wrong friendship
- *   addresses. Verify before flipping the flag in production.
+ *   chosen by the SDK. dashj reads both back from the stored request when
+ *   the contact sync adds its receiving keychain, but dashj's DIP-15
+ *   derivation matching the SDK's has NOT been verified the way DIP-13
+ *   has: a wallet whose L1 is still dashj may not watch the friendship
+ *   addresses an SDK-sent request names.
  *
  * Routed call sites:
  * - [de.schildbach.wallet.service.platform.PlatformDocumentBroadcastService.sendContactRequest]
@@ -794,8 +802,8 @@ internal class DashSdkDashPayWriteSource(
  * - its extra Rust-side bookkeeping (external-account registration for the
  *   new friendship) would duplicate — and could diverge from — the app's
  *   dashj DIP-15 keychains (`PlatformSyncService.checkAndAddReceivedRequest`
- *   for the incoming half, `finalizeSentContactRequest` for the reciprocal
- *   half);
+ *   for the incoming half, the contact sync's key-chain repair for the
+ *   reciprocal half);
  * - the Platform document it broadcasts is the same reciprocal
  *   `contactRequest` that [sendContactRequest] sends.
  * Direction-dependent bookkeeping (the sending-to-requester DIP-15 keychain
@@ -826,10 +834,11 @@ class SdkDashPayWrites internal constructor(
     )
 
     /**
-     * SDK-path replacement for the broadcast step of
-     * `PlatformBroadcastService.sendContactRequest` (dashj:
-     * `platform.contactRequests.create`). [ownUserId] / [toUserId] are
-     * base58 identity ids; the caller has already authenticated the user.
+     * The broadcast step of `PlatformBroadcastService.sendContactRequest`,
+     * through the SDK only: no flag is consulted and there is no dashj
+     * path behind [SdkWriteResult.NotBroadcast]. [ownUserId] / [toUserId]
+     * are base58 identity ids; the caller has already authenticated the
+     * user.
      *
      * This is the one write whose FFI demands an enabled ECDSA_SECP256K1
      * ENCRYPTION key on the SENDING identity (the DIP-15 ECDH root), so it
@@ -843,6 +852,7 @@ class SdkDashPayWrites internal constructor(
             ownUserId,
             "sendContactRequest",
             feeStep = IdentityFeeStep.CONTACT_REQUEST,
+            consultFlag = false,
             extraPreflight = { walletId, ownId -> dashPayEncryptionKeyPreflight(walletId, ownId) }
         ) { walletId, ownId ->
             source.sendContactRequest(walletId, ownId, recipient)
@@ -853,8 +863,8 @@ class SdkDashPayWrites internal constructor(
      * Contact-request-only preflight: does the SENDING identity have the
      * DIP-15 ECDH root (an enabled ECDSA_SECP256K1 ENCRYPTION key)?
      *
-     * Returns null to proceed, or a [SdkWriteResult.NotBroadcast] reason that
-     * short-circuits this write to the unchanged dashj fallback.
+     * Returns null to proceed, or a [SdkWriteResult.NotBroadcast] reason:
+     * the request is not sent.
      *
      * Identities registered before the six-key registration change carry only
      * keyIds 0..3, so the FFI would raise "Invalid identity data: Identity has
@@ -863,15 +873,15 @@ class SdkDashPayWrites internal constructor(
      * [classifyBroadcastFailure]. Rather than take that same failure forever,
      * we detect it up front (a local SDK Room read of the identity's key rows)
      * and kick off the one-time [SdkDashPayKeyProvisioning] retrofit in the
-     * BACKGROUND. This request is not blocked and not made slower by the
-     * on-chain `IdentityUpdate`: it falls back to dashj exactly as it does
-     * today, and the NEXT contact request routes through the SDK.
+     * BACKGROUND. This request does not wait for the on-chain
+     * `IdentityUpdate`: it is not sent, and a request made once the key has
+     * landed goes through.
      *
      * Placement rationale: this is the only DashPay write that needs the key
      * (profile writes do not), and by sitting behind [runWrite]'s existing
-     * gates the retrofit can only ever spend credits on a wallet that has
-     * `USE_KOTLIN_SDK_DASHPAY_WRITES` enabled, is bound to the SDK, has a
-     * managed identity, and is actually trying to add a contact.
+     * gates the retrofit can only ever spend credits on a wallet that is
+     * bound to the SDK, has a managed identity, and is actually trying to
+     * add a contact.
      *
      * Fail-open: any detection failure — and [DashPayKeyState.UNKNOWN], which
      * includes every identity whose key layout is not the canonical 0..3 set —
@@ -933,15 +943,16 @@ class SdkDashPayWrites internal constructor(
     }
 
     /**
-     * Shared orchestration: flag check → preflight (wallet bound, identity
-     * managed; every failure here is definitively pre-broadcast) → the one
-     * native broadcast attempt, classified by [classifyBroadcastFailure].
+     * Shared orchestration: flag check (skipped when [consultFlag] is
+     * false, for a write the SDK alone makes) → preflight (wallet bound,
+     * identity managed; every failure here is definitively pre-broadcast) →
+     * the one native broadcast attempt, classified by
+     * [classifyBroadcastFailure].
      *
      * [extraPreflight] is an optional per-operation gate that runs LAST in the
      * preflight (so it can rely on the bound wallet id and the managed
      * identity). Returning a non-null reason short-circuits to
-     * [SdkWriteResult.NotBroadcast] — i.e. the unchanged dashj path — without
-     * submitting anything.
+     * [SdkWriteResult.NotBroadcast] without submitting anything.
      *
      * [feeStep] names the write for the log-only [IdentityFeeLedger]: one
      * bounded best-effort balance read right before the broadcast and one
@@ -952,10 +963,11 @@ class SdkDashPayWrites internal constructor(
         ownUserId: String,
         operation: String,
         feeStep: IdentityFeeStep,
+        consultFlag: Boolean = true,
         extraPreflight: suspend (walletIdHex: String, ownIdentityId: ByteArray) -> String? = { _, _ -> null },
         block: suspend (walletIdHex: String, ownIdentityId: ByteArray) -> Unit
     ): SdkWriteResult<Unit> {
-        if (!isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
+        if (consultFlag && !isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
         val ownId = identityBytesOrNull(ownUserId)
             ?: return SdkWriteResult.NotBroadcast("malformed own identity id")
 
@@ -990,11 +1002,11 @@ class SdkDashPayWrites internal constructor(
             val classified = classifyBroadcastFailure(t)
             when (classified) {
                 is SdkWriteResult.NotBroadcast ->
-                    log.warn("SDK {} rejected pre-broadcast; falling back to dashj", operation, t)
+                    log.warn("SDK {} rejected pre-broadcast; nothing was submitted", operation, t)
                 is SdkWriteResult.Ambiguous ->
                     log.error(
                         "SDK {} failed with an outcome that may already be broadcast; " +
-                            "surfacing the error WITHOUT retrying via dashj",
+                            "surfacing the error WITHOUT sending again",
                         operation,
                         t
                     )
@@ -1018,7 +1030,7 @@ class SdkDashPayWrites internal constructor(
     }
 
     private fun notBroadcast(operation: String, reason: String, cause: Throwable?): SdkWriteResult.NotBroadcast {
-        log.info("SDK {} not attempted ({}); using dashj", operation, reason, cause)
+        log.info("SDK {} not attempted ({})", operation, reason, cause)
         return SdkWriteResult.NotBroadcast(reason, cause)
     }
 
