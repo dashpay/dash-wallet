@@ -592,6 +592,9 @@ android {
         unitTests.returnDefaultValues = true
         unitTests.all {
             maxHeapSize = "2g"
+            // A worker that has run out of heap ends, and the run fails. Left alive it runs one
+            // full collection after another and does not answer SIGTERM, so the run never returns.
+            jvmArgs "-XX:+ExitOnOutOfMemoryError"
         }
     }
     lint {
