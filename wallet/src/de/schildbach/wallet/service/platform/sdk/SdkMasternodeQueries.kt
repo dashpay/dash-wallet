@@ -31,9 +31,9 @@ import javax.inject.Singleton
  *
  * Call sites keep a dashj-FIRST contract: they consult the dashj list and use
  * its (richer) entries when non-empty — pre-cutover behavior byte-for-byte —
- * and fall back to this lookup only when dashj has nothing. The vote WRITE
- * path (`platform.names.broadcastVote`, dashj-platform DAPI) is untouched;
- * only the proTxHash discovery is routed here.
+ * and fall back to this lookup only when dashj has nothing. Vote submission
+ * is SDK-only through [SdkVoteCasting]; this class supplies proTxHash
+ * discovery.
  *
  * ## Contract
  *
