@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.Constants
 import kotlinx.coroutines.CancellationException
+import org.dashfoundation.dashsdk.persistence.DashDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
@@ -321,7 +322,10 @@ internal suspend fun resolveSdkFee(
 
 /** One SDK Room `transactions` row, reduced to what the probes/bridge read. */
 internal data class SdkTxRow(
-    /** The row's `fee` column (duffs), null until/unless the SDK populates it. */
+    /**
+     * The bound wallet's fee (duffs) from its accounting row (platform#7456), null
+     * until/unless Rust writes it, or for a payment the wallet did not fund in full.
+     */
     val feeDuffs: Long?,
     /** The row's consensus-encoded `transactionData` bytes. */
     val rawTxBytes: ByteArray,
@@ -394,7 +398,21 @@ internal class DashSdkTxRowSource(
         // boot it.
         val db = service.databaseOrNull() ?: return null
         val row = db.transactionDao().getByTxid(txidWireBytes) ?: return null
-        return SdkTxRow(feeDuffs = row.fee, rawTxBytes = row.transactionData, context = row.context)
+        return SdkTxRow(feeDuffs = walletFeeOrNull(db, txidWireBytes), rawTxBytes = row.transactionData, context = row.context)
+    }
+
+    /**
+     * The bound wallet's fee for the transaction ([boundWalletTransactions],
+     * platform#7456), or null while Rust has not written its accounting row, when
+     * no single wallet is bound, or when the read fails: fee resolution only ever
+     * observes, and a null fee goes on to [resolveSdkFee]'s re-poll and TXO join.
+     */
+    private suspend fun walletFeeOrNull(db: DashDatabase, txidWireBytes: ByteArray): Long? = try {
+        boundWalletTransactions(service, db, listOf(txidWireBytes)).firstOrNull()?.fee
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
     }
 }
 
