@@ -284,14 +284,14 @@ class ExploreMapFragment : SupportMapFragment() {
                 currentMapItems = listOf()
             } else {
                 val bounds = inBounds ?: map.projection.visibleRegion.latLngBounds
-                val sortedMax = results.sortedBy {
+                val sortedMax = nearestWithLocation(results, ExploreViewModel.MAX_MARKERS) { latitude, longitude ->
                     userLocationState.distanceBetween(
                         bounds.center.latitude,
                         bounds.center.longitude,
-                        it.latitude ?: 0.0,
-                        it.longitude ?: 0.0
+                        latitude,
+                        longitude
                     )
-                }.take(ExploreViewModel.MAX_MARKERS)
+                }
                 setMarkers(sortedMax)
                 checkCameraFocus(sortedMax)
             }
@@ -313,11 +313,6 @@ class ExploreMapFragment : SupportMapFragment() {
                 items
                     .filterNot { it.latitude == null || it.longitude == null }
                     .map { LatLng(it.latitude!!, it.longitude!!) }
-
-            if (markers.isEmpty()) {
-                // nothing to focus on: bounds without a point can't be built
-                return
-            }
 
             if (map.cameraPosition.zoom < ExploreViewModel.MIN_ZOOM_LEVEL ||
                 markers.all { !mapBounds.contains(it) }
