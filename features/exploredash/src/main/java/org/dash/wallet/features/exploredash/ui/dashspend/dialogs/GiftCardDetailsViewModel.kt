@@ -170,6 +170,9 @@ class GiftCardDetailsViewModel @Inject constructor(
     private var cardIndex: Int = 0
     private var tickerJob: Job? = null
 
+    /** The one check of a delivered card's order for cards that were not restored with it. */
+    private var orderCheck: Job? = null
+
     private var retries = 3
 
     // CardsRelay: polls in a row whose sign-in check read none (see SIGNED_OUT_READS_TO_SHOW)
@@ -270,6 +273,9 @@ class GiftCardDetailsViewModel @Inject constructor(
             (uiState.value.noSavedCard && service == ServiceName.CardsRelay)
         // An ended order stays ended: a later change to its row (a restore filling in the
         // merchant name) must not start the asking again and take its error off the screen
+        if (!needsPolling && tickerJob == null) {
+            findMissingCards(giftCards, service)
+        }
         if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
             _uiState.update { it.copy(pollingStopped = false) }
             tickerJob = pollingFlow(isCardsRelay = service == ServiceName.CardsRelay)
@@ -278,6 +284,56 @@ class GiftCardDetailsViewModel @Inject constructor(
                 .launchIn(viewModelScope)
         }
     }
+
+    /**
+     * The network keeps only the first card of an order, so a delivered card that is alone may have been
+     * restored without the others. Asks for its order once and saves the cards that are missing. A failure is
+     * only logged: the card on screen is complete, and the next opening asks again. PiggyCards only: a CTX or
+     * CardsRelay order bought in the wallet has one card.
+     */
+    private fun findMissingCards(giftCards: List<GiftCard>, service: String?) {
+        val card = giftCards.singleOrNull() ?: return
+        val orderId = card.note
+        if (orderCheck != null || service != ServiceName.PiggyCards || orderId.isNullOrEmpty()) return
+        orderCheck = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (!piggyCardsRepository.isUserSignedIn()) return@launch
+                val order = piggyCardsRepository.getGiftCard(orderId)
+                val txIdBytes = TxIds.toBytes(transactionId)
+                if (order.size < 2 || giftCardDao.getCardForTransaction(txIdBytes).size != 1) return@launch
+                // they were bought earlier: one that is still to be delivered is not a new purchase
+                isRestoredOrder = true
+                val missing = order.drop(1).mapIndexed { i, info ->
+                    info to missingCard(card, card.index + 1 + i, info)
+                }
+                giftCardDao.insertGiftCards(missing.map { it.second })
+                log.info("saved {} more cards of the order of {}", missing.size, transactionId)
+                missing.forEach { (info, saved) ->
+                    if (saved.number != null && info.barcodeUrl?.let { saveBarcodeUrl(it, saved.index) } != true) {
+                        saveBarcode(info, saved.index)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SQLiteConstraintException) {
+                log.info("the other cards of {} were saved in the meantime", transactionId)
+            } catch (e: Exception) {
+                log.warn("could not check the order of {} for more cards", transactionId, e)
+            }
+        }
+    }
+
+    /** A card of the order of [saved] that has no row yet. Its value isn't known: an order can mix values. */
+    private fun missingCard(saved: GiftCard, index: Int, info: GiftCardInfo?) = saved.copyCard(
+        index = index,
+        price = 0.0,
+        number = info?.cardNumber?.ifEmpty { null },
+        pin = info?.cardPin?.ifEmpty { null },
+        merchantUrl = info?.redeemUrl?.ifEmpty { null },
+        redeemUrlChallenge = info?.redeemUrlChallenge,
+        barcodeValue = null,
+        barcodeFormat = null
+    )
 
     /**
      * Polls the service for the order at the rate [pollPeriod] gives: every [FAST_POLL_PERIOD] at first,
@@ -656,14 +712,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                         val nextIndex = cardToCopy.index + 1
                                         val missing = giftCards.size - uiState.value.giftCards.size
                                         val added = (0 until missing).map { i ->
-                                            cardToCopy.copyCard(
-                                                index = nextIndex + i,
-                                                number = null,
-                                                pin = null,
-                                                merchantUrl = null,
-                                                barcodeFormat = null,
-                                                barcodeValue = null
-                                            )
+                                            missingCard(cardToCopy, nextIndex + i, info = null)
                                         }
                                         added.forEach { giftCardDao.insertGiftCard(it) }
                                         _uiState.update { state ->

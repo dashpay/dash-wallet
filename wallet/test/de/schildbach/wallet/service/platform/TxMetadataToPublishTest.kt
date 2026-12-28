@@ -109,6 +109,20 @@ class TxMetadataToPublishTest {
     }
 
     @Test
+    fun `a rate that changed since it was saved is published with its currency, after another change`() {
+        val memo = TransactionMetadataCacheItem(1, txId, memo = "memo").apply { id = 1 }
+        val change = (full.copy(rate = "31") - full).apply { id = 2 }
+        assertEquals("USD", change.currencyCode)
+
+        val item = publish(TransactionMetadataSettings(), memo, change)
+
+        assertEquals("31", item.rate)
+        assertEquals("USD", item.currencyCode)
+        // nothing changed: nothing to publish
+        assertTrue((full - full).isEmpty())
+    }
+
+    @Test
     fun `transactions are kept apart`() {
         val other = TxId.wrap("cd".repeat(32))
         val items = metadataToPublish(

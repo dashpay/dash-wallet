@@ -38,6 +38,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
 import de.schildbach.wallet.util.toTxId
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
@@ -183,6 +184,13 @@ class TransactionResultViewModelSourceTest {
         ).also { viewModel = it }
     }
 
+    /** The names arrive once the metadata is read on another thread. */
+    private fun awaitNames(names: List<String>, vararg expected: String) {
+        val deadline = System.currentTimeMillis() + 5_000
+        while (names.size < expected.size && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertEquals(expected.toList(), names.toList())
+    }
+
     private fun <T> Flow<T?>.awaitValue(): T = runBlocking { withTimeout(5_000) { filterNotNull().first() } }
 
     @Test
@@ -198,20 +206,24 @@ class TransactionResultViewModelSourceTest {
     }
 
     @Test
-    fun `a gift card payment restored without its card has an empty merchant, not none`() {
+    fun `a gift card payment has an empty merchant until its card is restored`() {
         coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail()
         every { transactionMetadataProvider.observeTransactionMetadata(any<org.dash.wallet.common.data.TxId>()) } returns
             flowOf(mockk(relaxed = true) { every { service } returns ServiceName.CardsRelay })
-        coEvery { giftCardDao.getCardForTransaction(any()) } returns emptyList()
+        val cards = MutableStateFlow(emptyList<GiftCard>())
+        every { giftCardDao.observeCardForTransaction(any()) } returns cards
 
         val vm = newViewModel(cutOver = true)
         vm.init(txId)
-        val names = mutableListOf<String>()
+        val names = java.util.concurrent.CopyOnWriteArrayList<String>()
         val observer = Observer<String> { names.add(it) }
         vm.merchantName.observeForever(observer)
         try {
-            coVerify(timeout = 5_000) { giftCardDao.getCardForTransaction(any()) }
-            assertEquals(listOf(""), names)
+            awaitNames(names, "")
+
+            // restored while the sheet is open
+            cards.value = listOf(GiftCard.fromHex(txId.toString(), merchantName = "Acme"))
+            awaitNames(names, "", "Acme")
         } finally {
             vm.merchantName.removeObserver(observer)
         }

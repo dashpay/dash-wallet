@@ -262,6 +262,63 @@ class GiftCardDetailsViewModelTest {
         coVerify(exactly = 0) { ctxRepository.getGiftCardByTxId(any()) }
     }
 
+    /** A delivered PiggyCards card that is alone, as a restore leaves the first card of an order. */
+    private fun restoredFirstCard(): MutableStateFlow<List<GiftCard>> {
+        val rows = MutableStateFlow(
+            listOf(GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0, number = "1111", note = orderId))
+        )
+        every { metadata.service } returns ServiceName.PiggyCards
+        every { giftCardDao.observeCardForTransaction(any()) } returns rows
+        coEvery { giftCardDao.getCardForTransaction(any()) } answers { rows.value }
+        coEvery { giftCardDao.insertGiftCards(any()) } answers { rows.value = rows.value + firstArg<List<GiftCard>>() }
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+        coEvery { piggyCardsRepository.isUserSignedIn() } returns true
+        return rows
+    }
+
+    private fun deliveredInfo(number: String) =
+        GiftCardInfo(orderId, status = GiftCardStatus.FULFILLED, cardNumber = number, cardPin = "9")
+
+    @Test
+    fun aDeliveredCardRestoredAlone_getsTheOtherCardsOfItsOrder() = runTest(dispatcher) {
+        val rows = restoredFirstCard()
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } returns
+            listOf(deliveredInfo("1111"), deliveredInfo("2222"))
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.giftCards.size == 2 }
+        step(40)
+
+        val (first, second) = rows.value
+        assertEquals("1111", first.number)
+        assertEquals(1, second.index)
+        assertEquals("2222", second.number)
+        assertEquals("9", second.pin)
+        assertEquals("Brinker", second.merchantName)
+        assertEquals(orderId, second.note)
+        // an order can mix values, and the answer has none
+        assertEquals(0.0, second.price, 0.0)
+        // asked once, and not counted as a purchase
+        coVerify(exactly = 1) { piggyCardsRepository.getGiftCard(orderId) }
+        verify(exactly = 0) { analyticsService.logEvent(any(), any()) }
+    }
+
+    @Test
+    fun aDeliveredCard_whoseOrderCannotBeChecked_isShownWithoutAnError() = runTest(dispatcher) {
+        val rows = restoredFirstCard()
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } throws IOException("no route to host")
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        step(40)
+
+        assertEquals(null, viewModel.uiState.value.error)
+        assertEquals("1111", viewModel.uiState.value.giftCard?.number)
+        assertEquals(1, rows.value.size)
+        coVerify(exactly = 1) { piggyCardsRepository.getGiftCard(orderId) }
+    }
+
     @Test
     fun withoutACtxLogin_pollingStopsWithTheLoginMessage_beforeAnyOrderStatus() = runTest(dispatcher) {
         coEvery { ctxRepository.isUserSignedIn() } returns false
