@@ -306,19 +306,21 @@ data class UsernamePayAmountUIState(
 
     /**
      * Why Continue is disabled. With no amount yet, an unavailable planner is said up front: Max
-     * and Continue cannot be used whatever is typed. A Max whose plan failed or found nothing
-     * to send has no amount, and says why.
+     * and Continue cannot be used whatever is typed. A Max whose plan failed, found nothing
+     * to send or delivers less than a duff has no amount, and says why.
      */
     val problem: UsernamePayProblem?
         get() = if (!amount.isPositive) {
-            when (currentMaxPlan) {
+            when (val max = currentMaxPlan) {
                 ShieldedSpendPlan.Unavailable -> UsernamePayProblem.FeeUnavailable
                 ShieldedSpendPlan.Failed -> if (isMax) UsernamePayProblem.FeeFailed else null
                 ShieldedSpendPlan.InsufficientFunds -> if (isMax) UsernamePayProblem.InsufficientFunds else null
+                is ShieldedSpendPlan.Planned ->
+                    if (isMax) knownBalance?.let { plannedPayProblem(max, it, isMax = true) } else null
                 else -> null
             } ?: if (balance == SourceBalance.Unavailable) UsernamePayProblem.BalanceUnavailable else null
         } else {
-            usernamePayProblem(amount, balance, currentPlan)
+            usernamePayProblem(amount, balance, currentPlan, isMax, currentMaxPlan)
         }
 
     /**

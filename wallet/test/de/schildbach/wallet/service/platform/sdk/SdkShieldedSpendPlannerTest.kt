@@ -96,9 +96,28 @@ class SdkShieldedSpendPlannerTest {
     }
 
     @Test
+    fun `too many notes is its own answer for an amount, by its type alone, and a failure for Max`() = runBlocking {
+        useSdkWithdrawalCoreFeeRate()
+        refuses(DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes("any text"))
+        for (kind in listOf(ShieldedSpendKind.Transfer, ShieldedSpendKind.Withdrawal)) {
+            assertEquals(
+                "$kind",
+                ShieldedSpendPlan.TooManyNotes,
+                planner.plan(ShieldedPaySource.SHIELDED, ShieldedSpendAmount.Exact(10), kind)
+            )
+            assertEquals(
+                "$kind",
+                ShieldedSpendPlan.Failed,
+                planner.plan(ShieldedPaySource.SHIELDED, ShieldedSpendAmount.SweepAll, kind)
+            )
+        }
+    }
+
+    @Test
     fun `every other refusal is a failure, never a fee or a shortfall`() = runBlocking {
         listOf(
-            DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes("too many notes"),
+            // The text of a too-many-notes refusal without its type decides nothing.
+            DashSdkError.PlatformWallet.WalletOperation("ShieldedSpendTooManyNotes: too many notes"),
             DashSdkError.PlatformWallet.WalletOperation("shielded account 3 not bound"),
             DashSdkError.PlatformWallet.ShieldedBalanceBusy("busy"),
             // Not the SDK's refusal: its text decides nothing.

@@ -285,12 +285,13 @@ data class InternalTransferUIState(
         }
 
     /**
-     * There is nothing to plan from now, or the plan failed: the fee is not known, and Continue
+     * There is nothing to plan from now, or the plan failed (too many notes included; above a known
+     * Max that is [insufficientBalance] first): the fee is not known, and Continue
      * (with no amount yet, Max) waits while it is planned again.
      */
     val feeUnavailable: Boolean
         get() = when (if (amount.isPositive) currentPlan else currentMaxPlan) {
-            ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed -> true
+            ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed, ShieldedSpendPlan.TooManyNotes -> true
             else -> false
         }
 
@@ -533,17 +534,20 @@ class InternalTransferViewModel @Inject constructor(
     }
 
     /**
-     * Plan [key] and [publish] the answer. One that is not known ([ShieldedSpendPlan.Unavailable]
-     * or [ShieldedSpendPlan.Failed]) is published and asked again ([readRetryDelayMs]) until it is:
-     * the account can become ready with its balance reading the same, and then no new key asks for
-     * it. Its collector cancels it when the key changes.
+     * Plan [key] and [publish] the answer. One that is not known ([ShieldedSpendPlan.Unavailable],
+     * [ShieldedSpendPlan.Failed] or [ShieldedSpendPlan.TooManyNotes]) is published and asked again
+     * ([readRetryDelayMs]) until it is: the account can become ready with its balance reading the
+     * same, and then no new key asks for it. Its collector cancels it when the key changes.
      */
     private suspend fun planUntilKnown(key: PlanKey, publish: (ShieldedSpendPlan) -> Unit) {
         var attempt = 0L
         while (true) {
             val plan = planner.plan(key.source, key.amount, key.kind)
             publish(plan)
-            if (plan != ShieldedSpendPlan.Unavailable && plan != ShieldedSpendPlan.Failed) return
+            when (plan) {
+                ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed, ShieldedSpendPlan.TooManyNotes -> Unit
+                ShieldedSpendPlan.InsufficientFunds, is ShieldedSpendPlan.Planned -> return
+            }
             delay(readRetryDelayMs(attempt++))
         }
     }

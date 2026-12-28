@@ -98,6 +98,42 @@ class UsernamePayAmountTest {
     }
 
     @Test
+    fun problem_aMaxNotAboveItsFee_isABalanceTooSmall_aTypedAmountKeepsItsOwnReason() {
+        val balance = SourceBalance.Known(Dash(1_000_000))
+        val fee = 1_000_000L
+        val atFee = plannedForTest(feeCredits = fee, recipientCredits = fee, totalDebitedCredits = 2 * fee)
+        assertEquals(
+            UsernamePayProblem.BalanceTooSmall(Dash(1_000)),
+            usernamePayProblem(Dash(1_000), balance, atFee, isMax = true, maxPlan = atFee)
+        )
+        assertEquals(
+            UsernamePayProblem.NotAboveFee(Dash(1_000)),
+            usernamePayProblem(Dash(1_000), balance, atFee, isMax = false, maxPlan = atFee)
+        )
+        val above = plannedForTest(fee, fee + 1_000, 2 * fee + 1_000)
+        assertNull(usernamePayProblem(Dash(1_001), balance, above, isMax = true, maxPlan = above))
+    }
+
+    @Test
+    fun problem_tooManyNotes_namesThePlannedMax_andNeverAGuess() {
+        val balance = SourceBalance.Known(Dash(1_000_000))
+        fun problem(maxPlan: ShieldedSpendPlan?) =
+            usernamePayProblem(Dash(900_000), balance, ShieldedSpendPlan.TooManyNotes, isMax = false, maxPlan = maxPlan)
+
+        val max = plannedForTest(feeCredits = 1_000_000, recipientCredits = 600_000_999, totalDebitedCredits = 601_000_999)
+        assertEquals(UsernamePayProblem.TooManyNotes(Dash(600_000)), problem(max))
+        // Max not planned yet, or not known: as any failed plan.
+        for (unknown in listOf(null, ShieldedSpendPlan.Unavailable, ShieldedSpendPlan.Failed, ShieldedSpendPlan.InsufficientFunds)) {
+            assertEquals("$unknown", UsernamePayProblem.FeeFailed, problem(unknown))
+        }
+        // Not even Max can be sent: that is the reason, never "the most you can send".
+        val tooSmall = plannedForTest(feeCredits = 1_000_000, recipientCredits = 1_000_000, totalDebitedCredits = 2_000_000)
+        assertEquals(UsernamePayProblem.BalanceTooSmall(Dash(1_000)), problem(tooSmall))
+        val overBalance = plannedForTest(1_000_000, 1_000_000_000, 1_001_000_000)
+        assertEquals(UsernamePayProblem.InsufficientFunds, problem(overBalance))
+    }
+
+    @Test
     fun problem_insufficient_whenTheAmountOrTheAmountAndFeeExceedTheBalance() {
         val balance = SourceBalance.Known(Dash(10_000))
         assertEquals(UsernamePayProblem.InsufficientFunds, usernamePayProblem(Dash(10_001), balance, null))
