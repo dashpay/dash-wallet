@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.payments.contact
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.View
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -42,6 +43,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dagger.hilt.android.AndroidEntryPoint
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.ui.payments.username.ShieldedPayRecipient
+import de.schildbach.wallet.ui.payments.username.usernameForDisplay
 import de.schildbach.wallet_test.R
 import org.dash.wallet.common.databinding.DialogComposeSheetBinding
 import org.dash.wallet.common.ui.components.ActionItem
@@ -170,22 +172,55 @@ class ContactPayChoiceSheet : OffsetDialogFragment(org.dash.wallet.common.R.layo
     }
 }
 
-/** The Shielded row's status line: what a private payment does, or why it cannot be chosen now. */
-@Composable
-private fun shieldedStatus(shielded: ShieldedAvailability): String = stringResource(
-    when (shielded) {
+/**
+ * The Shielded row's status line: what a private payment does, or why it cannot be chosen now.
+ * The recipient is called a contact only when they are one, by the rule that offers Core
+ * ([coreAvailabilityOf]); while that is unknown, "username" is true for anyone. Only
+ * [R.string.contact_pay_choice_username_shielded_available] takes an argument: the username.
+ */
+@StringRes
+internal fun shieldedStatusRes(shielded: ShieldedAvailability, core: CoreAvailability): Int {
+    val isContact = core == CoreAvailability.Available
+    return when (shielded) {
         ShieldedAvailability.Checking -> R.string.contact_pay_choice_checking
-        is ShieldedAvailability.Available -> R.string.contact_pay_choice_shielded_available
+        is ShieldedAvailability.Available ->
+            if (isContact) {
+                R.string.contact_pay_choice_shielded_available
+            } else {
+                R.string.contact_pay_choice_username_shielded_available
+            }
         ShieldedAvailability.CouldNotCheck -> R.string.contact_pay_choice_could_not_check
         is ShieldedAvailability.Unavailable -> when (shielded.reason) {
-            ShieldedUnavailableReason.NOT_PUBLISHED -> R.string.contact_pay_choice_not_published
+            ShieldedUnavailableReason.NOT_PUBLISHED ->
+                if (isContact) {
+                    R.string.contact_pay_choice_not_published
+                } else {
+                    R.string.contact_pay_choice_username_not_published
+                }
             ShieldedUnavailableReason.USERNAME_MOVED -> R.string.contact_pay_choice_username_moved
-            ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING -> R.string.contact_pay_choice_payment_pending
-            ShieldedUnavailableReason.USERNAME_UNKNOWN -> R.string.contact_pay_choice_username_unknown
+            ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING ->
+                if (isContact) {
+                    R.string.contact_pay_choice_payment_pending
+                } else {
+                    R.string.contact_pay_choice_username_payment_pending
+                }
+            ShieldedUnavailableReason.USERNAME_UNKNOWN ->
+                if (isContact) {
+                    R.string.contact_pay_choice_username_unknown
+                } else {
+                    R.string.contact_pay_choice_username_not_known
+                }
             ShieldedUnavailableReason.USERNAME_NOT_FOUND -> R.string.contact_pay_choice_username_not_found
         }
     }
-)
+}
+
+/**
+ * What the Shielded row shows: still checking until the (local, quick) Core read has said whether
+ * the recipient is a contact, so its text never changes from the username to the contact wording.
+ */
+internal fun shownShielded(state: ContactPayChoiceUIState): ShieldedAvailability =
+    if (state.core == CoreAvailability.Checking) ShieldedAvailability.Checking else state.shielded
 
 /**
  * Figma 7391:53127: a 74 dp toolbar (centered "Send to", close at the end), then the 380 dp menu
@@ -236,14 +271,17 @@ internal fun ContactPayChoiceContent(
                     onClick = if (coreAvailable) onCore else null
                 )
             }
-            val shielded = state.shielded
+            val shielded = shownShielded(state)
             val couldNotCheck = shielded == ShieldedAvailability.CouldNotCheck
             ActionItem(
                 title = stringResource(R.string.contact_pay_choice_shielded),
                 icon = R.drawable.ic_shielded_balance,
                 // Could not be checked keeps the row live for its Check again button only.
                 enabled = shielded is ShieldedAvailability.Available || couldNotCheck,
-                subtitle = shieldedStatus(shielded),
+                subtitle = stringResource(
+                    shieldedStatusRes(shielded, state.core),
+                    usernameForDisplay(state.username)
+                ),
                 subtitleMaxLines = 2,
                 trailingButtonText = if (couldNotCheck) stringResource(R.string.contact_pay_choice_check_again) else null,
                 trailingButtonStyle = Style.TintedBlue,
