@@ -943,13 +943,13 @@ class ExternalSendViewModelTest {
 
     @Test
     fun initialSource_isTheFirstSupported_whenTheDestinationsKindIsNotListed() {
-        // No identity: the Identity balance is not listed, and Core tops up only our own
-        // identity, so an identity destination opens on the first supported: Shielded.
+        // No identity: the Identity balance is not listed, so an identity destination opens on
+        // the first supported: Core, which tops up any identity (platform#5931).
         service.hasIdentity.value = false
         service.ownIdentity = false
         val viewModel = buildViewModel().apply { goToAmount(identityId) }
         assertFalse(SendBalance.IDENTITY in viewModel.uiState.value.sources)
-        assertEquals(SendBalance.SHIELDED, viewModel.uiState.value.source)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
     }
 
     @Test
@@ -987,11 +987,11 @@ class ExternalSendViewModelTest {
         service.ownIdentity = false
         val other = buildViewModel().apply { goToAmount(identityId) }
         assertEquals(SendBalance.IDENTITY, other.uiState.value.source)
-        // Core tops up only a managed identity; Platform tops up anyone's (platform#5860).
-        assertEquals(SendSupport.NEEDS_OWN_IDENTITY, other.uiState.value.supportOf(SendBalance.CORE))
+        // Core and Platform top up any identity (platform#5931, #5860); the send picks the call.
+        assertEquals(SendSupport.SUPPORTED, other.uiState.value.supportOf(SendBalance.CORE))
         assertEquals(SendSupport.SUPPORTED, other.uiState.value.supportOf(SendBalance.PLATFORM))
         other.onSourceSelected(SendBalance.CORE)
-        assertEquals(SendBalance.IDENTITY, other.uiState.value.source)
+        assertEquals(SendBalance.CORE, other.uiState.value.source)
         other.onSourceSelected(SendBalance.PLATFORM)
         assertEquals(SendBalance.PLATFORM, other.uiState.value.source)
 
@@ -1001,12 +1001,28 @@ class ExternalSendViewModelTest {
         assertEquals(SendBalance.CORE, own.uiState.value.source)
         assertEquals(SendSupport.SUPPORTED, own.uiState.value.supportOf(SendBalance.PLATFORM))
 
-        // Could not tell: Core fails closed; Platform does not depend on it (the send
-        // refuses when the managed set is unreadable).
+        // Could not tell: Core is still supported (the send refuses when the managed set is
+        // unreadable), and so is Platform.
         service.ownIdentity = null
         val unknown = buildViewModel().apply { goToAmount(identityId) }
-        assertEquals(SendSupport.NEEDS_OWN_IDENTITY, unknown.uiState.value.supportOf(SendBalance.CORE))
+        assertEquals(SendSupport.SUPPORTED, unknown.uiState.value.supportOf(SendBalance.CORE))
         assertEquals(SendSupport.SUPPORTED, unknown.uiState.value.supportOf(SendBalance.PLATFORM))
+    }
+
+    @Test
+    fun initialSource_forAnIdentity_isCore_whoeverOwnsIt_whenTheIdentityBalanceIsUnfunded() {
+        service.hasIdentity.value = true
+        for (own in listOf(false, true, null)) {
+            service.ownIdentity = own
+            val viewModel = buildViewModel().apply { goToAmount(identityId) }
+            assertEquals("$own", SendBalance.CORE, viewModel.uiState.value.source)
+            assertEquals("$own", SendSupport.SUPPORTED, viewModel.uiState.value.supportOf(SendBalance.CORE))
+            assertEquals("$own", SendSupport.SUPPORTED, viewModel.uiState.value.supportOf(SendBalance.PLATFORM))
+            viewModel.onSourceSelected(SendBalance.PLATFORM)
+            assertEquals("$own", SendBalance.PLATFORM, viewModel.uiState.value.source)
+            viewModel.onSourceSelected(SendBalance.CORE)
+            assertEquals("$own", SendBalance.CORE, viewModel.uiState.value.source)
+        }
     }
 
     @Test
@@ -1427,6 +1443,8 @@ class ExternalSendViewModelTest {
         service.resolution = IdentityResolution.NotFound
         val viewModel = buildViewModel()
         viewModel.goToAmount(identityId)
+        // Core (unfunded here) is now supported for any identity: pay from the funded Shielded.
+        viewModel.onSourceSelected(SendBalance.SHIELDED)
         viewModel.type("1")
         assertEquals(IdentityResolution.NotFound, viewModel.uiState.value.identityResolution)
         assertFalse(viewModel.uiState.value.canContinueAmount)
