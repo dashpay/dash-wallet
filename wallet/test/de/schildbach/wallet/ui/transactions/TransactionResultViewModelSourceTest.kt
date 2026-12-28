@@ -37,8 +37,13 @@ import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
 import de.schildbach.wallet.service.platform.sdk.SdkTxPresence
 import de.schildbach.wallet.util.toTxId
 import org.dash.wallet.common.data.TaxCategory
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
+import androidx.arch.core.executor.testing.InstantTaskExecutorRule
+import androidx.lifecycle.Observer
+import org.junit.Rule
 import de.schildbach.wallet.ui.TransactionResultViewModel
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -81,6 +86,9 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class TransactionResultViewModelSourceTest {
 
+    @get:Rule
+    val instantTaskExecutorRule = InstantTaskExecutorRule()
+
     private val txId = Sha256Hash.wrap("ab".repeat(32))
     private val walletData = mockk<WalletData>(relaxed = true)
     private val sdkTxDetailProvider = mockk<SdkTxDetailProvider>()
@@ -91,6 +99,7 @@ class TransactionResultViewModelSourceTest {
     private val refreshBus = DisplayCacheRefreshBus()
     private val assetLockKindResolver = mockk<AssetLockKindResolver>(relaxed = true)
     private val sdkTopUpRecoveryService = mockk<SdkTopUpRecoveryService>(relaxed = true)
+    private val giftCardDao = mockk<GiftCardDao>(relaxed = true)
     private val topUpsDao = mockk<TopUpsDao>(relaxed = true)
     private val row = MutableStateFlow<TxDisplayCacheEntry?>(null)
     private var viewModel: TransactionResultViewModel? = null
@@ -153,7 +162,7 @@ class TransactionResultViewModelSourceTest {
         every { cutoverUiDataService.cutoverOwnershipCommittedOrNullBlocking() } returns cutOver
         return TransactionResultViewModel(
             transactionMetadataProvider = transactionMetadataProvider,
-            giftCardDao = mockk(relaxed = true),
+            giftCardDao = giftCardDao,
             walletData = walletData,
             swapOrderDao = mockk(relaxed = true),
             configuration = mockk(relaxed = true),
@@ -186,6 +195,26 @@ class TransactionResultViewModelSourceTest {
         assertEquals(detail(), vm.sdkTxDetail.awaitValue())
         assertNull(vm.transaction.value)
         verify(exactly = 0) { walletData.wallet }
+    }
+
+    @Test
+    fun `a gift card payment restored without its card has an empty merchant, not none`() {
+        coEvery { sdkTxDetailProvider.load(txId.toString()) } returns detail()
+        every { transactionMetadataProvider.observeTransactionMetadata(any<org.dash.wallet.common.data.TxId>()) } returns
+            flowOf(mockk(relaxed = true) { every { service } returns ServiceName.CardsRelay })
+        coEvery { giftCardDao.getCardForTransaction(any()) } returns emptyList()
+
+        val vm = newViewModel(cutOver = true)
+        vm.init(txId)
+        val names = mutableListOf<String>()
+        val observer = Observer<String> { names.add(it) }
+        vm.merchantName.observeForever(observer)
+        try {
+            coVerify(timeout = 5_000) { giftCardDao.getCardForTransaction(any()) }
+            assertEquals(listOf(""), names)
+        } finally {
+            vm.merchantName.removeObserver(observer)
+        }
     }
 
     @Test

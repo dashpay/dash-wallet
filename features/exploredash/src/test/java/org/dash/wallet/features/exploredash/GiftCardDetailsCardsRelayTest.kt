@@ -17,7 +17,9 @@
 
 package org.dash.wallet.features.exploredash
 
+import android.database.sqlite.SQLiteConstraintException
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -34,6 +36,8 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
+import org.dash.wallet.common.services.analytics.AnalyticsConstants
+import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
@@ -47,6 +51,7 @@ import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.showsTimeoutErr
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -57,8 +62,10 @@ import org.mockito.kotlin.atLeast
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doReturnConsecutively
+import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -71,6 +78,8 @@ class GiftCardDetailsCardsRelayTest {
     private val scheduler = TestCoroutineScheduler()
     private val viewModels = mutableListOf<GiftCardDetailsViewModel>()
     private lateinit var giftCardDao: GiftCardDao
+    private lateinit var metadataProvider: TransactionMetadataProvider
+    private lateinit var analytics: AnalyticsService
 
     @Before
     fun setUp() {
@@ -500,6 +509,203 @@ class GiftCardDetailsCardsRelayTest {
 
         assertEquals(lookupsWhenStopped, lookups)
         assertTrue(viewModel.uiState.value.pollingStopped)
+    }
+
+    /** A payment restored with its provider only: no card row until the view model saves one. */
+    private fun viewModelWithNoCard(
+        cardsRelayRepository: CardsRelayRepository,
+        provider: String = ServiceName.CardsRelay,
+        restoredMeanwhile: GiftCard? = null
+    ): GiftCardDetailsViewModel {
+        val rows = MutableStateFlow<List<GiftCard>>(emptyList())
+        giftCardDao = mock {
+            on { observeCardForTransaction(any()) } doReturn rows
+            onBlocking { getCardForTransaction(any()) } doAnswer { rows.value }
+            onBlocking { insertGiftCards(any()) } doAnswer {
+                if (restoredMeanwhile != null) {
+                    rows.value = listOf(restoredMeanwhile)
+                    throw SQLiteConstraintException()
+                }
+                rows.value = it.getArgument(0)
+            }
+        }
+        val metadata = mock<TransactionMetadata> { on { service } doReturn provider }
+        metadataProvider = mock {
+            on { observeTransactionMetadata(any<TxId>()) } doReturn emptyFlow()
+            onBlocking { getTransactionMetadata(any<TxId>()) } doReturn metadata
+            onBlocking { updateGiftCardMetadata(any()) } doAnswer {
+                rows.value = listOf(it.getArgument(0))
+            }
+        }
+        analytics = mock()
+        return GiftCardDetailsViewModel(
+            mock(),
+            CoroutineScope(Dispatchers.Unconfined),
+            giftCardDao,
+            metadataProvider,
+            analytics,
+            mock(),
+            mock(),
+            cardsRelayRepository,
+            mock(),
+            mock(),
+            CardsRelayRefundChecker(giftCardDao, { cardsRelayRepository }, mock())
+        ).also { viewModels.add(it) }
+    }
+
+    private val delivered = listOf(
+        GiftCardInfo(
+            id = orderId,
+            status = GiftCardStatus.FULFILLED,
+            cardNumber = "1234",
+            cardPin = "99",
+            fiatAmount = "9.93",
+            percentDiscount = "0.70"
+        )
+    )
+
+    @Test
+    fun noCardRestored_findsTheOrderByItsTransaction_andSavesTheCard() {
+        val cardsRelay = signedIn { onBlocking { getGiftCardByTxId(txId) } doReturn delivered }
+        val viewModel = viewModelWithNoCard(cardsRelay)
+        viewModel.init(txId)
+
+        val card = viewModel.awaitState { it.giftCard?.number != null }.giftCard!!
+
+        assertEquals("1234", card.number)
+        assertEquals("99", card.pin)
+        assertEquals(orderId, card.note)
+        // the card's value, not the 9.93 paid for it
+        assertEquals(10.0, card.price, 0.0)
+        assertEquals("", card.merchantName)
+        assertFalse(viewModel.uiState.value.noSavedCard)
+        // it was bought before the restore: not a purchase now
+        verify(analytics, never()).logEvent(eq(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE), any())
+    }
+
+    @Test
+    fun noCardRestored_andTheOrderHasNoCardYet_savesTheOrderAndKeepsAsking() {
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCardByTxId(txId) } doReturn listOf(
+                GiftCardInfo(id = orderId, status = GiftCardStatus.PAID)
+            )
+            onBlocking { getGiftCard(orderId) } doReturn delivered
+        }
+        val viewModel = viewModelWithNoCard(cardsRelay)
+        viewModel.init(txId)
+
+        // once saved, the order is asked for by its id
+        val card = viewModel.awaitState { it.giftCard?.number != null }.giftCard
+        assertEquals("1234", card?.number)
+        // the first answer had no amount: the later one gives it
+        assertEquals(10.0, card?.price)
+        verifyBlocking(cardsRelay, atLeast(1)) { getGiftCard(orderId) }
+    }
+
+    @Test
+    fun noCardRestored_andSignedOut_asksToSignIn() {
+        val viewModel = viewModelWithNoCard(mock { onBlocking { isUserSignedIn() } doReturn false })
+        viewModel.init(txId)
+
+        val state = viewModel.awaitState { it.accountRequired }
+
+        assertEquals(R.string.gift_card_sign_in_to_see_order, state.notice?.resourceId)
+        assertTrue(state.noSavedCard)
+        verifyBlocking(giftCardDao, never()) { insertGiftCards(any()) }
+    }
+
+    @Test
+    fun cardRestoredWhileItsOrderIsLookedUp_isKept() {
+        val restored = GiftCard.fromHex(txId, merchantName = "Merchant", price = 10.0, note = orderId)
+        val cardsRelay = signedIn { onBlocking { getGiftCardByTxId(txId) } doReturn delivered }
+        val viewModel = viewModelWithNoCard(cardsRelay, restoredMeanwhile = restored)
+        viewModel.init(txId)
+
+        val card = viewModel.awaitState { it.giftCard?.number != null }.giftCard!!
+
+        assertEquals("Merchant", card.merchantName)
+    }
+
+    @Test
+    fun answerFromAnEndedSession_isDropped_andTheOrderIsAskedForAgain() {
+        var asked = 0
+        val cardsRelay = signedIn {
+            // the session changes between the first question and its answer
+            onBlocking { currentSession() } doReturnConsecutively listOf(1, 2)
+            onBlocking { getGiftCardByTxId(txId) } doAnswer {
+                if (++asked == 1) delivered.map { it.copy(cardNumber = "another session") } else delivered
+            }
+        }
+        val viewModel = viewModelWithNoCard(cardsRelay)
+        viewModel.init(txId)
+
+        val card = viewModel.awaitState { it.giftCard?.number != null }.giftCard
+
+        assertEquals("1234", card?.number)
+        assertEquals(2, asked)
+    }
+
+    @Test
+    fun failureFromAnEndedSession_doesNotStopTheAsking() {
+        var asked = 0
+        val cardsRelay = signedIn {
+            onBlocking { currentSession() } doReturnConsecutively listOf(1, 2)
+            onBlocking { getGiftCard(orderId) } doAnswer {
+                // not found for the email that was signed in before
+                if (++asked == 1) throw CTXSpendException("not found", ServiceName.CardsRelay, 404, "{}")
+                listOf(GiftCardInfo(id = orderId, status = GiftCardStatus.PAID))
+            }
+        }
+        val viewModel = viewModel(cardsRelay)
+        viewModel.init(txId)
+
+        val state = viewModel.awaitState { it.status == GiftCardStatus.PAID }
+        assertFalse(state.accountRequired)
+        assertFalse(state.pollingStopped)
+    }
+
+    @Test
+    fun noCardRestored_forAnotherProvider_isNotLookedUp() {
+        val cardsRelay = signedIn {}
+        val viewModel = viewModelWithNoCard(cardsRelay, provider = ServiceName.PiggyCards)
+        viewModel.init(txId)
+        viewModel.awaitState { it.noSavedCard }
+        repeat(10) {
+            scheduler.advanceTimeBy(500.milliseconds)
+            scheduler.runCurrent()
+            Thread.sleep(10)
+        }
+
+        verifyBlocking(cardsRelay, never()) { getGiftCardByTxId(any()) }
+    }
+
+    @Test
+    fun cardValue_isWorkedOutFromWhatWasPaidAndTheSaving() {
+        fun value(paid: String?, saving: String?, cards: Int = 1) = GiftCardDetailsViewModel.cardValue(
+            List(cards) { GiftCardInfo(id = orderId, fiatAmount = paid, percentDiscount = saving) }
+        )
+        assertEquals(10.0, value("9.93", "0.70"))
+        assertEquals(5.0, value("4.96", "0.71"))
+        assertEquals(50.0, value("47.50", "5.00"))
+        // a fee is a negative saving
+        assertEquals(10.0, value("10.92", "-9.20"))
+        assertEquals(25.0, value("47.50", "5.00", cards = 2))
+        // a card can be worth a cent more than a whole amount
+        assertEquals(10.01, value("10.01", "0"))
+        assertEquals(12.5, value("12.50", "0.00"))
+        // not known: never a guess
+        assertNull(value("10.00", null))
+        assertNull(value(null, "5.00"))
+        assertNull(value("10.00", "100"))
+        // every whole amount and saving comes back exactly from a price rounded to cents
+        for (amount in 1..500) {
+            for (bps in listOf(-920, -50, 70, 71, 73, 500, 1250)) {
+                val paid = (amount.toBigDecimal() * (10000 - bps).toBigDecimal())
+                    .divide(10000.toBigDecimal(), 2, java.math.RoundingMode.DOWN)
+                val saving = bps.toBigDecimal().movePointLeft(2).toPlainString()
+                assertEquals("$amount at $bps", amount.toDouble(), value(paid.toPlainString(), saving))
+            }
+        }
     }
 
     private fun openOrder(order: List<GiftCardInfo>) {

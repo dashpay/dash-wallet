@@ -104,6 +104,36 @@ class WalletTransactionMetadataProviderGiftCardTest {
     }
 
     @Test
+    fun `a paid order is queued for the network before its card arrives`() = runTest {
+        val order = GiftCard(txId = txId, merchantName = "Acme", price = 25.0, note = "order-123", index = 0)
+        coEvery { giftCardDao.getCardForTransaction(txId.bytes) } returns listOf(order, order.copy(index = 1))
+
+        provider.markGiftCardTransaction(txId, "cardsrelay", null)
+
+        coVerify(exactly = 1) {
+            cacheDao.insertGiftCardData(txId, null, null, "Acme", 25.0, null, "order-123", null, 0, any())
+        }
+    }
+
+    @Test
+    fun `an order that cannot be read does not fail marking its payment`() = runTest {
+        coEvery { giftCardDao.getCardForTransaction(txId.bytes) } throws IllegalStateException("closed")
+
+        provider.markGiftCardTransaction(txId, "cardsrelay", null)
+
+        coVerify { metadataDao.updateService(txId, "cardsrelay") }
+    }
+
+    @Test
+    fun `an unknown merchant name is not queued over a saved one`() = runTest {
+        coEvery { giftCardDao.getCardForTransaction(txId.bytes) } returns emptyList()
+
+        provider.updateGiftCardMetadata(GiftCard(txId = txId, price = 25.0, number = "1", note = "order-123"))
+
+        coVerify { cacheDao.insertGiftCardData(txId, "1", null, null, 25.0, null, "order-123", null, 0, any()) }
+    }
+
+    @Test
     fun `partial update preserves existing note, merchantUrl, barcode and merchantName`() = runTest {
         // Existing row carries the full set of fields written at purchase time
         // (note = order id, merchantUrl = redeem url) plus a previously stored barcode.

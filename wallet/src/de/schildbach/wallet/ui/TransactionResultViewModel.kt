@@ -253,11 +253,11 @@ class TransactionResultViewModel @Inject constructor(
         .filterNotNull()
         .asLiveData()
 
+    /** The merchant of a gift card payment: empty when unknown (no card saved for it), unset if it isn't one. */
     val merchantName = _transactionMetadata
         .filterNotNull()
         .filter { ServiceName.isDashSpend(it.service) }
-        .map { giftCardDao.getCardForTransaction(it.txId.bytes).firstOrNull()?.merchantName }
-        .filterNotNull()
+        .map { giftCardDao.getCardForTransaction(it.txId.bytes).firstOrNull()?.merchantName.orEmpty() }
         .asLiveData()
 
     /** The transaction [init] was given. */

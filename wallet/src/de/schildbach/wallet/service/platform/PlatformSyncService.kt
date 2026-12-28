@@ -2569,7 +2569,6 @@ class PlatformSynchronizationService @Inject constructor(
             return TxMetadataSaveInfo.NONE
         }
         log.info("publishing updates to tx metadata items before $before")
-        val itemsToPublish = hashMapOf<org.dash.wallet.common.data.TxId, TransactionMetadataCacheItem>()
         val changedItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
 
         if (changedItems.isEmpty()) {
@@ -2579,71 +2578,8 @@ class PlatformSynchronizationService @Inject constructor(
         val saveSettings = dashPayConfig.getTransactionMetadataSettings()
 
         log.info("preparing to [publish] ${changedItems.size} tx metadata changes to platform")
+        val itemsToPublish = metadataToPublish(changedItems, saveSettings, saveAll)
 
-        for (changedItem in changedItems) {
-            if (itemsToPublish.containsKey(changedItem.txId)) {
-                val item = itemsToPublish[changedItem.txId]!!
-
-                if (saveSettings.shouldSavePrivateMemos(saveAll)) {
-                    changedItem.memo?.let { memo ->
-                        item.memo = memo
-                    }
-                }
-                if (saveSettings.shouldSaveExchangeRates(saveAll)) {
-                    if (changedItem.rate != null && changedItem.currencyCode != null) {
-                        item.rate = changedItem.rate
-                        item.currencyCode = changedItem.currencyCode
-                    }
-                    changedItem.sentTimestamp?.let { timestamp ->
-                        item.sentTimestamp = timestamp
-                    }
-                }
-                if (saveSettings.shouldSaveTaxCategory(saveAll)) {
-                    changedItem.taxCategory?.let { taxCategory ->
-                        item.taxCategory = taxCategory
-                    }
-                }
-                if (saveSettings.shouldSavePaymentCategory(saveAll)) {
-                    changedItem.service?.let { service ->
-                        item.service = service
-                    }
-                }
-                if (saveSettings.shouldSaveGiftcardInfo(saveAll)) {
-                    changedItem.customIconUrl?.let { customIconUrl ->
-                        item.customIconUrl = customIconUrl
-                    }
-                    changedItem.giftCardNumber?.let { giftCardNumber ->
-                        item.giftCardNumber = giftCardNumber
-                    }
-                    changedItem.giftCardPin?.let { giftCardPin ->
-                        item.giftCardPin = giftCardPin
-                    }
-                    changedItem.merchantName?.let { merchantName ->
-                        item.merchantName = merchantName
-                    }
-                    changedItem.originalPrice?.let { originalPrice ->
-                        item.originalPrice = originalPrice
-                    }
-                    changedItem.barcodeValue?.let { barcodeValue ->
-                        item.barcodeValue = barcodeValue
-                    }
-                    changedItem.barcodeFormat?.let { barcodeFormat ->
-                        item.barcodeFormat = barcodeFormat
-                    }
-                    changedItem.merchantUrl?.let { merchantUrl ->
-                        item.merchantUrl = merchantUrl
-                    }
-                    changedItem.order?.let { order ->
-                        item.order = order
-                    }
-                    changedItem.giftCardChallenge?.let { giftCardChallenge ->
-                        item.giftCardChallenge = giftCardChallenge
-                    }
-                }
-            } else {
-                itemsToPublish[changedItem.txId] = changedItem
-            }
-        }
         progressListener?.invoke(10)
         var itemsSaved = 0
         val itemsToSave = changedItems.size

@@ -18,6 +18,7 @@
 package org.dash.wallet.features.exploredash.ui.dashspend.dialogs
 
 import android.content.Context
+import android.database.sqlite.SQLiteConstraintException
 import android.graphics.Bitmap
 import androidx.annotation.VisibleForTesting
 import androidx.core.graphics.drawable.toBitmap
@@ -63,6 +64,8 @@ import org.dash.wallet.features.exploredash.repository.PiggyCardsRepository
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.dash.wallet.features.exploredash.utils.CardsRelayConstants
 import org.slf4j.LoggerFactory
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -98,7 +101,9 @@ data class GiftCardUIState(
      */
     val isTakingLonger: Boolean = false,
     // The sheet has stopped asking the provider: the card arrived, the order ended, or asking failed
-    val pollingStopped: Boolean = false
+    val pollingStopped: Boolean = false,
+    /** The saved cards were read and there are none: only the payment's provider was restored. */
+    val noSavedCard: Boolean = false
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
@@ -157,6 +162,25 @@ class GiftCardDetailsViewModel @Inject constructor(
          * recorded the payment, which can take minutes for one that is too small, so the sheet keeps asking.
          */
         internal const val TX_NOT_FOUND_READS_TO_SHOW = 100
+
+        /**
+         * The value of each card in a looked-up CardsRelay [order], or null when the answer doesn't say. It has
+         * only what was paid for the whole order, rounded to cents, and its saving in percent (negative for a
+         * fee). An order is for one amount, so its cards are worth the same. A whole amount that costs what was
+         * paid, to the cent, is taken over the odd one that rounding gives.
+         */
+        internal fun cardValue(order: List<GiftCardInfo>): Double? {
+            val info = order.firstOrNull() ?: return null
+            val paid = info.fiatAmount?.toBigDecimalOrNull() ?: return null
+            val saving = info.percentDiscount?.toBigDecimalOrNull() ?: return null
+            val share = (BigDecimal.ONE - saving.movePointLeft(2)) * order.size.toBigDecimal()
+            if (paid.signum() <= 0 || share.signum() <= 0) return null
+            val value = paid.divide(share, 2, RoundingMode.HALF_UP)
+            val whole = value.setScale(0, RoundingMode.HALF_UP)
+            return (if ((whole * share - paid).abs() < CENT) whole else value).toDouble()
+        }
+
+        private val CENT = BigDecimal("0.01")
     }
 
     lateinit var transactionId: String
@@ -171,6 +195,9 @@ class GiftCardDetailsViewModel @Inject constructor(
 
     // CardsRelay: txid lookups in a row that found no order (see TX_NOT_FOUND_READS_TO_SHOW)
     private var txNotFoundReads = 0
+
+    // CardsRelay: the cards shown were saved from an order found by its transaction, not from a purchase
+    private var isRestoredOrder = false
 
     /** Wall-clock milliseconds the poll timer reads; a test points it at its scheduler's time. */
     @VisibleForTesting
@@ -217,6 +244,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 _uiState.update { currentState ->
                     currentState.copy(
                         giftCards = giftCards,
+                        noSavedCard = giftCards.isEmpty(),
                         barcodes = giftCards.map {
                             when {
                                 it.barcodeValue != null && it.barcodeFormat != null ->
@@ -248,14 +276,16 @@ class GiftCardDetailsViewModel @Inject constructor(
     /**
      * Starts polling when a card of [giftCards] is still waiting and its order can be asked for: it has an
      * order id (note), or [service] can find the order by its transaction (CTX, CardsRelay) for a card
-     * restored from the network without one. Called when the cards change and when the provider becomes
+     * restored from the network without one. A CardsRelay order can also be found when no card was restored
+     * at all, only the payment's provider. Called when the cards change and when the provider becomes
      * known, which for a restored card can come later. Nothing here suspends, so the check and the start
      * are one step on the main thread.
      */
     private fun startPollingIfNeeded(giftCards: List<GiftCard>, service: String?) {
         val waiting = giftCards.filter { card -> card.number == null && card.merchantUrl.isNullOrEmpty() }
         val needsPolling = waiting.any { it.note != null } ||
-            (waiting.isNotEmpty() && (service == ServiceName.CTXSpend || service == ServiceName.CardsRelay))
+            (waiting.isNotEmpty() && (service == ServiceName.CTXSpend || service == ServiceName.CardsRelay)) ||
+            (uiState.value.noSavedCard && service == ServiceName.CardsRelay)
         // An ended order stays ended: a later change to its row (a restore filling in the
         // merchant name) must not start the asking again and take its error off the screen
         if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
@@ -560,18 +590,24 @@ class GiftCardDetailsViewModel @Inject constructor(
                     )
                 }
 
+                var question: CardsRelayRefundChecker.Question? = null
                 try {
-                    val question = if (isCardsRelay) refundChecker.nextQuestion() else null
+                    question = if (isCardsRelay) refundChecker.nextQuestion() else null
                     // CardsRelay can also find an order by the transaction that paid it
                     val giftCards = if (orderId != null) {
                         repository.getGiftCard(orderId)
                     } else {
                         repository.getGiftCardByTxId(txid)
                     }
+                    if (isFromEndedSession(question)) {
+                        log.info("the CardsRelay session ended while its order was looked up: asking again")
+                        return@withContext
+                    }
                     txNotFoundReads = 0
                     val giftCard = giftCards.firstOrNull()
                     if (question != null && giftCard != null) {
                         refundChecker.record(TxId.wrap(txid), giftCard, question)
+                        saveMissingDetails(txid, giftCards)
                     }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
@@ -785,6 +821,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                 } catch (ex: CancellationException) {
                     throw ex
                 } catch (ex: Exception) {
+                    if (isFromEndedSession(question)) {
+                        log.info("the CardsRelay session ended while its order was looked up: {}", ex.message)
+                        return@withContext
+                    }
                     when (if (isCardsRelay) CardsRelayOrderLookupError.of(ex) else null) {
                         // keep polling; a session the refresh dropped is caught by the next poll's sign-in check
                         CardsRelayOrderLookupError.TEMPORARY -> {
@@ -941,6 +981,54 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     /**
+     * Saves the cards of a CardsRelay [order] found by its transaction when none were restored with the
+     * payment, and the value of saved cards that had none as soon as an answer gives it. CardsRelay doesn't
+     * name the merchant, so the name stays empty until the network restores it.
+     */
+    private suspend fun saveMissingDetails(txid: String, order: List<GiftCardInfo>) {
+        if (uiState.value.giftCards.let { cards -> cards.isNotEmpty() && cards.none { it.price == 0.0 } }) return
+        val txIdBytes = TxIds.toBytes(txid)
+        val value = cardValue(order)
+        val cards = giftCardDao.getCardForTransaction(txIdBytes)
+        if (cards.isEmpty()) {
+            try {
+                giftCardDao.insertGiftCards(
+                    order.mapIndexed { index, card ->
+                        GiftCard.fromHex(txId = txid, price = value ?: 0.0, note = card.id, index = index)
+                    }
+                )
+                isRestoredOrder = true
+                log.info("saved the CardsRelay order found for {}", txid)
+            } catch (e: SQLiteConstraintException) {
+                log.info("the card of {} was restored while its order was looked up", txid)
+            }
+        } else if (value != null) {
+            cards.filter { it.price == 0.0 }.forEach {
+                metadataProvider.updateGiftCardMetadata(it.copyCard(price = value))
+            }
+        }
+        val saved = giftCardDao.getCardForTransaction(txIdBytes)
+        _uiState.update { it.copy(giftCards = saved, noSavedCard = saved.isEmpty()) }
+    }
+
+    /**
+     * Whether the CardsRelay session [question] was asked in has ended (signed out, another sign-in, a wallet
+     * reset), so its answer, or its failure, says nothing about the account signed in now. So does one whose
+     * session can't be read: the next poll asks again.
+     */
+    private suspend fun isFromEndedSession(question: CardsRelayRefundChecker.Question?): Boolean {
+        if (question == null) return false
+        return try {
+            question.session != cardsRelayRepository.currentSession()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("the CardsRelay session could not be read", e)
+            true
+        }
+    }
+
+    /**
      * Saves a CardsRelay card in one write: its number and pin, and the barcode it gives as
      * barcodeValue and barcodeFormat. Without a value the card number is drawn, as for other
      * providers; a value in a format the wallet cannot draw is kept and shown as text.
@@ -1091,6 +1179,8 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     private fun logOnPurchaseEvents(giftCard: GiftCard) {
+        // bought earlier, only found again now
+        if (isRestoredOrder) return
         analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, mapOf())
         analyticsService.logEvent(
             AnalyticsConstants.DashSpend.MERCHANT_NAME,

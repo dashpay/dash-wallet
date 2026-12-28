@@ -635,6 +635,15 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 iconUrl,
                 0
             )
+            // The order is saved before it is paid. Queued now, not when the card arrives, or a wallet
+            // restored before then has a gift card payment without its merchant, price or order id
+            try {
+                giftCardDao.getCardForTransaction(txId.bytes).forEach { queueGiftCardData(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.error("could not queue the gift card order of {} for the network", txId, e)
+            }
         }
 
         if (!iconUrl.isNullOrEmpty()) {
@@ -721,22 +730,26 @@ class WalletTransactionMetadataProvider @Inject constructor(
             giftCardDao.updateGiftCard(merged)
         }
 
-        // for now, only save the first card
-        if (merged.index == 0) {
-            // use the merged values: the incoming card may be partially populated and
-            // must not overwrite fields the stored row already has with nulls
-            transactionMetadataChangeCacheDao.insertGiftCardData(
-                merged.txId,
-                merged.number,
-                merged.pin,
-                merged.merchantName,
-                merged.price,
-                merged.merchantUrl,
-                merged.note,
-                merged.redeemUrlChallenge,
-                merged.index
-            )
-        }
+        // use the merged values: the incoming card may be partially populated and
+        // must not overwrite fields the stored row already has with nulls
+        queueGiftCardData(merged)
+    }
+
+    /** Queues [giftCard] to be saved to the network. For now, only the first card of an order is. */
+    private suspend fun queueGiftCardData(giftCard: GiftCard) {
+        if (giftCard.index != 0) return
+        transactionMetadataChangeCacheDao.insertGiftCardData(
+            giftCard.txId,
+            giftCard.number,
+            giftCard.pin,
+            // an unknown name or price must not replace one saved earlier
+            giftCard.merchantName.ifEmpty { null },
+            giftCard.price.takeIf { it != 0.0 },
+            giftCard.merchantUrl,
+            giftCard.note,
+            giftCard.redeemUrlChallenge,
+            giftCard.index
+        )
     }
 
     override suspend fun updateGiftCardBarcode(txId: TxId, index: Int, barcodeValue: String, barcodeFormat: BarcodeFormat) {
