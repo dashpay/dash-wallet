@@ -30,6 +30,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -3898,6 +3900,91 @@ class SdkWalletBinderTest {
         // Healed: latched again, a further trigger does nothing.
         binder.bindIfEnabled(unlock)
         assertEquals(2, sdk.healCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aRetryCancelledWhileStoringTheKeys_leavesTheNextBindToHealThem() = runBlocking {
+        // Platform sync shuts down while the retry is storing the attached identity's keys. The
+        // cancellation skips whatever comes after the heal, so the latch has to be down before it.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        var attached = false
+        sdk.managed = { _, _ -> attached }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock) // scan misses: latched
+
+        sdk.onDiscover = { _, _ -> attached = true; emptyList() }
+        val healing = CompletableDeferred<Unit>()
+        sdk.onHealKeys = { _, _ ->
+            healing.complete(Unit)
+            awaitCancellation()
+        }
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        val retry = launch(Dispatchers.Default) { binder.maybeRetryIdentityDiscovery() }
+        healing.await()
+        retry.cancelAndJoin()
+        assertEquals(1, sdk.healCalls)
+
+        sdk.onHealKeys = { _, _ ->
+            IdentityKeyHealReport(keysChecked = 4, healthy = 0, repaired = 4, watchOnly = 0, failed = 0)
+        }
+        binder.bindIfEnabled(unlock)
+        assertEquals("the bind pass ran the heal", 2, sdk.healCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aRetryCancelledInItsScan_afterTheIdentityWasAttached_leavesTheNextBindToHealIt() = runBlocking {
+        // The scan attached the identity natively and was cancelled before it returned. The
+        // next retry pass would see "managed" and stand down without a heal.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        var attached = false
+        sdk.managed = { _, _ -> attached }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock) // scan misses: latched
+
+        val scanning = CompletableDeferred<Unit>()
+        sdk.onDiscover = { _, _ ->
+            attached = true
+            scanning.complete(Unit)
+            awaitCancellation()
+        }
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        val retry = launch(Dispatchers.Default) { binder.maybeRetryIdentityDiscovery() }
+        scanning.await()
+        retry.cancelAndJoin()
+        assertEquals(0, sdk.healCalls)
+
+        binder.bindIfEnabled(unlock)
+        assertEquals("the bind pass healed the attached identity", 1, sdk.healCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aRetryWhoseScanFindsNothing_keepsTheBindLatched() = runBlocking {
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock) // scan misses: latched
+        val bindsBefore = sdk.bindCalls
+        val scansBefore = sdk.discoverCalls
+
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(scansBefore + 1, sdk.discoverCalls)
+
+        binder.bindIfEnabled(unlock)
+        assertEquals("a miss changes nothing for the bind pass", bindsBefore, sdk.bindCalls)
+        assertEquals(scansBefore + 1, sdk.discoverCalls)
         coroutineContext.cancelChildren()
     }
 

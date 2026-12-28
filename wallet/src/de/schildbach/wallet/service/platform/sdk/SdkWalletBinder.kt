@@ -2548,6 +2548,16 @@ class SdkWalletBinder internal constructor(
                         "(signer/resolver attached now)",
                     attempt, DISCOVERY_RETRY_MAX_ATTEMPTS, walletId.take(8), userId.take(8)
                 )
+                // From here the scan may attach the identity, and an attached identity signs
+                // nothing until its keys are stored. Only a bind pass heals them afterwards, and
+                // a latched pass does nothing. So the bind latch is dropped before the scan and
+                // put back only once the outcome is settled: no identity attached, or its keys
+                // stored. A pass that is cancelled or throws in the scan or in the heal, or
+                // whose heal could not store the keys now (a locked device, an expired Keystore
+                // window), leaves the latch dropped, and the next bind trigger heals. Otherwise
+                // the identity would be managed and unable to sign until the next process start.
+                val bindWasLatched = completed
+                completed = false
                 val found = sdkService.discoverIdentities(walletId, startIndex = 0)
                 if (sdkService.isIdentityManaged(walletId, identityId)) {
                     log.info(
@@ -2555,18 +2565,14 @@ class SdkWalletBinder internal constructor(
                             "({} identity(ies) discovered); healing keys",
                         attempt, walletId.take(8), found.size
                     )
-                    if (!healIdentityKeys(walletId, identityId)) {
-                        // Attached, but its keys could not be stored now (a locked device, an
-                        // expired Keystore window). Only a bind pass heals an attached
-                        // identity's keys, and a latched pass does nothing: drop the latch so
-                        // the next bind trigger runs the heal again. Without this the identity
-                        // is managed and can sign nothing until the next process start.
-                        completed = false
+                    if (healIdentityKeys(walletId, identityId)) {
+                        completed = bindWasLatched
                     }
                     discoveryRetrySettled = true
                     discoveryRearmRequested = false
                     return true
                 } else {
+                    completed = bindWasLatched
                     log.warn(
                         "identity-discovery retry {}/{}: scan ran ({} identity(ies)) but the app " +
                             "identity is still not managed; next attempt in {}ms",
