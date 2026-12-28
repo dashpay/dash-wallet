@@ -120,6 +120,32 @@ class TransactionResultViewBinderTest {
         assertEquals(1, contentBinding.transactionOutputOpReturnsContainer.childCount)
     }
 
+    @Test
+    fun `an identity send shows its Platform-credits row before and after the credited state`() {
+        // #1710 re-review: the recorded identity is To, and the OP_RETURN credits row reads
+        // "not transferred" from the first bind, then follows setSdkTopUpState.
+        val (binder, contentBinding) = newBinder()
+        val context = contentBinding.root.context
+        val detail = resolvedDetail().copy(
+            hasOpReturn = true,
+            assetLockKind = de.schildbach.wallet.service.platform.sdk.AssetLockKind.TOPUP_EXTERNAL,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        binder.bindSdkDetail(detail)
+        val to = contentBinding.transactionOutputAddressesContainer.getChildAt(0) as TextView
+        assertEquals("EeEuq3fullidentityidfs17jG", to.text.toString())
+        fun creditsRow() = (contentBinding.transactionOutputOpReturnsContainer.getChildAt(0) as TextView).text.toString()
+        assertEquals(1, contentBinding.transactionOutputOpReturnsContainer.childCount)
+        assertEquals(context.getString(de.schildbach.wallet_test.R.string.platform_credits_not_transferred), creditsRow())
+
+        binder.setSdkTopUpState(error = false, completed = true)
+        assertEquals(context.getString(de.schildbach.wallet_test.R.string.platform_credits), creditsRow())
+        // A later rebind keeps the credited state.
+        binder.bindSdkDetail(detail)
+        assertEquals(1, contentBinding.transactionOutputOpReturnsContainer.childCount)
+        assertEquals(context.getString(de.schildbach.wallet_test.R.string.platform_credits), creditsRow())
+    }
+
     /**
      * [bindSdkDetail] has the same unconditional title write as [bind]'s
      * [TransactionResultViewBinder.setTransactionDirection], and it is the

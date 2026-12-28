@@ -5698,6 +5698,10 @@ class CutoverUiDataServiceTest {
         val kinds: List<Pair<() -> AssetLockKind?, Boolean>> = listOf(
             { AssetLockKind.TOPUP_EXTERNAL } to true,
             { AssetLockKind.SHIELD_EXTERNAL } to true,
+            // #1710 re-review: undecided (the wallet's identities unreadable) is not proven own.
+            { AssetLockKind.TOPUP_UNDECIDED } to true,
+            { AssetLockKind.SHIELD_UNDECIDED } to true,
+            { AssetLockKind.TOPUP } to false,
             { throw AssetLockKindUnavailableException(null) } to true,
             { null } to false
         )

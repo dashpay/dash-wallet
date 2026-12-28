@@ -25,6 +25,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.time.Duration.Companion.seconds
 
@@ -56,6 +57,42 @@ class SdkTxDetailFeedTest {
 
         assertEquals(listOf(detail()), shown)
         job.cancel()
+    }
+
+    @Test
+    fun `a failed lock-recipient read keeps the recipient shown and reads again`() = runTest {
+        // #1710 re-review: a failed read is unknown, not "no recipient recorded".
+        val withRecipient = detail().copy(
+            assetLockKind = AssetLockKind.TOPUP_EXTERNAL,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        val unread = withRecipient.copy(identityRecipient = null, lockRecipientUnread = true)
+        var stored = withRecipient
+        var reads = 0
+        val shown = mutableListOf<SdkTxDetail>()
+        val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        val job2 = launch {
+            sdkTxDetailFeed(
+                load = { reads++; stored },
+                refreshSignals = signals,
+                firstPoll = 1.seconds,
+                maxPoll = 4.seconds
+            ).collect { shown += it }
+        }
+        runCurrent()
+        advanceTimeBy(1_001)
+        stored = unread
+        signals.emit(Unit)
+        runCurrent()
+        // The recipient stays on show.
+        assertEquals("EeEuq3fullidentityidfs17jG", shown.last().identityRecipient)
+        // And the failed read is retried on the backoff, without a signal, until it succeeds.
+        val afterFailure = reads
+        stored = withRecipient
+        advanceTimeBy(1_001)
+        assertTrue(reads > afterFailure)
+        assertEquals(withRecipient, shown.last())
+        job2.cancel()
     }
 
     @Test

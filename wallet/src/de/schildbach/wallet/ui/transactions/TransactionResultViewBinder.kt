@@ -372,7 +372,10 @@ class TransactionResultViewBinder(
         if (profile != null && !detail.isInternal && lockRecipient == null) {
             bindSdkContact(profile, isSent, detail, inflater)
         } else {
-            bindSdkAddresses(detail, isSent, lockRecipient, inflater)
+            // An identity send's OP_RETURN is its Platform-credits burn: its row reads "Platform
+            // credits not transferred" until the first credited-state read lands. A shielded
+            // send's lock shows no such row.
+            bindSdkAddresses(detail, isSent, lockRecipient, shieldSend == null && detail.hasOpReturn, inflater)
         }
         sdkTopUpState?.let { (error, completed) -> setSdkTopUpState(error, completed) }
         applyPaymentAddressVisibility()
@@ -382,6 +385,7 @@ class TransactionResultViewBinder(
         detail: SdkTxDetail,
         isSent: Boolean,
         lockRecipient: String?,
+        lockRecipientHasOpReturn: Boolean,
         inflater: LayoutInflater
     ) {
         when {
@@ -396,7 +400,7 @@ class TransactionResultViewBinder(
         setStringInputs(detail.inputAddresses, inflater)
         if (lockRecipient != null) {
             // The full recipient address: the lock's own Core outputs pay no one.
-            setStringOutputs(listOf(lockRecipient), false, inflater)
+            setStringOutputs(listOf(lockRecipient), lockRecipientHasOpReturn, inflater)
         } else {
             setStringOutputs(detail.outputAddresses, detail.hasOpReturn, inflater)
         }

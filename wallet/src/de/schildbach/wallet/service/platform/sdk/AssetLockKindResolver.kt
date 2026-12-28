@@ -440,8 +440,9 @@ class AssetLockKindResolver internal constructor(
             }
 
             // Durable: the SDK's own asset_locks funding type (null without a lock row). A read
-            // that fails is unknown, not "no lock row": the app-side records below still
-            // classify, and only when none does is the kind undecided ([fundingTypeFailure]).
+            // that fails is unknown, not "no lock row": the app-side records and the
+            // credit-account fallback below still classify, as far as they can tell
+            // ([fundingTypeFailure]).
             var fundingTypeFailure: Throwable? = null
             val fundingType = try {
                 db?.assetLockDao()?.fundingTypeForTxid(hex)
@@ -469,8 +470,6 @@ class AssetLockKindResolver internal constructor(
             val sha = Sha256Hash.wrap(hex)
             if (topUpsDao.getByTxId(sha) != null) return AssetLockKind.TOPUP
             if (invitationsDao.loadByUsername(sha) != null) return AssetLockKind.INVITE
-            // Nothing app-side classified it and the SDK's funding type is unknown: undecided.
-            fundingTypeFailure?.let { throw AssetLockKindUnavailableException(null, it) }
 
             // Set when a probe could not run for want of the active SDK wallet
             // id: a partial verdict, like db == null, so it is never cached.
@@ -503,6 +502,18 @@ class AssetLockKindResolver internal constructor(
                 null
             }
             val kind = fundedKind ?: creditKind
+            // The SDK's funding type is unknown ([fundingTypeFailure]): only the credit-account
+            // fallback ran, and its verdict is never cached. A top-up credit cannot say whom the
+            // lock pays (an unbound top-up of someone else's identity credits the wallet's own
+            // top-up account too, and its recipient is read through the funding type), so it is
+            // undecided, never the own "Topup Fee"; nothing classifying it is undecided too.
+            fundingTypeFailure?.let { failure ->
+                return when (kind) {
+                    null -> throw AssetLockKindUnavailableException(null, failure)
+                    AssetLockKind.TOPUP -> throw AssetLockKindUnavailableException(AssetLockKind.TOPUP_UNDECIDED, failure)
+                    else -> kind
+                }
+            }
             // Negative-cache ONLY a verdict every probe could weigh in on: with
             // the SDK DB up AND this tx already recorded in the SDK `transactions`
             // table (txKind != null), all probes ran and null means "genuinely not

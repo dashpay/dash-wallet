@@ -44,7 +44,9 @@ internal val SDK_TX_DETAIL_MAX_POLL: Duration = 15.seconds
  * found is also read once more after [firstPoll], in case a change landed before the signals'
  * collector subscribed. A detail whose outgoing recipients are withheld only because an own
  * output's TXO row has not landed ([SdkTxDetail.recipientsPendingMirror]) is still pending: it is
- * emitted, but polled on the same backoff until a read shows the recipients.
+ * emitted, but polled on the same backoff until a read shows the recipients. So is a detail whose
+ * lock recipient could not be read ([SdkTxDetail.lockRecipientUnread]); it keeps the recipient
+ * already shown meanwhile.
  *
  * Emits only details [load] found, and only when one differs from the last emitted: a later
  * null (a failed read, a removed row) keeps what is shown. Never completes on its own; collect
@@ -64,12 +66,24 @@ fun sdkTxDetailFeed(
     // found is read once more after [firstPoll], whatever the signals say.
     var reconciled = false
     while (true) {
-        val detail = load()
+        val loaded = load()
+        // A lock recipient that could not be read this time keeps the one already shown.
+        val shown = last
+        val detail = if (loaded != null && loaded.lockRecipientUnread && shown != null &&
+            shown.assetLockKind == loaded.assetLockKind
+        ) {
+            loaded.copy(
+                shieldLock = loaded.shieldLock ?: shown.shieldLock,
+                identityRecipient = loaded.identityRecipient ?: shown.identityRecipient
+            )
+        } else {
+            loaded
+        }
         if (detail != null && detail != last) {
             last = detail
             send(detail)
         }
-        if (detail == null || detail.recipientsPendingMirror) {
+        if (detail == null || detail.recipientsPendingMirror || detail.lockRecipientUnread) {
             withTimeoutOrNull(poll) { wake.receive() }
             poll = minOf(poll * 2, maxPoll)
         } else if (!reconciled) {

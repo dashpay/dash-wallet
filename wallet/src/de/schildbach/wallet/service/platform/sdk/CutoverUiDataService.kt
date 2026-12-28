@@ -1647,9 +1647,9 @@ internal fun l1TxUiRecordFromEvent(event: L1TxEvent.Detected, nowMs: Long): L1Tx
 internal fun planL1InstantLockRowUpdate(
     existing: TxDisplayCacheEntry,
     resolve: (Int) -> String,
-    // A payment to someone else's shielded address or identity ([AssetLockKind.readsAsSending]),
-    // or a row whose kind could not be read: its "Sending" waits for Platform to consume the
-    // lock ([assetLockRowTitleRes]), not for the Core IS lock.
+    // A payment to a shielded address or identity not provably the wallet's own
+    // ([AssetLockKind.showsLockRecipient]), or a row whose kind could not be read: its "Sending"
+    // waits for Platform to consume the lock ([assetLockRowTitleRes]), not for the Core IS lock.
     keepsSending: Boolean = false
 ): TxDisplayCacheEntry? {
     // Same never-touch set as [planL1DisplaySync]'s update path, swap rows included
@@ -6142,15 +6142,17 @@ class CutoverUiDataService internal constructor(
             val grouped = txGroupCacheDao.getGroupsForTxIds(listOf(txidHex))
                 .any { it.isMultiTxGroupRow }
             if (grouped) return
-            // A "Sending" row that pays someone else's shielded address or identity stays
-            // "Sending" until Platform consumes its lock: the kind is read (off the row lock)
+            // A "Sending" row that pays a shielded address or identity not provably the wallet's
+            // own ([showsLockRecipient]: someone else's, or undecided now, e.g. the wallet's
+            // identities unreadable) stays "Sending" until Platform consumes its lock; the
+            // display pass then gives it its settled title. The kind is read (off the row lock)
             // only for a row that shows "Sending", and an unreadable kind keeps it too.
             val sending = resolveString(R.string.transaction_row_status_sending)
             val keepsSending = txDisplayCacheDao.getEntriesByIds(listOf(txidHex)).firstOrNull()
                 ?.takeIf { it.title == sending }
                 ?.let {
                     try {
-                        resolveAssetLockKind(txidHex)?.readsAsSending == true
+                        resolveAssetLockKind(txidHex)?.showsLockRecipient == true
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {

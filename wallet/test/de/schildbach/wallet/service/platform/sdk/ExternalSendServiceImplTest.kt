@@ -349,7 +349,11 @@ class ExternalSendServiceImplTest {
         val callsExcludingRecovery = mutableListOf<String>()
         var excludingRecoveryEntries = 0
 
+        /** Runs while the send waits for the drain lock: a drain pass finishing meanwhile. */
+        var whileWaitingForRecovery: () -> Unit = {}
+
         override suspend fun <T> excludingTopUpRecovery(block: suspend () -> T): T {
+            whileWaitingForRecovery()
             excludingRecoveryEntries++
             excludingRecovery = true
             try {
@@ -705,7 +709,7 @@ class ExternalSendServiceImplTest {
     @Test
     fun coreToSomeoneElsesIdentity_aPreBroadcastFailureAfterTheSdkReportedTheLockBuilt_mayHaveGoneThrough() =
         runBlocking {
-            // SDK 5.2.0-int06: the build callback ran, so a lock may be tracked even though the
+            // platform#5933: the build callback ran, so a lock may be tracked even though the
             // lock list, read again, shows none.
             val source = source().apply {
                 externalReportsBuilt = true
@@ -719,7 +723,7 @@ class ExternalSendServiceImplTest {
 
     @Test
     fun coreToSomeoneElsesIdentity_aLockAbandonedOrRejectedBeforeSend_isNotSent_evenAfterItWasBuilt() = runBlocking {
-        // SDK 5.2.0-int06: code 93 (the row could not be stored) and a definitive Core rejection
+        // platform#5933: code 93 (the row could not be stored) and a definitive Core rejection
         // both remove the lock and release its inputs: nothing was sent.
         for (failure in listOf<Exception>(
             DashSdkError.PlatformWallet.AssetLockAbandonedBeforeSend("row not stored"),
@@ -738,7 +742,8 @@ class ExternalSendServiceImplTest {
     fun coreToSomeoneElsesIdentity_lockListUnreadableAfterAFailure_mayHaveGoneThrough() = runBlocking {
         var reads = 0
         val source = source().apply {
-            externalLocks = { if (reads++ == 0) emptyList() else throw IllegalStateException("closed") }
+            // The reads before and after waiting for a drain pass succeed; the re-read after the failure does not.
+            externalLocks = { if (reads++ < 2) emptyList() else throw IllegalStateException("closed") }
             externalTopUp = { throw DashSdkError.NotFound("Identity not found", null) }
         }
         assertEquals(
@@ -809,6 +814,58 @@ class ExternalSendServiceImplTest {
             listOf("unresolvedExternalTopUpLocks", "resumeTopUpToRecordedRecipient", "coreTopUpExternalIdentity"),
             resumes.callsExcludingRecovery
         )
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aDrainCompletingTheEarlierLockWhileTheSendWaits_buildsNothing() = runBlocking {
+        // #1710 re-review: the send waited on the drain lock while that drain consumed the
+        // earlier lock; the lookup inside then found nothing. That lock answers this request.
+        var open = listOf(externalLock(5))
+        val source = source().apply {
+            externalLocks = { open }
+            lockStatus = { 4 }
+            whileWaitingForRecovery = { open = emptyList() }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertTrue(source.calls.isEmpty())
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_anEarlierLockLeavingUnconsumedWhileTheSendWaits_isNotSent_neverCompleted() =
+        runBlocking {
+            // Gone from the open list but not consumed (no row, another status, unreadable):
+            // never reported as a completed payment, and nothing is built.
+            for (status in listOf<() -> Int?>({ null }, { 5 }, { throw IllegalStateException("closed") })) {
+                var open = listOf(externalLock(5))
+                val source = source().apply {
+                    externalLocks = { open }
+                    lockStatus = status
+                    whileWaitingForRecovery = { open = emptyList() }
+                }
+                assertEquals(
+                    ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                    service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+                )
+                assertTrue(source.calls.isEmpty())
+            }
+        }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_nothingOpenBeforeOrAfterTheWait_buildsNormally() = runBlocking {
+        val source = source().apply { whileWaitingForRecovery = {} }
+        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.CORE, otherIdentity, amount, false))
+        assertEquals(listOf("coreTopUpExternalIdentity"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aFailedReadBeforeTheWait_isNotSent_withoutWaiting() = runBlocking {
+        val source = source().apply { externalLocks = { throw IllegalStateException("closed") } }
+        assertTrue(service(source).send(SendBalance.CORE, otherIdentity, amount, false) is ExternalSendResult.NotSent)
+        assertEquals(0, source.excludingRecoveryEntries)
+        assertTrue(source.calls.isEmpty())
     }
 
     @Test

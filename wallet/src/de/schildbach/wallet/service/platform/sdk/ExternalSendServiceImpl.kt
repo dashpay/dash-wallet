@@ -681,7 +681,7 @@ internal interface ExternalSendSource {
      * (`topUpExternalIdentityFromCore`, platform#5931): Rust fetches the identity first (an
      * unknown one fails `DashSdkError.NotFound` before anything is built) and records it on
      * the lock's row before the broadcast. [onAssetLockBuilt] runs once the lock is built
-     * (SDK 5.2.0-int06: on the SDK's worker thread, before the row is stored or the lock
+     * (platform#5933: on the SDK's worker thread, before the row is stored or the lock
      * broadcast; it must only record and return, never call the wallet or the SDK). Once it
      * ran a failure may leave the lock tracked: it is resumed ([resumeTopUpToRecordedRecipient]),
      * never rebuilt. No fee ceiling is passed (as for the managed top-up). Returns the
@@ -1942,11 +1942,21 @@ class ExternalSendServiceImpl internal constructor(
             ?: return notSent(pair, NotSentReason.GENERIC, "invalid identity id")
         // Broadcast(true): an earlier lock was resumed instead; Broadcast(false): this top-up.
         val result: SdkWriteResult<Boolean> = submitUnderWipeBarrier(pair, walletIdHex) { mark ->
+            // The locks open when this request began, read before waiting for a drain pass: a
+            // pass already running may complete one of them while this request waits, and that
+            // lock answers this request as much as one still open would.
+            val openAtStart = try {
+                this.source.unresolvedExternalTopUpLocks(walletIdHex, identityId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@submitUnderWipeBarrier SdkWriteResult.NotBroadcast("resume-gate lookup failed", e)
+            }
             // The lookup and the resume-or-build it decides run with no recovery drain in
             // between: a drain consuming the lock found here would otherwise leave this send
             // building a second lock for a request that lock answers.
             this.source.excludingTopUpRecovery {
-                resumeOrBuildExternalTopUp(pair, walletIdHex, identityId, amount, mark)
+                resumeOrBuildExternalTopUp(pair, walletIdHex, identityId, amount, mark, openAtStart)
             }
         }
         return when (result) {
@@ -1970,7 +1980,8 @@ class ExternalSendServiceImpl internal constructor(
         walletIdHex: String,
         identityId: ByteArray,
         amount: Dash,
-        mark: SubmissionMark
+        mark: SubmissionMark,
+        openAtStart: List<TrackedAssetLock>
     ): SdkWriteResult<Boolean> {
         val earlier = try {
             this.source.unresolvedExternalTopUpLocks(walletIdHex, identityId)
@@ -1978,6 +1989,27 @@ class ExternalSendServiceImpl internal constructor(
             throw e
         } catch (e: Exception) {
             return SdkWriteResult.NotBroadcast("resume-gate lookup failed", e)
+        }
+        // A lock open when this request began and gone now left the list while this request
+        // waited for a drain pass. Consumed: that earlier top-up completed and answers this
+        // request, as the gate below would have. Anything else (no such row, another status, a
+        // status that cannot be read) is not a completed payment, and nothing is built either.
+        val stillOpen = earlier.mapTo(HashSet()) { it.outPointKey() }
+        val left = openAtStart.filter { it.outPointKey() !in stillOpen }
+        if (left.isNotEmpty()) {
+            val completed = left.any { lock ->
+                isShieldLockConsumed(
+                    readOrNull("tracked top-up lock status") {
+                        this.source.trackedAssetLockStatus(walletIdHex, lock.outPointKey())
+                    }
+                )
+            }
+            return if (completed) {
+                log.info("external send {}: an earlier top-up lock was completed while this send waited", pair)
+                SdkWriteResult.Broadcast(true)
+            } else {
+                SdkWriteResult.NotBroadcast("an earlier top-up lock left the open list unconsumed")
+            }
         }
         for (lock in earlier) {
             mark.submitting()
@@ -2000,7 +2032,7 @@ class ExternalSendServiceImpl internal constructor(
             return SdkWriteResult.NotBroadcast(L1_FUNDING_GATE_CLOSED_REASON)
         }
         val knownLocks = earlier.mapTo(HashSet()) { it.outPointKey() }
-        // Set from the SDK's worker thread when the lock is built (SDK 5.2.0-int06).
+        // Set from the SDK's worker thread when the lock is built (platform#5933).
         val lockBuilt = AtomicBoolean(false)
         return try {
             this.source.withFreshCoreFunding {
@@ -2028,7 +2060,7 @@ class ExternalSendServiceImpl internal constructor(
     }
 
     /**
-     * The outcome of a failed `topUpExternalIdentityFromCore` (SDK 5.2.0-int06 contract):
+     * The outcome of a failed `topUpExternalIdentityFromCore` (platform#5933 contract):
      * - [DashSdkError.PlatformWallet.AssetLockAbandonedBeforeSend] (code 93: the built lock's
      *   row could not be stored, the lock was removed and its inputs released) and
      *   [DashSdkError.PlatformWallet.TransactionBroadcastRejected] (Core definitively rejected
