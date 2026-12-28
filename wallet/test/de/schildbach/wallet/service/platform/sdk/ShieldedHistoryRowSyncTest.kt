@@ -213,6 +213,25 @@ class ShieldedHistoryRowSyncTest {
     }
 
     @Test
+    fun aStoredOwnAccountMove_withTheOldRoute_takesItsTwoSidedRouteOnTheNextPass() = runBlocking {
+        val identityAccount = ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE
+        val address = ByteArray(43) { 4 }
+        identityAddresses = { mapOf(identityAccount to address) }
+        val move = entry("07".repeat(32), kindTag = ShieldedActivityKindTag.SENT)
+            .copy(counterparty = address, spentNullifiers = ByteArray(32) { 8 })
+        val snapshot = ShieldedActivitySnapshot(walletA, listOf(move))
+        sync().applySnapshot(snapshot)
+        val route = "res:${de.schildbach.wallet_test.R.string.transaction_route_shielded_to_identity_shielded}"
+        val planned = dao.getAll().single()
+        assertEquals(route, planned.routeLabel)
+
+        // As an earlier version of the app stored it.
+        dao.insertAll(listOf(planned.copy(routeLabel = "Shielded")))
+        assertTrue(sync().applySnapshot(snapshot))
+        assertEquals(route, dao.getAll().single().routeLabel)
+    }
+
+    @Test
     fun externalUnshield_routesToTheShortenedRecipient_ownIsSignless() = runBlocking {
         val sync = sync()
         val u = "06".repeat(32)
