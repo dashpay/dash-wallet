@@ -18,10 +18,13 @@
 package org.dash.wallet.features.exploredash
 
 import android.database.sqlite.SQLiteConstraintException
+import android.database.sqlite.SQLiteFullException
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -66,6 +69,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -536,8 +540,11 @@ class GiftCardDetailsCardsRelayTest {
         cardsRelayRepository: CardsRelayRepository,
         provider: String = ServiceName.CardsRelay,
         restoredMeanwhile: GiftCard? = null,
-        restoredBefore: List<GiftCard> = emptyList()
+        restoredBefore: List<GiftCard> = emptyList(),
+        failedSaves: Int = 0,
+        uncaught: MutableList<Throwable> = mutableListOf()
     ): GiftCardDetailsViewModel {
+        var saves = 0
         val rows = MutableStateFlow(restoredBefore)
         giftCardDao = mock {
             on { observeCardForTransaction(any()) } doReturn rows
@@ -555,13 +562,17 @@ class GiftCardDetailsCardsRelayTest {
             on { observeTransactionMetadata(any<TxId>()) } doReturn emptyFlow()
             onBlocking { getTransactionMetadata(any<TxId>()) } doReturn metadata
             onBlocking { updateGiftCardMetadata(any()) } doAnswer {
+                if (++saves <= failedSaves) throw SQLiteFullException()
                 rows.value = rows.value.map { row -> row.updatedWith(it.getArgument(0)) }
             }
         }
         analytics = mock()
         return GiftCardDetailsViewModel(
             mock(),
-            CoroutineScope(Dispatchers.Unconfined),
+            // like the app's scope: what a job doesn't catch ends the app
+            CoroutineScope(
+                SupervisorJob() + Dispatchers.Unconfined + CoroutineExceptionHandler { _, e -> uncaught.add(e) }
+            ),
             giftCardDao,
             metadataProvider,
             analytics,
@@ -629,6 +640,28 @@ class GiftCardDetailsCardsRelayTest {
             )
             viewModel.viewModelScope.cancel()
         }
+    }
+
+    @Test
+    fun anOrderIdThatCannotBeSaved_isTriedAgain_andDoesNotEndTheApp() {
+        val waiting = listOf(GiftCardInfo(id = orderId, status = GiftCardStatus.PAID))
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCardByTxId(txId) } doReturn waiting
+            onBlocking { getGiftCard(orderId) } doReturn waiting
+        }
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val viewModel = viewModelWithNoCard(
+            cardsRelay,
+            restoredBefore = listOf(GiftCard.fromHex(txId, "Merchant", 10.0)),
+            failedSaves = 1,
+            uncaught = uncaught
+        )
+        viewModel.init(txId)
+
+        val state = viewModel.awaitState { it.status == GiftCardStatus.PAID && it.giftCard?.note != null }
+        assertEquals(orderId, state.giftCard?.note)
+        verifyBlocking(metadataProvider, atLeast(2)) { updateGiftCardMetadata(any()) }
+        assertEquals(emptyList<Throwable>(), uncaught)
     }
 
     @Test

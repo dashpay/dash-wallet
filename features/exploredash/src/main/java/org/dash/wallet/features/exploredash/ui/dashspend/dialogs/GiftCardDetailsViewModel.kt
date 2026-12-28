@@ -1049,17 +1049,25 @@ class GiftCardDetailsViewModel @Inject constructor(
 
     /**
      * Saves the [orderId] of an order found by its transaction to the cards restored without one: the order
-     * number and the help page need it, and the order is asked for by it from then on.
+     * number and the help page need it, and the order is asked for by it from then on. A failure is only
+     * logged: the order's answer still shows, and the next one tries again.
      */
     private suspend fun saveOrderIdIfMissing(txid: String, orderId: String) {
         if (orderId.isBlank()) return
         val cards = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).filter { it.note.isNullOrBlank() }
         if (cards.isEmpty()) return
         applicationScope.launch {
-            cards.forEach { card ->
-                metadataProvider.updateGiftCardMetadata(
-                    GiftCard.fromHex(txId = txid, index = card.index, note = orderId)
-                )
+            try {
+                cards.forEach { card ->
+                    metadataProvider.updateGiftCardMetadata(
+                        GiftCard.fromHex(txId = txid, index = card.index, note = orderId)
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // here, as nothing else catches it: this scope would end the app
+                log.warn("the order id of {} could not be saved", txid, e)
             }
         }.join()
     }
