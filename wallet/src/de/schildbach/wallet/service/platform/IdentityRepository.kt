@@ -22,6 +22,7 @@ import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.DpnsName
+import de.schildbach.wallet.service.platform.sdk.PlatformProfile
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
@@ -70,7 +71,6 @@ import org.dashj.platform.dashpay.UsernameInfo
 import org.dashj.platform.dashpay.UsernameRequestStatus as LegacyUsernameRequestStatus
 import org.dashj.platform.dashpay.UsernameStatus as LegacyUsernameStatus
 import org.dashj.platform.dashpay.callback.WalletSignerCallback
-import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
 import org.slf4j.LoggerFactory
@@ -789,14 +789,12 @@ class IdentityRepositoryImpl @Inject constructor(
                 namesByIdentity.keys
             }.toSet().toList()
 
-            val profileById: Map<Identifier, Document> = if (userIds.isNotEmpty()) {
-                // Phase 3d (docs/kotlin-sdk-migration-plan.md): profile
-                // retrieval via the Kotlin SDK behind USE_KOTLIN_SDK_DPNS_READS
-                // (default off). Null means "flag off or SDK path failed" —
-                // fall through to the unchanged dashj-platform query.
-                val profileDocuments = sdkProfileQueries.getProfileDocumentsOrNull(userIds)
-                    ?: platform.profiles.getList(userIds)
-                profileDocuments.associateBy({ it.ownerId }, { it })
+            val profileById: Map<Identifier, PlatformProfile> = if (userIds.isNotEmpty()) {
+                // The profiles through the Kotlin SDK. Null is unknown, not "no profiles":
+                // the search fails instead of showing every result with a blank profile.
+                checkNotNull(sdkProfileQueries.profilesOfIdentitiesOrNull(userIds)) {
+                    "profile lookup unavailable"
+                }.associateBy({ it.ownerId }, { it })
             } else {
                 log.warn("search usernames: userIdList is empty, though names has ${names.size} items")
                 mapOf()
@@ -852,9 +850,8 @@ class IdentityRepositoryImpl @Inject constructor(
                 val username = name.label
                 val profileDoc = profileById[nameIdentityId]
 
-                val dashPayProfile = if (profileDoc != null)
-                    DashPayProfile.fromDocument(profileDoc, username)!!
-                else DashPayProfile(nameIdentityId.toString(), username)
+                val dashPayProfile = profileDoc?.toDashPayProfile(username)
+                    ?: DashPayProfile(nameIdentityId.toString(), username)
 
                 usernameSearchResults.add(
                     UsernameSearchResult(username,
@@ -1291,21 +1288,17 @@ class IdentityRepositoryImpl @Inject constructor(
                         DpnsNames::normalizeLabel
                     )
                     // recovery will only get the information and place it in the database
-                    val profile = if (blockchainIdentity.params is DevNetParams) {
-                        checkNotNull(sdkProfileQueries.readProfile(blockchainIdentity.uniqueIdString)) {
-                            "Devnet profile recovery unavailable"
-                        }.orElse(null)
-                    } else {
-                        blockchainIdentity.getProfile()
-                    }
-
+                    // The own profile through the Kotlin SDK, on every network. Null is unknown,
+                    // not "no profile": recovery fails here and is run again, instead of storing
+                    // a blank profile over the one the identity has.
+                    val profile = checkNotNull(
+                        sdkProfileQueries.profileOfIdentityOrNull(blockchainIdentity.uniqueIdString)
+                    ) { "profile recovery unavailable" }.orElse(null)
 
                     // blockchainIdentity doesn't yet keep track of the profile, so we will load it
                     // into the database directly
-                    val dashPayProfile = if (profile != null)
-                        DashPayProfile.fromDocument(profile, username)
-                    else
-                        DashPayProfile(blockchainIdentity.uniqueIdString, username)
+                    val dashPayProfile = profile?.toDashPayProfile(username)
+                        ?: DashPayProfile(blockchainIdentity.uniqueIdString, username)
                     updateDashPayProfile(dashPayProfile)
                 }
             }

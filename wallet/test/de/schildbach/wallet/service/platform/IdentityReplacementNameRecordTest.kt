@@ -25,6 +25,7 @@ import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.service.DashSystemService
+import de.schildbach.wallet.service.platform.sdk.PlatformProfile
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
@@ -37,9 +38,12 @@ import org.dashj.platform.dashpay.IdentityStatus
 import org.dashj.platform.dashpay.BlockchainIdentity
 import org.dashj.platform.dashpay.UsernameStatus as LegacyUsernameStatus
 import org.junit.Assert.assertArrayEquals
+import org.dashj.platform.dpp.identifier.Identifier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Optional
 
 /**
  * A name-only retry after a lost or locked vote (match master): the requested replacement
@@ -273,21 +277,23 @@ class IdentityReplacementNameRecordTest {
 
     // ── the profile row of the identity after a replacement registered ──
 
-    @Test
-    fun `profile recovery names the profile after the registered replacement, not the old secondary`() = runBlocking {
+    /** A repository whose own-profile read answers [ownProfile]; null is an unknown answer. */
+    private fun repositoryRecoveringProfile(
+        profileDao: de.schildbach.wallet.database.dao.DashPayProfileDao,
+        ownProfile: Optional<PlatformProfile>?
+    ): IdentityRepositoryImpl {
         val storage = mockk<BlockchainIdentityConfig>(relaxed = true)
         val record = record(primary = "replacement22", secondary = "brimoztest3")
         coEvery { storage.loadBase() } returns record
         // the stale cached wrapper (or the stored name) still says the old instant secondary
         coEvery { storage.get(BlockchainIdentityConfig.USERNAME) } returns "brimoztest3"
-        val profileDao = mockk<de.schildbach.wallet.database.dao.DashPayProfileDao>(relaxed = true)
         val appDatabase = mockk<AppDatabase>(relaxed = true) {
             every { dashPayProfileDao() } returns profileDao
         }
         val platformRepo = mockk<PlatformRepo>(relaxed = true) {
             every { platform.hasApp("dashpay") } returns true
         }
-        val repository = IdentityRepositoryImpl(
+        return IdentityRepositoryImpl(
             walletApplication = mockk<WalletApplication>(relaxed = true),
             appDatabase = appDatabase,
             blockchainIdentityDataStorage = storage,
@@ -296,20 +302,71 @@ class IdentityReplacementNameRecordTest {
             dashPayConfig = mockk<DashPayConfig>(relaxed = true),
             dashSystemService = mockk<DashSystemService>(relaxed = true),
             sdkUsernameQueries = mockk<SdkUsernameQueries>(relaxed = true),
-            sdkProfileQueries = mockk<SdkProfileQueries>(relaxed = true),
+            sdkProfileQueries = mockk<SdkProfileQueries> {
+                coEvery { profileOfIdentityOrNull(identityId) } returns ownProfile
+            },
             sdkIdentityQueries = mockk(relaxed = true)
         )
-        val identity = recovered(primary = "brimoztest3", secondary = "replacement22").apply {
+    }
+
+    private fun recoveredWithBothNamesConfirmed() =
+        recovered(primary = "brimoztest3", secondary = "replacement22").apply {
             every { statusOfUsername(DpnsNames.normalizeLabel("replacement22")) } returns LegacyUsernameStatus.CONFIRMED
             every { statusOfUsername(DpnsNames.normalizeLabel("brimoztest3")) } returns LegacyUsernameStatus.CONFIRMED
-            every { getProfile() } returns null
         }
 
-        repository.recoverDashPayProfile(identity)
+    @Test
+    fun `profile recovery names the profile after the registered replacement, not the old secondary`() = runBlocking {
+        val profileDao = mockk<de.schildbach.wallet.database.dao.DashPayProfileDao>(relaxed = true)
+        val repository = repositoryRecoveringProfile(profileDao, ownProfile = Optional.empty())
+
+        repository.recoverDashPayProfile(recoveredWithBothNamesConfirmed())
 
         io.mockk.coVerify {
             // DashPayProfile.equals ignores the username: match it explicitly
             profileDao.insert(match { it.userId == identityId && it.username == "replacement22" })
         }
+    }
+
+    @Test
+    fun `profile recovery stores the profile Platform holds, read through the Kotlin SDK`() = runBlocking {
+        val profileDao = mockk<de.schildbach.wallet.database.dao.DashPayProfileDao>(relaxed = true)
+        val held = PlatformProfile(
+            ownerId = Identifier.from(identityId),
+            displayName = "Replacement",
+            publicMessage = "hello",
+            avatarUrl = "https://x/y.png",
+            createdAt = 1700000000000L,
+            updatedAt = 1700000001000L
+        )
+        val repository = repositoryRecoveringProfile(profileDao, ownProfile = Optional.of(held))
+        val identity = recoveredWithBothNamesConfirmed()
+
+        repository.recoverDashPayProfile(identity)
+
+        io.mockk.coVerify {
+            profileDao.insert(
+                match {
+                    it.userId == identityId && it.username == "replacement22" &&
+                        it.displayName == "Replacement" && it.publicMessage == "hello" &&
+                        it.avatarUrl == "https://x/y.png" && it.updatedAt == 1700000001000L
+                }
+            )
+        }
+        // the legacy client's profile read is not used
+        io.mockk.verify(exactly = 0) { identity.getProfile() }
+    }
+
+    @Test
+    fun `profile recovery that could not read the profile fails and stores no blank one`() {
+        // Unknown is not "no profile": a blank row would replace the profile the identity has.
+        val profileDao = mockk<de.schildbach.wallet.database.dao.DashPayProfileDao>(relaxed = true)
+        val repository = repositoryRecoveringProfile(profileDao, ownProfile = null)
+
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { repository.recoverDashPayProfile(recoveredWithBothNamesConfirmed()) }
+        }
+
+        io.mockk.coVerify(exactly = 0) { profileDao.insert(any()) }
     }
 }

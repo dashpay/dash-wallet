@@ -121,6 +121,7 @@ class PlatformRepo @Inject constructor(
 
         /** Why a DPNS read gave no answer. Unknown is an error, never "no such name". */
         private const val DPNS_UNAVAILABLE = "DPNS lookup unavailable"
+        private const val PROFILE_UNAVAILABLE = "profile lookup unavailable"
 
         /**
          * How long a `registerIdentity` call may run before the
@@ -528,40 +529,24 @@ class PlatformRepo @Inject constructor(
      */
     suspend fun updateDashPayProfile(userId: String): Boolean {
         try {
-            // Phase 3d (docs/kotlin-sdk-migration-plan.md): Kotlin-SDK read
-            // path behind USE_KOTLIN_SDK_DPNS_READS (default off). A null
-            // result means "flag off or SDK path failed" — fall through to
-            // the unchanged dashj-platform query; Optional.empty() is the
-            // SDK's definitive "no profile" (dashj parity: get returns null).
-            val sdkProfileDocument = sdkProfileQueries.getProfileDocumentOrNull(userId)
-            var profileDocument = if (sdkProfileDocument != null) {
-                sdkProfileDocument.orElse(null)
-            } else {
-                platform.profiles.get(userId)
-            }
-            if (profileDocument == null) {
-                // Tolerant fetch: this identity may be the wallet's own (or a
-                // peer's) contract-bound-key identity, whose shape the legacy
-                // CBOR cache cannot serialize; getIdentity recovers it uncached.
-                val identity = platform.getIdentity(userId)
-                if (identity != null) {
-                    profileDocument =
-                        platform.profiles.createProfileDocument("", "", "", null, null, identity)
-                } else {
-                    // there is no existing identity, so do nothing
-                    return false
-                }
-            }
+            // The profile through the Kotlin SDK. Null is unknown, not "no profile": it fails
+            // this refresh (the catch below) instead of storing a blank profile over the one
+            // the identity has. Optional.empty() is Platform's definite "no profile".
+            val platformProfile = checkNotNull(sdkProfileQueries.profileOfIdentityOrNull(userId)) {
+                PROFILE_UNAVAILABLE
+            }.orElse(null)
             // The identity's names through the Kotlin SDK. Null is unknown, not "no names":
             // it fails this refresh (the catch below) instead of reading as a nameless identity.
             val names = checkNotNull(sdkUsernameQueries.namesOfIdentityOrNull(userId)) {
                 DPNS_UNAVAILABLE
             }
 
+            // An identity with a name and no profile gets a blank one. One with no name gets
+            // nothing: that covers an identity that does not exist, which has neither.
             if (names.isNotEmpty()) {
                 val username = names[0].label
 
-                val profile = DashPayProfile.fromDocument(profileDocument, username)
+                val profile = platformProfile?.toDashPayProfile(username) ?: DashPayProfile(userId, username)
                 dashPayProfileDao.insert(profile)
                 return true
             }

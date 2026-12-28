@@ -18,7 +18,10 @@
 package de.schildbach.wallet.ui.dashpay
 
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.database.AppDatabase
+import de.schildbach.wallet.service.platform.PlatformService
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityQueries
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkVotingQueries
 import io.mockk.mockk
@@ -28,15 +31,18 @@ fun testPlatformRepo(
     walletApplication: WalletApplication = mockk(relaxed = true),
     sdkIdentityQueries: SdkIdentityQueries = mockk(relaxed = true),
     sdkUsernameQueries: SdkUsernameQueries = mockk(relaxed = true),
-    sdkVotingQueries: SdkVotingQueries = mockk(relaxed = true)
+    sdkVotingQueries: SdkVotingQueries = mockk(relaxed = true),
+    sdkProfileQueries: SdkProfileQueries = mockk(relaxed = true),
+    appDatabase: AppDatabase = mockk(relaxed = true),
+    platform: PlatformService = mockk(relaxed = true)
 ) = PlatformRepo(
     walletApplication = walletApplication,
-    appDatabase = mockk(relaxed = true),
-    platform = mockk(relaxed = true),
+    appDatabase = appDatabase,
+    platform = platform,
     dashPayConfig = mockk(relaxed = true),
     sdkUsernameQueries = sdkUsernameQueries,
     sdkVotingQueries = sdkVotingQueries,
-    sdkProfileQueries = mockk(relaxed = true),
+    sdkProfileQueries = sdkProfileQueries,
     identityCreationStatus = mockk(relaxed = true),
     sdkIdentityQueries = sdkIdentityQueries
 )
