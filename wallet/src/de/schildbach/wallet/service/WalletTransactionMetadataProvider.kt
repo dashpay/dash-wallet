@@ -89,6 +89,12 @@ class WalletTransactionMetadataProvider @Inject constructor(
          */
         private val directionRepairMutex = kotlinx.coroutines.sync.Mutex()
 
+        /**
+         * Held while a gift card is saved, or read, and queued for the network, across every instance: the
+         * last change queued wins there, so an older copy of a card must not be queued after a newer one.
+         */
+        internal val giftCardQueueMutex = kotlinx.coroutines.sync.Mutex()
+
         /** Row types whose value and direction come from counting the inputs (or from nothing). */
         private val REPAIRABLE_TYPES = setOf(
             TransactionCategory.Sent,
@@ -641,7 +647,9 @@ class WalletTransactionMetadataProvider @Inject constructor(
             // The order is saved before it is paid. Queued now, not when the card arrives, or a wallet
             // restored before then has a gift card payment without its merchant, price or order id. A
             // failure is thrown: the payment's recovery record is then kept, and marks it again
-            giftCardDao.getCardForTransaction(txId.bytes).forEach { queueGiftCardData(it) }
+            giftCardQueueMutex.withLock {
+                giftCardDao.getCardForTransaction(txId.bytes).forEach { queueGiftCardData(it) }
+            }
         }
 
         if (!iconUrl.isNullOrEmpty()) {
@@ -702,12 +710,14 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override suspend fun updateGiftCardMetadata(giftCard: GiftCard) {
-        // the caller may know only a part of the card: the rest is kept
-        val merged = giftCardDao.mergeGiftCard(giftCard)
+        giftCardQueueMutex.withLock {
+            // the caller may know only a part of the card: the rest is kept
+            val merged = giftCardDao.mergeGiftCard(giftCard, keepMerchantName = true)
 
-        // use the merged values: the incoming card may be partially populated and
-        // must not overwrite fields the stored row already has with nulls
-        queueGiftCardData(merged)
+            // use the merged values: the incoming card may be partially populated and
+            // must not overwrite fields the stored row already has with nulls
+            queueGiftCardData(merged)
+        }
     }
 
     /**
@@ -734,9 +744,11 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override suspend fun updateGiftCardBarcode(txId: TxId, index: Int, barcodeValue: String, barcodeFormat: BarcodeFormat) {
-        giftCardDao.updateBarcode(txId.bytes, index, barcodeValue, barcodeFormat)
-        if (index == 0) {
-            transactionMetadataChangeCacheDao.insertBarcode(txId, barcodeValue, barcodeFormat.toString(), index)
+        giftCardQueueMutex.withLock {
+            giftCardDao.updateBarcode(txId.bytes, index, barcodeValue, barcodeFormat)
+            if (index == 0) {
+                transactionMetadataChangeCacheDao.insertBarcode(txId, barcodeValue, barcodeFormat.toString(), index)
+            }
         }
     }
 
@@ -1045,7 +1057,7 @@ class WalletTransactionMetadataProvider @Inject constructor(
         // Any one field counts: a saved change can have only what is new, such as the price
         if (giftCard == GiftCard(giftCard.txId, index = giftCard.index)) return
 
-        giftCardDao.mergeGiftCard(giftCard)
+        giftCardDao.mergeGiftCard(giftCard, keepMerchantName = false)
     }
 
     override suspend fun clear() {

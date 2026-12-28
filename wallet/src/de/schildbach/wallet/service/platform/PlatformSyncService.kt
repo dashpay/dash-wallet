@@ -48,6 +48,7 @@ import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.security.SecurityGuardException
 import de.schildbach.wallet.service.BlockchainService
 import de.schildbach.wallet.service.BlockchainServiceImpl
+import de.schildbach.wallet.service.WalletTransactionMetadataProvider
 import de.schildbach.wallet.service.platform.sdk.LEGACY_CONTACT_QUERY_TIMEOUT_MS
 import de.schildbach.wallet.service.platform.sdk.boundedLegacyPlatformQuery
 import de.schildbach.wallet.service.platform.sdk.CutoverTxSeamService
@@ -75,6 +76,7 @@ import de.schildbach.wallet_test.BuildConfig
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.coinjoin.utils.CoinJoinTransactionType
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
@@ -2527,8 +2529,6 @@ class PlatformSynchronizationService @Inject constructor(
                 if (tx.updateTimeMillis >= alreadySaved) {
                     val txHash = Sha256Hash.wrap(tx.txId)
                     transactionMetadataProvider.getTransactionMetadataToPublish(txHash.toTxId())?.let { metadata ->
-                        val giftCard = giftCardDao.getCardForTransaction(txHash.bytes)
-
                         // make sure it is not already saved?
 
                         val previouslySaved = transactionMetadataDocumentDao.getTransactionMetadata(txHash.toTxId())
@@ -2537,15 +2537,19 @@ class PlatformSynchronizationService @Inject constructor(
                         val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
                         log.info("publish: merged saved: {}", saved)
 
-                        val metadataItem = TransactionMetadataCacheItem(
-                            metadata,
-                            giftCard.firstOrNull()
-                        )
-                        log.info("publish: item: {}", metadataItem)
-                        val diff = metadataItem - saved
-                        log.info("publish: diff: {}", diff)
-                        if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
-                            transactionMetadataChangeCacheDao.insert(diff)
+                        // read and queued in one step: a card delivered in between must not be queued first
+                        WalletTransactionMetadataProvider.giftCardQueueMutex.withLock {
+                            val giftCard = giftCardDao.getCardForTransaction(txHash.bytes)
+                            val metadataItem = TransactionMetadataCacheItem(
+                                metadata,
+                                giftCard.firstOrNull()
+                            )
+                            log.info("publish: item: {}", metadataItem)
+                            val diff = metadataItem - saved
+                            log.info("publish: diff: {}", diff)
+                            if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
+                                transactionMetadataChangeCacheDao.insert(diff)
+                            }
                         }
                         itemsToSave++
                     }

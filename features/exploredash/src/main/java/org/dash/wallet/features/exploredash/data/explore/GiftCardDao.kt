@@ -52,16 +52,20 @@ interface GiftCardDao {
      * written in one transaction: a delivery and a restore of the same card can come at the same moment, and
      * neither may write back a row read before the other's change.
      *
+     * @param keepMerchantName whether a stored merchant name stays, so that [giftCard]'s only fills in a missing one
      * @return the card as stored
      */
     @Transaction
-    suspend fun mergeGiftCard(giftCard: GiftCard): GiftCard {
+    suspend fun mergeGiftCard(giftCard: GiftCard, keepMerchantName: Boolean): GiftCard {
         val stored = getCardForTransaction(giftCard.txId.bytes).find { it.index == giftCard.index }
         if (stored == null) {
             insertGiftCard(giftCard)
             return giftCard
         }
-        return stored.updatedWith(giftCard).also { updateGiftCard(it) }
+        val merged = stored.updatedWith(giftCard)
+        if (keepMerchantName && stored.merchantName.isNotBlank()) merged.merchantName = stored.merchantName
+        updateGiftCard(merged)
+        return merged
     }
 
     @Query("SELECT COUNT(*) FROM gift_cards WHERE txId = :txId")

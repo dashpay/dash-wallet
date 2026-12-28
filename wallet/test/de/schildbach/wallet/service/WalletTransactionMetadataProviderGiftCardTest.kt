@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.bitcoinj.core.Sha256Hash
 import de.schildbach.wallet.data.WalletData
 import org.bitcoinj.core.Transaction
@@ -420,6 +421,61 @@ class WalletTransactionMetadataProviderGiftCardTest {
                 giftCardDao.getCardForTransaction(card.txId.bytes).single()
             )
         }
+    }
+
+    @Test
+    fun `an older barcode is not queued after a newer one`() = runBlocking<Unit> {
+        val queued = java.util.Collections.synchronizedList(mutableListOf<String?>())
+        coEvery {
+            cacheDao.insertGiftCardData(
+                any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()
+            )
+        } answers { queued.add(arg(10)) }
+        coEvery { cacheDao.insertBarcode(any(), any(), any(), any(), any()) } answers { queued.add(arg(1)) }
+        // the first writer stops between saving the card and queuing it
+        val saved = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        coEvery { metadataDao.load(txId) } coAnswers {
+            saved.complete(Unit)
+            resume.await()
+            null
+        }
+
+        withContext(Dispatchers.IO) {
+            launch {
+                provider.updateGiftCardMetadata(
+                    GiftCard(txId, barcodeValue = "old", barcodeFormat = BarcodeFormat.CODE_128)
+                )
+            }
+            saved.await()
+            val second = launch { provider.updateGiftCardBarcode(txId, 0, "new", BarcodeFormat.CODE_128) }
+            // time enough for the second to overtake the first, if it could
+            withTimeoutOrNull(500) { second.join() }
+            resume.complete(Unit)
+        }
+
+        assertEquals("new", stored().single().barcodeValue)
+        assertEquals(listOf("old", "new"), queued.toList())
+    }
+
+    @Test
+    fun `the merchant a delivery names fills in a missing name and replaces no saved one`() = runBlocking<Unit> {
+        giftCardDao.insertGiftCard(GiftCard(txId, note = "order-1"))
+
+        provider.updateGiftCardMetadata(GiftCard(txId, merchantName = "Acme", number = "1"))
+        assertEquals("Acme", stored().single().merchantName)
+
+        provider.updateGiftCardMetadata(GiftCard(txId, merchantName = "Acme $25 card", pin = "9"))
+        assertEquals(GiftCard(txId, "Acme", number = "1", pin = "9", note = "order-1"), stored().single())
+
+        // a name restored from the network is a saved one too, and can be newer
+        provider.syncPlatformMetadata(
+            txId,
+            mockk<TransactionMetadata>(relaxed = true),
+            GiftCard(txId, merchantName = "Acme Inc"),
+            null
+        )
+        assertEquals("Acme Inc", stored().single().merchantName)
     }
 
     @Test

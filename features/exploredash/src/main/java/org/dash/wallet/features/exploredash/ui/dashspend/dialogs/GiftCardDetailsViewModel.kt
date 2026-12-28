@@ -1100,12 +1100,13 @@ class GiftCardDetailsViewModel @Inject constructor(
 
     private fun savedCard(index: Int): GiftCard? = uiState.value.giftCards.find { it.index == index }
 
-    /** Saves the [number] of [card], with the pin and value that [delivered] gives. */
+    /** Saves the [number] of [card], with the pin and value that [delivered] gives, and the merchant if it has none. */
     private suspend fun updateGiftCard(card: GiftCard, number: String, delivered: GiftCardInfo) {
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
                 GiftCard.fromHex(
                     txId = transactionId,
+                    merchantName = delivered.merchantName?.takeIf { it.isNotBlank() }.orEmpty(),
                     index = card.index,
                     price = delivered.cardValue,
                     number = number,
@@ -1117,7 +1118,7 @@ class GiftCardDetailsViewModel @Inject constructor(
         logOnPurchaseEvents(card)
     }
 
-    /** Saves the link of [card], with the challenge and value that [delivered] gives. */
+    /** Saves the link of [card], with the challenge and value that [delivered] gives, and the merchant if it has none. */
     private suspend fun updateGiftCardWithURL(
         card: GiftCard,
         redeemUrl: String,
@@ -1129,6 +1130,7 @@ class GiftCardDetailsViewModel @Inject constructor(
             metadataProvider.updateGiftCardMetadata(
                 GiftCard.fromHex(
                     txId = transactionId,
+                    merchantName = delivered.merchantName?.takeIf { it.isNotBlank() }.orEmpty(),
                     index = card.index,
                     price = delivered.cardValue,
                     merchantUrl = redeemUrl,

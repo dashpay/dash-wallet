@@ -274,6 +274,30 @@ class GiftCardDetailsViewModelTest {
     }
 
     @Test
+    fun aDelivery_namesTheMerchant_ofACardRestoredWithoutIt() = runTest(dispatcher) {
+        val restoredCard = GiftCard.fromHex(txId, note = orderId)
+        every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
+        coEvery { giftCardDao.getCardForTransaction(any()) } returns listOf(restoredCard)
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+        val numberCard = deliveredInfo("1111").copy(merchantName = "Brinker")
+        val linkCard = numberCard.copy(cardNumber = null, cardPin = null, redeemUrl = "https://redeem")
+
+        listOf(numberCard, linkCard).forEach { delivered ->
+            coEvery { ctxRepository.getGiftCard(orderId) } returns listOf(delivered)
+            val saved = mutableListOf<GiftCard>()
+            coEvery { metadataProvider.updateGiftCardMetadata(capture(saved)) } returns Unit
+
+            val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+            viewModel.init(txId)
+            awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+            assertEquals("Brinker", saved.single().merchantName)
+        }
+        // it was bought before the restore: not a purchase now
+        verify(exactly = 0) { analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, any()) }
+    }
+
+    @Test
     fun aDelivery_savesOnlyWhatTheProviderGave_soTheScreensOlderCopyIsNotWrittenBack() = runTest(dispatcher) {
         coEvery { ctxRepository.getGiftCard(orderId) } returns listOf(deliveredInfo("1111"))
         val saved = mutableListOf<GiftCard>()

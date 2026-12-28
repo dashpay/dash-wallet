@@ -173,6 +173,13 @@ class TxMetadataToPublishTest {
             order = "order-1", giftCardChallenge = "secret-code"
         )
 
+        val metadata = org.dash.wallet.common.data.entity.TransactionMetadata(
+            txId, 1L, org.dash.wallet.common.money.Coin.COIN,
+            org.dash.wallet.common.transactions.TransactionCategory.Sent, memo = "secret-memo", service = "ctx"
+        )
+        assertEquals(false, "secret-memo" in metadata.toString())
+        assertEquals(true, "$txId" in metadata.toString() && "service=ctx" in metadata.toString())
+
         listOf(item.toString(), document.toString()).forEach { text ->
             assertEquals(emptyList<String>(), secrets.filter { it in text })
             // still useful for support
