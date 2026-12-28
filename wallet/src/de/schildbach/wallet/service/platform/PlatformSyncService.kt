@@ -48,6 +48,7 @@ import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.security.SecurityGuardException
 import de.schildbach.wallet.service.BlockchainService
 import de.schildbach.wallet.service.BlockchainServiceImpl
+import de.schildbach.wallet.service.WalletTransactionMetadataProvider
 import de.schildbach.wallet.service.platform.sdk.LEGACY_CONTACT_QUERY_TIMEOUT_MS
 import de.schildbach.wallet.service.platform.sdk.boundedLegacyPlatformQuery
 import de.schildbach.wallet.service.platform.sdk.CutoverTxSeamService
@@ -75,6 +76,7 @@ import de.schildbach.wallet_test.BuildConfig
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.sync.withLock
 import org.bitcoinj.coinjoin.utils.CoinJoinTransactionType
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
@@ -1998,7 +2000,8 @@ class PlatformSynchronizationService @Inject constructor(
         // lastItem.createdAt?.let {
         //    configuration.txMetadataUpdateTime = it
         // }
-        log.info("processing TxMetadataDocuments: {}", items.toString())
+        // ids only: the items hold gift card numbers and pins
+        log.info("processing TxMetadataDocuments: {}", items.map { (doc, _) -> doc.id })
 
         var docsNew = 0
         var docsAlreadyHeld = 0
@@ -2259,10 +2262,10 @@ class PlatformSynchronizationService @Inject constructor(
 
                             log.info("syncing metadata with platform updates: $updatedMetadata")
                             transactionMetadataProvider.syncPlatformMetadata(txIdAsHash.toTxId(), updatedMetadata, giftCard, iconUrl)
-                            log.info("adding TxMetadataItem: {}", metadata)
+                            log.info("adding TxMetadataItem of {}", txIdAsHash)
                             transactionMetadataDocumentDao.insert(metadataDocumentRecord)
                         } else {
-                            log.info("not adding TxMetadataItem: {} since it is empty", metadata)
+                            log.info("not adding a TxMetadataItem of {} since it is empty", doc.id)
                         }
                     }
 
@@ -2526,8 +2529,6 @@ class PlatformSynchronizationService @Inject constructor(
                 if (tx.updateTimeMillis >= alreadySaved) {
                     val txHash = Sha256Hash.wrap(tx.txId)
                     transactionMetadataProvider.getTransactionMetadataToPublish(txHash.toTxId())?.let { metadata ->
-                        val giftCard = giftCardDao.getCardForTransaction(txHash.bytes)
-
                         // make sure it is not already saved?
 
                         val previouslySaved = transactionMetadataDocumentDao.getTransactionMetadata(txHash.toTxId())
@@ -2536,15 +2537,19 @@ class PlatformSynchronizationService @Inject constructor(
                         val saved = mergeTransactionMetadataDocuments(txHash, previouslySaved)
                         log.info("publish: merged saved: {}", saved)
 
-                        val metadataItem = TransactionMetadataCacheItem(
-                            metadata,
-                            giftCard.firstOrNull()
-                        )
-                        log.info("publish: item: {}", metadataItem)
-                        val diff = metadataItem - saved
-                        log.info("publish: diff: {}", diff)
-                        if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
-                            transactionMetadataChangeCacheDao.insert(diff)
+                        // read and queued in one step: a card delivered in between must not be queued first
+                        WalletTransactionMetadataProvider.giftCardQueueMutex.withLock {
+                            val giftCard = giftCardDao.getCardForTransaction(txHash.bytes)
+                            val metadataItem = TransactionMetadataCacheItem(
+                                metadata,
+                                giftCard.firstOrNull()
+                            )
+                            log.info("publish: item: {}", metadataItem)
+                            val diff = metadataItem - saved
+                            log.info("publish: diff: {}", diff)
+                            if (diff.isNotEmpty() && !transactionMetadataChangeCacheDao.has(diff)) {
+                                transactionMetadataChangeCacheDao.insert(diff)
+                            }
                         }
                         itemsToSave++
                     }
@@ -2569,7 +2574,6 @@ class PlatformSynchronizationService @Inject constructor(
             return TxMetadataSaveInfo.NONE
         }
         log.info("publishing updates to tx metadata items before $before")
-        val itemsToPublish = hashMapOf<org.dash.wallet.common.data.TxId, TransactionMetadataCacheItem>()
         val changedItems = transactionMetadataChangeCacheDao.getCachedItemsBefore(before)
 
         if (changedItems.isEmpty()) {
@@ -2579,71 +2583,8 @@ class PlatformSynchronizationService @Inject constructor(
         val saveSettings = dashPayConfig.getTransactionMetadataSettings()
 
         log.info("preparing to [publish] ${changedItems.size} tx metadata changes to platform")
+        val itemsToPublish = metadataToPublish(changedItems, saveSettings, saveAll)
 
-        for (changedItem in changedItems) {
-            if (itemsToPublish.containsKey(changedItem.txId)) {
-                val item = itemsToPublish[changedItem.txId]!!
-
-                if (saveSettings.shouldSavePrivateMemos(saveAll)) {
-                    changedItem.memo?.let { memo ->
-                        item.memo = memo
-                    }
-                }
-                if (saveSettings.shouldSaveExchangeRates(saveAll)) {
-                    if (changedItem.rate != null && changedItem.currencyCode != null) {
-                        item.rate = changedItem.rate
-                        item.currencyCode = changedItem.currencyCode
-                    }
-                    changedItem.sentTimestamp?.let { timestamp ->
-                        item.sentTimestamp = timestamp
-                    }
-                }
-                if (saveSettings.shouldSaveTaxCategory(saveAll)) {
-                    changedItem.taxCategory?.let { taxCategory ->
-                        item.taxCategory = taxCategory
-                    }
-                }
-                if (saveSettings.shouldSavePaymentCategory(saveAll)) {
-                    changedItem.service?.let { service ->
-                        item.service = service
-                    }
-                }
-                if (saveSettings.shouldSaveGiftcardInfo(saveAll)) {
-                    changedItem.customIconUrl?.let { customIconUrl ->
-                        item.customIconUrl = customIconUrl
-                    }
-                    changedItem.giftCardNumber?.let { giftCardNumber ->
-                        item.giftCardNumber = giftCardNumber
-                    }
-                    changedItem.giftCardPin?.let { giftCardPin ->
-                        item.giftCardPin = giftCardPin
-                    }
-                    changedItem.merchantName?.let { merchantName ->
-                        item.merchantName = merchantName
-                    }
-                    changedItem.originalPrice?.let { originalPrice ->
-                        item.originalPrice = originalPrice
-                    }
-                    changedItem.barcodeValue?.let { barcodeValue ->
-                        item.barcodeValue = barcodeValue
-                    }
-                    changedItem.barcodeFormat?.let { barcodeFormat ->
-                        item.barcodeFormat = barcodeFormat
-                    }
-                    changedItem.merchantUrl?.let { merchantUrl ->
-                        item.merchantUrl = merchantUrl
-                    }
-                    changedItem.order?.let { order ->
-                        item.order = order
-                    }
-                    changedItem.giftCardChallenge?.let { giftCardChallenge ->
-                        item.giftCardChallenge = giftCardChallenge
-                    }
-                }
-            } else {
-                itemsToPublish[changedItem.txId] = changedItem
-            }
-        }
         progressListener?.invoke(10)
         var itemsSaved = 0
         val itemsToSave = changedItems.size

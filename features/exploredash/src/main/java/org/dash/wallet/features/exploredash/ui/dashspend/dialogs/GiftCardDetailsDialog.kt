@@ -426,7 +426,14 @@ private fun MerchantHeader(uiState: GiftCardUIState) {
 
         Column(modifier = Modifier.padding(start = 15.dp)) {
             Text(
-                text = uiState.giftCard?.merchantName ?: "",
+                text = uiState.giftCard?.merchantName.orEmpty().ifEmpty {
+                    // CardsRelay doesn't name the merchant of an order looked up after a restore
+                    if (uiState.giftCard != null || uiState.noSavedCard) {
+                        stringResource(R.string.explore_payment_gift_card)
+                    } else {
+                        ""
+                    }
+                },
                 style = MyTheme.Typography.BodyMediumMedium,
                 color = colors.textPrimary
             )
@@ -467,6 +474,8 @@ private fun GiftCardItemCard(
         }
     }
 
+    // left empty while it isn't known, never shown as $0.00
+    val price = giftCard?.price?.takeIf { it > 0.0 }?.let { currencyFormat.format(it) }.orEmpty()
     val hasNumber = !giftCard?.number.isNullOrEmpty()
     val hasPin = !giftCard?.pin.isNullOrEmpty()
     val hasMerchantUrl = !giftCard?.merchantUrl.isNullOrEmpty()
@@ -497,12 +506,12 @@ private fun GiftCardItemCard(
             // Original purchase row
             ListItem(
                 label = stringResource(R.string.purchase_original_purchase),
-                trailingText = currencyFormat.format(giftCard?.price ?: 0.0)
+                trailingText = price
             )
         } else {
             ListItem(
                 label = stringResource(R.string.purchase_original_purchase),
-                trailingText = currencyFormat.format(giftCard?.price ?: 0.0),
+                trailingText = price,
                 trailingActionText = stringResource(R.string.purchase_check_current_balance),
                 onTrailingActionClick = { onBalanceCheck() }
             )

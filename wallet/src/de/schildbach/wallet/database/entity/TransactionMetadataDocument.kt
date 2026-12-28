@@ -42,4 +42,16 @@ data class TransactionMetadataDocument(
     var order: String? = null,
     var giftCardChallenge: String? = null,
     var index: Int? = null
-)
+) {
+    /** For the log, which goes into support reports: what redeems the card, and the memo, are left out. */
+    override fun toString(): String {
+        fun hidden(value: String?) = value?.let { "[REDACTED]" }
+        return "TransactionMetadataDocument(txId=$txId, timestamp=$timestamp, sentTimestamp=$sentTimestamp, " +
+            "taxCategory=$taxCategory, currencyCode=$currencyCode, rate=$rate, memo=${hidden(memo)}, " +
+            "service=$service, customIconUrl=$customIconUrl, giftCardNumber=${hidden(giftCardNumber)}, " +
+            "giftCardPin=${hidden(giftCardPin)}, merchantName=$merchantName, originalPrice=$originalPrice, " +
+            "barcodeValue=${hidden(barcodeValue)}, barcodeFormat=$barcodeFormat, " +
+            "merchantUrl=${hidden(merchantUrl)}, order=$order, " +
+            "giftCardChallenge=${hidden(giftCardChallenge)}, index=$index)"
+    }
+}

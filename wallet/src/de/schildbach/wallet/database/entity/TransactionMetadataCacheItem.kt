@@ -65,8 +65,9 @@ data class TransactionMetadataCacheItem(
         customIconUrl,
         giftCard?.number,
         giftCard?.pin,
-        giftCard?.merchantName,
-        giftCard?.price,
+        // an unknown name or price must not replace one saved earlier
+        giftCard?.merchantName?.ifEmpty { null },
+        giftCard?.price?.takeIf { it != 0.0 },
         giftCard?.barcodeValue,
         giftCard?.barcodeFormat?.toString(),
         giftCard?.merchantUrl,
@@ -74,6 +75,18 @@ data class TransactionMetadataCacheItem(
         giftCard?.redeemUrlChallenge,
         giftCard?.index
     )
+
+    /** For the log, which goes into support reports: what redeems the card, and the memo, are left out. */
+    override fun toString(): String {
+        fun hidden(value: String?) = value?.let { "[REDACTED]" }
+        return "TransactionMetadataCacheItem(txId=$txId, cacheTimestamp=$cacheTimestamp, sentTimestamp=$sentTimestamp, " +
+            "taxCategory=$taxCategory, currencyCode=$currencyCode, rate=$rate, memo=${hidden(memo)}, " +
+            "service=$service, customIconUrl=$customIconUrl, giftCardNumber=${hidden(giftCardNumber)}, " +
+            "giftCardPin=${hidden(giftCardPin)}, merchantName=$merchantName, originalPrice=$originalPrice, " +
+            "barcodeValue=${hidden(barcodeValue)}, barcodeFormat=$barcodeFormat, " +
+            "merchantUrl=${hidden(merchantUrl)}, order=$order, " +
+            "giftCardChallenge=${hidden(giftCardChallenge)}, index=$index)"
+    }
 
     fun isNotEmpty(): Boolean {
         return taxCategory != null || !memo.isNullOrEmpty() ||
@@ -90,13 +103,15 @@ data class TransactionMetadataCacheItem(
         if (other.txId != txId) {
             throw IllegalArgumentException("other has a different txId ${other.txId} (other) != $txId (this)")
         }
+        // a rate means nothing without its currency: when one changed, both are kept
+        val sameRate = rate == other.rate && currencyCode == other.currencyCode
         return TransactionMetadataCacheItem(
             System.currentTimeMillis(),
             txId,
             sentTimestamp = if (sentTimestamp == other.sentTimestamp) null else sentTimestamp,
             taxCategory = if (taxCategory == other.taxCategory) null else taxCategory,
-            currencyCode = if (currencyCode == other.currencyCode) null else currencyCode,
-            rate = if (rate == other.rate) null else rate,
+            currencyCode = if (sameRate) null else currencyCode,
+            rate = if (sameRate) null else rate,
             memo = if (memo == other.memo) null else memo,
             service = if (service == other.service) null else service,
             customIconUrl = if (customIconUrl == other.customIconUrl) null else customIconUrl,
@@ -125,9 +140,9 @@ data class TransactionMetadataCacheItem(
                     this.giftCardPin == giftCard.pin &&
                     this.barcodeValue == giftCard.barcodeValue &&
                     this.barcodeFormat == giftCard.barcodeFormat.toString() &&
-                    this.merchantName == giftCard.merchantName &&
+                    this.merchantName.orEmpty() == giftCard.merchantName &&
                     this.merchantUrl == giftCard.merchantUrl &&
-                    this.originalPrice == giftCard.price &&
+                    (this.originalPrice ?: 0.0) == giftCard.price &&
                     this.order == giftCard.note &&
                     this.giftCardChallenge == giftCard.redeemUrlChallenge &&
                     this.index == giftCard.index

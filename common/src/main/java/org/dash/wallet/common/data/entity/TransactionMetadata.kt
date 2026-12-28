@@ -49,6 +49,14 @@ data class TransactionMetadata(
     /** [customIconId] as a hex string; dashj-free accessor. */
     val customIconIdHex: String? get() = customIconId?.toString()
 
+    /** For the log, which goes into support reports: the private memo is left out. */
+    override fun toString(): String {
+        val hiddenMemo = if (memo.isEmpty()) "" else "[REDACTED]"
+        return "TransactionMetadata(txId=$txId, timestamp=$timestamp, value=$value, type=$type, " +
+            "taxCategory=$taxCategory, currencyCode=$currencyCode, rate=$rate, memo=$hiddenMemo, " +
+            "service=$service, customIconId=$customIconId)"
+    }
+
     fun isNotEmpty(): Boolean {
         return timestamp != 0L || taxCategory != null || memo.isNotEmpty() || currencyCode != null ||
             rate != null || service != null || customIconId != null

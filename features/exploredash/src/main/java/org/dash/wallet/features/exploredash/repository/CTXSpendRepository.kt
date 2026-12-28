@@ -278,6 +278,8 @@ class CTXSpendRepository @Inject constructor(
                 redeemUrlChallenge = response.redeemUrlChallenge,
                 fiatAmount = response.fiatAmount,
                 fiatCurrency = response.fiatCurrency,
+                // the card ordered: its value is what was asked for
+                cardFiatAmount = response.cardFiatAmount?.takeIf { it.isNotBlank() } ?: fiatAmount,
                 paymentUrls = response.paymentUrls
             )
         )
@@ -307,6 +309,7 @@ class CTXSpendRepository @Inject constructor(
                     redeemUrlChallenge = card.redeemUrlChallenge,
                     fiatAmount = card.fiatAmount,
                     fiatCurrency = card.fiatCurrency,
+                    cardFiatAmount = card.cardFiatAmount,
                     paymentUrls = card.paymentUrls
                 )
             )
@@ -359,6 +362,7 @@ class CTXSpendRepository @Inject constructor(
                     redeemUrlChallenge = response.redeemUrlChallenge,
                     fiatAmount = response.fiatAmount,
                     fiatCurrency = response.fiatCurrency,
+                    cardFiatAmount = response.cardFiatAmount,
                     paymentUrls = response.paymentUrls
                 )
             )

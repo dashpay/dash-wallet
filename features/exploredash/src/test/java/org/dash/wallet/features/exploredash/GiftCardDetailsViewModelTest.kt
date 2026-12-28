@@ -17,11 +17,13 @@
 package org.dash.wallet.features.exploredash
 
 import androidx.lifecycle.viewModelScope
+import com.google.zxing.BarcodeFormat
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,9 +111,9 @@ class GiftCardDetailsViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun viewModel() = GiftCardDetailsViewModel(
+    private fun viewModel(applicationScope: CoroutineScope = mockk(relaxed = true)) = GiftCardDetailsViewModel(
         mockk(relaxed = true),
-        mockk(relaxed = true),
+        applicationScope,
         giftCardDao,
         metadataProvider,
         analyticsService,
@@ -244,6 +246,72 @@ class GiftCardDetailsViewModelTest {
     }
 
     @Test
+    fun aCtxPayment_restoredWithoutItsCard_isLookedUp_andItsCardSaved() = runTest(dispatcher) {
+        val rows = MutableStateFlow<List<GiftCard>>(emptyList())
+        every { giftCardDao.observeCardForTransaction(any()) } returns rows
+        coEvery { giftCardDao.getCardForTransaction(any()) } answers { rows.value }
+        coEvery { giftCardDao.insertGiftCards(any()) } answers { rows.value = firstArg() }
+        coEvery { metadataProvider.updateGiftCardMetadata(any()) } answers {
+            rows.value = rows.value.map { it.updatedWith(firstArg()) }
+        }
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+        coEvery { ctxRepository.getGiftCardByTxId(any()) } returns listOf(
+            deliveredInfo("1111").copy(merchantName = "Brinker", fiatAmount = "4.75", cardFiatAmount = "5.00")
+        )
+
+        val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        // its value, not the 4.75 paid for it
+        val expected = GiftCard.fromHex(txId, "Brinker", 5.0, number = "1111", pin = "9", note = orderId)
+        assertEquals(expected, rows.value.single())
+        assertEquals("1111", viewModel.uiState.value.giftCard?.number)
+        assertTrue(viewModel.uiState.value.pollingStopped)
+        coVerify { metadataProvider.updateGiftCardBarcode(any<TxId>(), 0, "1111", any()) }
+        // it was bought before the restore: not a purchase now
+        verify(exactly = 0) { analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, any()) }
+    }
+
+    @Test
+    fun aDelivery_namesTheMerchant_ofACardRestoredWithoutIt() = runTest(dispatcher) {
+        val restoredCard = GiftCard.fromHex(txId, note = orderId)
+        every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
+        coEvery { giftCardDao.getCardForTransaction(any()) } returns listOf(restoredCard)
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+        val numberCard = deliveredInfo("1111").copy(merchantName = "Brinker")
+        val linkCard = numberCard.copy(cardNumber = null, cardPin = null, redeemUrl = "https://redeem")
+
+        listOf(numberCard, linkCard).forEach { delivered ->
+            coEvery { ctxRepository.getGiftCard(orderId) } returns listOf(delivered)
+            val saved = mutableListOf<GiftCard>()
+            coEvery { metadataProvider.updateGiftCardMetadata(capture(saved)) } returns Unit
+
+            val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+            viewModel.init(txId)
+            awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+            assertEquals("Brinker", saved.single().merchantName)
+        }
+        // it was bought before the restore: not a purchase now
+        verify(exactly = 0) { analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, any()) }
+    }
+
+    @Test
+    fun aDelivery_savesOnlyWhatTheProviderGave_soTheScreensOlderCopyIsNotWrittenBack() = runTest(dispatcher) {
+        coEvery { ctxRepository.getGiftCard(orderId) } returns listOf(deliveredInfo("1111"))
+        val saved = mutableListOf<GiftCard>()
+        coEvery { metadataProvider.updateGiftCardMetadata(capture(saved)) } returns Unit
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+
+        val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        assertEquals(GiftCard.fromHex(txId, number = "1111", pin = "9"), saved.first())
+    }
+
+    @Test
     fun aRestoredCard_ofAnotherProvider_withoutAnOrderId_isNotPolled() = runTest(dispatcher) {
         val restoredCard = GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0)
         every { giftCardDao.observeCardForTransaction(any()) } returns flowOf(listOf(restoredCard))
@@ -260,6 +328,151 @@ class GiftCardDetailsViewModelTest {
         coVerify(exactly = 0) { piggyCardsRepository.getGiftCardByTxId(any()) }
         coVerify(exactly = 0) { ctxRepository.getGiftCard(any()) }
         coVerify(exactly = 0) { ctxRepository.getGiftCardByTxId(any()) }
+    }
+
+    /** A delivered PiggyCards card that is alone, as a restore leaves the first card of an order. */
+    private fun restoredFirstCard(): MutableStateFlow<List<GiftCard>> {
+        val rows = MutableStateFlow(
+            listOf(GiftCard.fromHex(txId, merchantName = "Brinker", price = 5.0, number = "1111", note = orderId))
+        )
+        every { metadata.service } returns ServiceName.PiggyCards
+        every { giftCardDao.observeCardForTransaction(any()) } returns rows
+        coEvery { giftCardDao.getCardForTransaction(any()) } answers { rows.value }
+        coEvery { giftCardDao.insertGiftCards(any()) } answers { rows.value = rows.value + firstArg<List<GiftCard>>() }
+        coEvery { metadataProvider.updateGiftCardBarcode(any<TxId>(), any(), any(), any()) } returns Unit
+        coEvery { piggyCardsRepository.isUserSignedIn() } returns true
+        return rows
+    }
+
+    private fun deliveredInfo(number: String) =
+        GiftCardInfo(orderId, status = GiftCardStatus.FULFILLED, cardNumber = number, cardPin = "9")
+
+    @Test
+    fun aDeliveredCardRestoredAlone_getsTheOtherCardsOfItsOrder() = runTest(dispatcher) {
+        val rows = restoredFirstCard()
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } returns
+            listOf(deliveredInfo("1111"), deliveredInfo("2222"))
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.giftCards.size == 2 }
+        step(40)
+
+        val (first, second) = rows.value
+        assertEquals("1111", first.number)
+        assertEquals(1, second.index)
+        assertEquals("2222", second.number)
+        assertEquals("9", second.pin)
+        assertEquals("Brinker", second.merchantName)
+        assertEquals(orderId, second.note)
+        // an order can mix values, and the answer has none
+        assertEquals(0.0, second.price, 0.0)
+        // asked once, and not counted as a purchase
+        coVerify(exactly = 1) { piggyCardsRepository.getGiftCard(orderId) }
+        verify(exactly = 0) { analyticsService.logEvent(any(), any()) }
+    }
+
+    @Test
+    fun theOtherCardsOfAnOrder_areSavedWithTheirBarcodes_inOneStep() = runTest(dispatcher) {
+        restoredFirstCard()
+        val saved = mutableListOf<List<GiftCard>>()
+        // the app is closed right after the rows are saved: they are not asked for again
+        coEvery { giftCardDao.insertGiftCards(capture(saved)) } returns Unit
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } returns listOf(
+            deliveredInfo("1111"),
+            deliveredInfo("2222").copy(
+                barcodeUrl = null,
+                barcodeContent = "990022",
+                barcodeFormat = BarcodeFormat.QR_CODE
+            )
+        )
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        awaitState(viewModel) { saved.isNotEmpty() }
+
+        val card = saved.single().single()
+        assertEquals("2222", card.number)
+        assertEquals("990022", card.barcodeValue)
+        assertEquals(BarcodeFormat.QR_CODE, card.barcodeFormat)
+    }
+
+    @Test
+    fun aWaitingOrder_restoredWithItsFirstCard_savesEachDeliveredCardInItsOwnRow() = runTest(dispatcher) {
+        val rows = restoredFirstCard()
+        rows.value = listOf(pendingCard)
+        coEvery { piggyCardsRepository.getAccountEmail() } returns "buyer@example.com"
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } returns
+            listOf("1111", "2222", "3333").map { deliveredInfo(it).copy(barcodeUrl = null) }
+        coEvery { giftCardDao.insertGiftCards(any()) } answers {
+            rows.value = rows.value + firstArg<List<GiftCard>>()
+            // the sheet has the new rows before the delivered cards are matched to them
+            dispatcher.scheduler.runCurrent()
+        }
+        coEvery { metadataProvider.updateGiftCardMetadata(any()) } answers {
+            val update = firstArg<GiftCard>()
+            rows.value = rows.value.map { if (it.index == update.index) it.updatedWith(update) else it }
+        }
+
+        val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        assertEquals(listOf(0 to "1111", 1 to "2222", 2 to "3333"), rows.value.map { it.index to it.number })
+        assertEquals(rows.value, viewModel.uiState.value.giftCards)
+    }
+
+    /** Whether the delivery of the waiting PiggyCards [card] is counted as a purchase. */
+    private fun TestScope.countsAsPurchase(card: GiftCard): Boolean {
+        val rows = restoredFirstCard()
+        rows.value = listOf(card)
+        coEvery { piggyCardsRepository.getAccountEmail() } returns "buyer@example.com"
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } returns listOf(deliveredInfo("1111"))
+        coEvery { metadataProvider.updateGiftCardMetadata(any()) } answers {
+            rows.value = rows.value.map { it.updatedWith(firstArg()) }
+        }
+
+        // saving a card needs a scope that runs
+        val viewModel = viewModel(applicationScope = CoroutineScope(dispatcher))
+        viewModel.init(txId)
+        awaitState(viewModel) { viewModel.uiState.value.status == GiftCardStatus.FULFILLED }
+
+        val counted = mutableListOf<String>()
+        verify(atLeast = 0) { analyticsService.logEvent(capture(counted), any()) }
+        return AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE in counted
+    }
+
+    @Test
+    fun aPurchaseIsCounted_whenItsCardArrives() = runTest(dispatcher) {
+        assertTrue(countsAsPurchase(pendingCard))
+    }
+
+    @Test
+    fun aRecoveredOrder_isNotCountedAsAPurchase_afterTheSheetIsReopened() = runTest(dispatcher) {
+        // a new view model finds the row that the lookup saved: it has no merchant and no price
+        assertEquals(false, countsAsPurchase(GiftCard.fromHex(txId, note = orderId)))
+    }
+
+    @Test
+    fun aRecoveredCtxOrder_isNotCountedAsAPurchase_afterTheSheetIsReopened() = runTest(dispatcher) {
+        // CTX names the merchant; the price is left out until the card is delivered
+        val recovered = GiftCard.fromHex(txId, merchantName = "Brinker", note = orderId)
+        assertEquals(false, countsAsPurchase(recovered))
+    }
+
+    @Test
+    fun aDeliveredCard_whoseOrderCannotBeChecked_isShownWithoutAnError() = runTest(dispatcher) {
+        val rows = restoredFirstCard()
+        coEvery { piggyCardsRepository.getGiftCard(orderId) } throws IOException("no route to host")
+
+        val viewModel = viewModel()
+        viewModel.init(txId)
+        step(40)
+
+        assertEquals(null, viewModel.uiState.value.error)
+        assertEquals("1111", viewModel.uiState.value.giftCard?.number)
+        assertEquals(1, rows.value.size)
+        coVerify(exactly = 1) { piggyCardsRepository.getGiftCard(orderId) }
     }
 
     @Test

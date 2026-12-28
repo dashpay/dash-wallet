@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.BaseConfig
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.util.security.EncryptionProvider
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -65,6 +66,10 @@ data class TransactionMetadataSettings(
     fun shouldSaveExchangeRates(saveAll: Boolean) = saveAll || saveExchangeRates
     fun shouldSavePrivateMemos(saveAll: Boolean) = saveAll || savePrivateMemos
     fun shouldSaveGiftcardInfo(saveAll: Boolean) = saveAll || saveGiftcardInfo
+
+    /** A gift card's provider is also part of its data: without it a restored card can't be shown. */
+    fun shouldSaveService(service: String, saveAll: Boolean) = shouldSavePaymentCategory(saveAll) ||
+        (shouldSaveGiftcardInfo(saveAll) && ServiceName.isDashSpend(service))
 
     /** determine if relavant changes have been made */
     fun isEqual(other: TransactionMetadataSettings?): Boolean {

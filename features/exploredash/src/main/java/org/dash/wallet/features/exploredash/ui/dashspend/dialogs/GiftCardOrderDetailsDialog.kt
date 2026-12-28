@@ -175,7 +175,7 @@ private fun MerchantHeader(uiState: GiftCardOrderUIState) {
             )
         }
         Text(
-            text = uiState.merchantName,
+            text = uiState.merchantName.ifBlank { stringResource(R.string.explore_payment_gift_card) },
             style = MyTheme.Typography.LabelLargeMedium,
             color = colors.textPrimary
         )
@@ -204,7 +204,12 @@ private fun GiftCardRow(card: GiftCard, onClick: () -> Unit) {
             modifier = Modifier.size(width = 40.dp, height = 26.dp)
         )
         Text(
-            text = currencyFormat.format(card.price),
+            // a value that isn't known is never shown as $0.00
+            text = if (card.price > 0.0) {
+                currencyFormat.format(card.price)
+            } else {
+                stringResource(R.string.explore_payment_gift_card)
+            },
             style = MyTheme.Typography.BodyLargeMedium,
             color = colors.textPrimary,
             modifier = Modifier.weight(1f)

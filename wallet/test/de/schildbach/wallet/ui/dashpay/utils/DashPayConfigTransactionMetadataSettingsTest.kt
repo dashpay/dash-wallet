@@ -47,6 +47,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.junit.After
@@ -183,4 +184,18 @@ class DashPayConfigTransactionMetadataSettingsTest {
         saveQueue = TransactionMetadataSaveQueue(scope),
         publishOperation = mockk<PublishTransactionMetadataOperation>()
     ).also { createdViewModels.add(it) }
+
+    @Test
+    fun `gift card data includes the provider of a gift card, but of nothing else`() {
+        val giftCardsOnly = TransactionMetadataSettings(savePaymentCategory = false, saveGiftcardInfo = true)
+        listOf(ServiceName.CTXSpend, ServiceName.PiggyCards, ServiceName.CardsRelay).forEach {
+            assertTrue(giftCardsOnly.shouldSaveService(it, saveAll = false))
+        }
+        assertFalse(giftCardsOnly.shouldSaveService(ServiceName.Uphold, saveAll = false))
+        assertTrue(giftCardsOnly.shouldSaveService(ServiceName.Uphold, saveAll = true))
+
+        val neither = giftCardsOnly.copy(saveGiftcardInfo = false)
+        assertFalse(neither.shouldSaveService(ServiceName.CardsRelay, saveAll = false))
+        assertTrue(neither.copy(savePaymentCategory = true).shouldSaveService(ServiceName.Uphold, saveAll = false))
+    }
 }

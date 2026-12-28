@@ -18,6 +18,7 @@
 package org.dash.wallet.features.exploredash.ui.dashspend.dialogs
 
 import android.content.Context
+import android.database.sqlite.SQLiteConstraintException
 import android.graphics.Bitmap
 import androidx.annotation.VisibleForTesting
 import androidx.core.graphics.drawable.toBitmap
@@ -98,7 +99,9 @@ data class GiftCardUIState(
      */
     val isTakingLonger: Boolean = false,
     // The sheet has stopped asking the provider: the card arrived, the order ended, or asking failed
-    val pollingStopped: Boolean = false
+    val pollingStopped: Boolean = false,
+    /** The saved cards were read and there are none: only the payment's provider was restored. */
+    val noSavedCard: Boolean = false
 ) {
     private val position: Int get() = giftCards.indexOfFirst { it.index == index }
     val giftCard: GiftCard? get() = position.takeIf { it >= 0 }?.let { giftCards[it] }
@@ -157,12 +160,18 @@ class GiftCardDetailsViewModel @Inject constructor(
          * recorded the payment, which can take minutes for one that is too small, so the sheet keeps asking.
          */
         internal const val TX_NOT_FOUND_READS_TO_SHOW = 100
+
+        /** How long a card saved from a looked-up order may take to reach [uiState] before it is asked for again. */
+        private val SAVED_CARD_WAIT = 5.seconds
     }
 
     lateinit var transactionId: String
         private set
     private var cardIndex: Int = 0
     private var tickerJob: Job? = null
+
+    /** The one check of a delivered card's order for cards that were not restored with it. */
+    private var orderCheck: Job? = null
 
     private var retries = 3
 
@@ -171,6 +180,9 @@ class GiftCardDetailsViewModel @Inject constructor(
 
     // CardsRelay: txid lookups in a row that found no order (see TX_NOT_FOUND_READS_TO_SHOW)
     private var txNotFoundReads = 0
+
+    // CardsRelay: the cards shown were saved from an order found by its transaction, not from a purchase
+    private var isRestoredOrder = false
 
     /** Wall-clock milliseconds the poll timer reads; a test points it at its scheduler's time. */
     @VisibleForTesting
@@ -217,6 +229,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 _uiState.update { currentState ->
                     currentState.copy(
                         giftCards = giftCards,
+                        noSavedCard = giftCards.isEmpty(),
                         barcodes = giftCards.map {
                             when {
                                 it.barcodeValue != null && it.barcodeFormat != null ->
@@ -248,16 +261,20 @@ class GiftCardDetailsViewModel @Inject constructor(
     /**
      * Starts polling when a card of [giftCards] is still waiting and its order can be asked for: it has an
      * order id (note), or [service] can find the order by its transaction (CTX, CardsRelay) for a card
-     * restored from the network without one. Called when the cards change and when the provider becomes
-     * known, which for a restored card can come later. Nothing here suspends, so the check and the start
-     * are one step on the main thread.
+     * restored from the network without one, or when no card was restored at all, only the payment's
+     * provider. Called when the cards change and when the provider becomes known, which for a restored
+     * card can come later. Nothing here suspends, so the check and the start are one step on the main thread.
      */
     private fun startPollingIfNeeded(giftCards: List<GiftCard>, service: String?) {
         val waiting = giftCards.filter { card -> card.number == null && card.merchantUrl.isNullOrEmpty() }
+        val findsByTransaction = service == ServiceName.CTXSpend || service == ServiceName.CardsRelay
         val needsPolling = waiting.any { it.note != null } ||
-            (waiting.isNotEmpty() && (service == ServiceName.CTXSpend || service == ServiceName.CardsRelay))
+            (findsByTransaction && (waiting.isNotEmpty() || uiState.value.noSavedCard))
         // An ended order stays ended: a later change to its row (a restore filling in the
         // merchant name) must not start the asking again and take its error off the screen
+        if (!needsPolling && tickerJob == null) {
+            findMissingCards(giftCards, service)
+        }
         if (needsPolling && !uiState.value.hasOrderEnded && tickerJob?.isActive != true) {
             _uiState.update { it.copy(pollingStopped = false) }
             tickerJob = pollingFlow(isCardsRelay = service == ServiceName.CardsRelay)
@@ -266,6 +283,57 @@ class GiftCardDetailsViewModel @Inject constructor(
                 .launchIn(viewModelScope)
         }
     }
+
+    /**
+     * The network keeps only the first card of an order, so a delivered card that is alone may have been
+     * restored without the others. Asks for its order once and saves the cards that are missing. A failure is
+     * only logged: the card on screen is complete, and the next opening asks again. PiggyCards only: a CTX or
+     * CardsRelay order bought in the wallet has one card.
+     */
+    private fun findMissingCards(giftCards: List<GiftCard>, service: String?) {
+        val card = giftCards.singleOrNull() ?: return
+        val orderId = card.note
+        if (orderCheck != null || service != ServiceName.PiggyCards || orderId.isNullOrEmpty()) return
+        orderCheck = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (!piggyCardsRepository.isUserSignedIn()) return@launch
+                val order = piggyCardsRepository.getGiftCard(orderId)
+                val txIdBytes = TxIds.toBytes(transactionId)
+                if (order.size < 2 || giftCardDao.getCardForTransaction(txIdBytes).size != 1) return@launch
+                // they were bought earlier: one that is still to be delivered is not a new purchase
+                isRestoredOrder = true
+                // Saved in one step with their barcodes: once the rows are there the order is not checked again
+                val missing = order.drop(1).mapIndexed { i, info ->
+                    missingCard(card, card.index + 1 + i, info, barcodeOf(info))
+                }
+                giftCardDao.insertGiftCards(missing)
+                log.info("saved {} more cards of the order of {}", missing.size, transactionId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SQLiteConstraintException) {
+                log.info("the other cards of {} were saved in the meantime", transactionId)
+            } catch (e: Exception) {
+                log.warn("could not check the order of {} for more cards", transactionId, e)
+            }
+        }
+    }
+
+    /** A card of the order of [saved] that has no row yet. Its value isn't known: an order can mix values. */
+    private fun missingCard(
+        saved: GiftCard,
+        index: Int,
+        info: GiftCardInfo? = null,
+        barcode: Barcode? = null
+    ) = saved.copyCard(
+        index = index,
+        price = 0.0,
+        number = info?.cardNumber?.ifEmpty { null },
+        pin = info?.cardPin?.ifEmpty { null },
+        merchantUrl = info?.redeemUrl?.ifEmpty { null },
+        redeemUrlChallenge = info?.redeemUrlChallenge,
+        barcodeValue = barcode?.value,
+        barcodeFormat = barcode?.barcodeFormat
+    )
 
     /**
      * Polls the service for the order at the rate [pollPeriod] gives: every [FAST_POLL_PERIOD] at first,
@@ -349,6 +417,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                         ctxSpendRepository.getGiftCardByTxId(TxIds.toBase58(txid))
                     }
                     val giftCard = giftCards.firstOrNull()
+                    if (giftCard != null && !saveCardsIfMissing(txid, giftCards)) {
+                        log.warn("the CTX card of {} is not saved yet: asking again", txid)
+                        return@withContext
+                    }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -378,8 +450,8 @@ class GiftCardDetailsViewModel @Inject constructor(
 
                             GiftCardStatus.FULFILLED -> {
                                 if (!giftCard.cardNumber.isNullOrEmpty()) {
-                                    updateGiftCard(0, giftCard.cardNumber, giftCard.cardPin)
-                                    log.info("CTXSpend: saving barcode for: ${giftCard.barcodeUrl}")
+                                    savedCard(0)?.let { updateGiftCard(it, giftCard.cardNumber, giftCard) }
+                                    log.info("CTXSpend: saving the barcode")
                                     saveBarcode(giftCard, 0)
                                     val startPurchaseTime =
                                         ctxSpendConfig.get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) ?: -1
@@ -413,7 +485,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     state
                                 } else if (giftCard.redeemUrl?.isNotEmpty() == true) {
                                     log.info("CTXSpend returned a redeem url card")
-                                    updateGiftCardWithURL(index = 0, giftCard.redeemUrl, giftCard.redeemUrlChallenge)
+                                    savedCard(0)?.let { updateGiftCardWithURL(it, giftCard.redeemUrl, giftCard) }
                                     val newState = uiState.value.copy(
                                         status = giftCard.status,
                                         queries = uiState.value.queries + 1,
@@ -560,18 +632,27 @@ class GiftCardDetailsViewModel @Inject constructor(
                     )
                 }
 
+                var question: CardsRelayRefundChecker.Question? = null
                 try {
-                    val question = if (isCardsRelay) refundChecker.nextQuestion() else null
+                    question = if (isCardsRelay) refundChecker.nextQuestion() else null
                     // CardsRelay can also find an order by the transaction that paid it
                     val giftCards = if (orderId != null) {
                         repository.getGiftCard(orderId)
                     } else {
                         repository.getGiftCardByTxId(txid)
                     }
+                    if (isFromEndedSession(question)) {
+                        log.info("the CardsRelay session ended while its order was looked up: asking again")
+                        return@withContext
+                    }
                     txNotFoundReads = 0
                     val giftCard = giftCards.firstOrNull()
                     if (question != null && giftCard != null) {
                         refundChecker.record(TxId.wrap(txid), giftCard, question)
+                        if (!saveCardsIfMissing(txid, giftCards)) {
+                            log.warn("the CardsRelay cards of {} are not saved yet: asking again", txid)
+                            return@withContext
+                        }
                     }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
@@ -626,28 +707,21 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     )
                                     ctxSpendConfig.set(CTXSpendConfig.PREFS_LAST_PURCHASE_START, -1L)
                                 }
-                                if (uiState.value.giftCards.size < giftCards.size) {
+                                // Read from the table, not from uiState: the observer shows added rows
+                                // when it gets to them, and a row counted twice would shift the others
+                                val txIdBytes = TxIds.toBytes(txid)
+                                val savedCards = giftCardDao.getCardForTransaction(txIdBytes)
+                                if (savedCards.size < giftCards.size) {
                                     // add dummy cards so every server card has a local row.
                                     // index is the row's primary-key component; keep it
                                     // contiguous from the current max so positions line up.
-                                    val cardToCopy = uiState.value.giftCards.maxByOrNull { it.index }
+                                    val cardToCopy = savedCards.maxByOrNull { it.index }
                                     if (cardToCopy != null) {
                                         val nextIndex = cardToCopy.index + 1
-                                        val missing = giftCards.size - uiState.value.giftCards.size
-                                        val added = (0 until missing).map { i ->
-                                            cardToCopy.copyCard(
-                                                index = nextIndex + i,
-                                                number = null,
-                                                pin = null,
-                                                merchantUrl = null,
-                                                barcodeFormat = null,
-                                                barcodeValue = null
-                                            )
-                                        }
-                                        added.forEach { giftCardDao.insertGiftCard(it) }
-                                        _uiState.update { state ->
-                                            state.copy(giftCards = state.giftCards + added)
-                                        }
+                                        val missing = giftCards.size - savedCards.size
+                                        giftCardDao.insertGiftCards(
+                                            (0 until missing).map { i -> missingCard(cardToCopy, nextIndex + i) }
+                                        )
                                     } else {
                                         log.error(
                                             "no local gift card rows to map ${giftCards.size} server cards for $txid"
@@ -658,10 +732,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                                 // server list and the local rows can only be matched by
                                 // position. Map each server position to the actual local
                                 // row index rather than assuming indices are 0..n-1.
-                                val localCards = uiState.value.giftCards.sortedBy { it.index }
+                                val localCards = giftCardDao.getCardForTransaction(txIdBytes).sortedBy { it.index }
                                 giftCards.forEachIndexed { position, giftCard ->
-                                    val cardIndex = localCards.getOrNull(position)?.index
-                                    if (cardIndex == null) {
+                                    val localCard = localCards.getOrNull(position)
+                                    if (localCard == null) {
                                         log.error(
                                             "no local row for server card position $position " +
                                                 "(${localCards.size} local, ${giftCards.size} server) for $txid"
@@ -671,28 +745,24 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     if (isCardsRelay && !giftCard.redeemUrl.isNullOrEmpty()) {
                                         // a CardsRelay link card also has a number: keep both, in one write
                                         updateGiftCardWithURL(
-                                            cardIndex,
+                                            localCard,
                                             giftCard.redeemUrl,
-                                            giftCard.redeemUrlChallenge,
+                                            giftCard,
                                             giftCard.cardNumber,
                                             giftCard.cardPin
                                         )
                                     } else if (isCardsRelay && !giftCard.cardNumber.isNullOrEmpty()) {
-                                        updateCardsRelayCard(cardIndex, giftCard)
+                                        updateCardsRelayCard(localCard, giftCard)
                                     } else if (!giftCard.cardNumber.isNullOrEmpty()) {
-                                        updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
-                                        log.info("$providerName: saving barcode for: ${giftCard.barcodeUrl}")
+                                        updateGiftCard(localCard, giftCard.cardNumber, giftCard)
+                                        log.info("$providerName: saving the barcode of card ${localCard.index}")
                                         giftCard.barcodeUrl?.let {
-                                            if (!saveBarcodeUrl(it, cardIndex)) {
-                                                saveBarcode(giftCard, cardIndex)
+                                            if (!saveBarcodeUrl(it, localCard.index)) {
+                                                saveBarcode(giftCard, localCard.index)
                                             }
                                         }
                                     } else if (giftCard.redeemUrl?.isNotEmpty() == true) {
-                                        updateGiftCardWithURL(
-                                            cardIndex,
-                                            giftCard.redeemUrl,
-                                            giftCard.redeemUrlChallenge
-                                        )
+                                        updateGiftCardWithURL(localCard, giftCard.redeemUrl, giftCard)
                                     }
                                 }
                                 cancelTicker()
@@ -785,6 +855,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                 } catch (ex: CancellationException) {
                     throw ex
                 } catch (ex: Exception) {
+                    if (isFromEndedSession(question)) {
+                        log.info("the CardsRelay session ended while its order was looked up: {}", ex.message)
+                        return@withContext
+                    }
                     when (if (isCardsRelay) CardsRelayOrderLookupError.of(ex) else null) {
                         // keep polling; a session the refresh dropped is caught by the next poll's sign-in check
                         CardsRelayOrderLookupError.TEMPORARY -> {
@@ -941,16 +1015,68 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     /**
+     * Saves the cards of an [order] found by its transaction when none were restored with the payment.
+     * CTX names the merchant; CardsRelay does not. The card's value, where the order gives it, is saved when
+     * the card is delivered: a card waiting without one is how a reopened sheet knows it is no new purchase
+     * ([logOnPurchaseEvents]). The saved cards reach [uiState] through their observer only, so an older read
+     * can't replace a card restored in the meantime.
+     *
+     * @return whether [uiState] has the cards
+     */
+    private suspend fun saveCardsIfMissing(txid: String, order: List<GiftCardInfo>): Boolean {
+        if (uiState.value.giftCards.isNotEmpty()) return true
+        if (giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).isEmpty()) {
+            try {
+                giftCardDao.insertGiftCards(
+                    order.mapIndexed { index, card ->
+                        GiftCard.fromHex(
+                            txId = txid,
+                            merchantName = card.merchantName.orEmpty(),
+                            note = card.id,
+                            index = index
+                        )
+                    }
+                )
+                isRestoredOrder = true
+                log.info("saved the order found for {}", txid)
+            } catch (e: SQLiteConstraintException) {
+                log.info("the card of {} was restored while its order was looked up", txid)
+            }
+        }
+        return withTimeoutOrNull(SAVED_CARD_WAIT) { uiState.first { it.giftCards.isNotEmpty() } } != null
+    }
+
+    /**
+     * Whether the CardsRelay session [question] was asked in has ended (signed out, another sign-in, a wallet
+     * reset), so its answer, or its failure, says nothing about the account signed in now. So does one whose
+     * session can't be read: the next poll asks again.
+     */
+    private suspend fun isFromEndedSession(question: CardsRelayRefundChecker.Question?): Boolean {
+        if (question == null) return false
+        return try {
+            question.session != cardsRelayRepository.currentSession()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("the CardsRelay session could not be read", e)
+            true
+        }
+    }
+
+    /**
      * Saves a CardsRelay card in one write: its number and pin, and the barcode it gives as
      * barcodeValue and barcodeFormat. Without a value the card number is drawn, as for other
      * providers; a value in a format the wallet cannot draw is kept and shown as text.
+     * Like every delivery it writes only what the provider gave: the card on screen can be older than the
+     * saved one, and must not be written back over it.
      */
-    private suspend fun updateCardsRelayCard(index: Int, giftCard: GiftCardInfo) {
-        val card = uiState.value.giftCards.find { it.index == index } ?: return
+    private suspend fun updateCardsRelayCard(card: GiftCard, giftCard: GiftCardInfo) {
         val barcodeValue = giftCard.barcodeContent?.takeIf { it.isNotBlank() }
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
-                card.copyCard(
+                GiftCard.fromHex(
+                    txId = transactionId,
+                    index = card.index,
                     number = giftCard.cardNumber,
                     pin = giftCard.cardPin,
                     barcodeValue = barcodeValue,
@@ -972,48 +1098,68 @@ class GiftCardDetailsViewModel @Inject constructor(
         }
     }
 
-    private suspend fun updateGiftCard(index: Int, number: String, pinCode: String?) {
-        val giftCard = uiState.value.giftCards.find { it.index == index } ?: return
+    private fun savedCard(index: Int): GiftCard? = uiState.value.giftCards.find { it.index == index }
+
+    /** Saves the [number] of [card], with the pin and value that [delivered] gives, and the merchant if it has none. */
+    private suspend fun updateGiftCard(card: GiftCard, number: String, delivered: GiftCardInfo) {
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
-                giftCard.copyCard(
+                GiftCard.fromHex(
+                    txId = transactionId,
+                    merchantName = delivered.merchantName?.takeIf { it.isNotBlank() }.orEmpty(),
+                    index = card.index,
+                    price = delivered.cardValue,
                     number = number,
-                    pin = pinCode
+                    pin = delivered.cardPin
                 )
             )
         }.join()
 
-        logOnPurchaseEvents(giftCard)
+        logOnPurchaseEvents(card)
     }
 
+    /** Saves the link of [card], with the challenge and value that [delivered] gives, and the merchant if it has none. */
     private suspend fun updateGiftCardWithURL(
-        index: Int,
+        card: GiftCard,
         redeemUrl: String,
-        redeemUrlChallenge: String?,
+        delivered: GiftCardInfo,
         number: String? = null,
         pin: String? = null
     ) {
-        val giftCard = uiState.value.giftCards.find { it.index == index } ?: return
-
         applicationScope.launch {
             metadataProvider.updateGiftCardMetadata(
-                giftCard.copyCard(
+                GiftCard.fromHex(
+                    txId = transactionId,
+                    merchantName = delivered.merchantName?.takeIf { it.isNotBlank() }.orEmpty(),
+                    index = card.index,
+                    price = delivered.cardValue,
                     merchantUrl = redeemUrl,
-                    redeemUrlChallenge = redeemUrlChallenge,
-                    number = number ?: giftCard.number,
-                    pin = pin ?: giftCard.pin
+                    redeemUrlChallenge = delivered.redeemUrlChallenge,
+                    number = number,
+                    pin = pin
                 )
             )
         }.join()
 
-        logOnPurchaseEvents(giftCard)
+        logOnPurchaseEvents(card)
+    }
+
+    /** The barcode of a delivered card: the one its url shows, else as [barcodeWithoutUrl]. */
+    private suspend fun barcodeOf(giftCard: GiftCardInfo): Barcode? {
+        if (giftCard.cardNumber.isNullOrEmpty()) return null
+        return giftCard.barcodeUrl?.let { barcodeFromUrl(it) } ?: barcodeWithoutUrl(giftCard)
+    }
+
+    /** The barcode the provider gives as text, else the card number. */
+    private fun barcodeWithoutUrl(giftCard: GiftCardInfo): Barcode? {
+        val number = giftCard.cardNumber ?: return null
+        val value = giftCard.barcodeContent?.takeIf { it.isNotEmpty() }
+            ?: number.replace(" ", "").replace("-", "")
+        return Barcode(value, giftCard.barcodeFormat ?: BarcodeFormat.CODE_128)
     }
 
     private suspend fun saveBarcode(giftCard: GiftCardInfo, index: Int) {
-        val number = giftCard.cardNumber ?: return
-        val value = giftCard.barcodeContent?.takeIf { it.isNotEmpty() }
-            ?: number.replace(" ", "").replace("-", "")
-        saveBarcode(value, giftCard.barcodeFormat ?: BarcodeFormat.CODE_128, index)
+        barcodeWithoutUrl(giftCard)?.let { saveBarcode(it.value, it.barcodeFormat, index) }
     }
 
     private suspend fun saveBarcode(value: String, cardFormat: BarcodeFormat, index: Int) {
@@ -1032,6 +1178,13 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     private suspend fun saveBarcodeUrl(barcodeUrl: String, index: Int): Boolean {
+        val barcode = barcodeFromUrl(barcodeUrl) ?: return false
+        saveBarcode(barcode.value, barcode.barcodeFormat, index)
+        return true
+    }
+
+    /** The barcode [barcodeUrl] names or shows, or null. The url encodes the card number: never log it. */
+    private suspend fun barcodeFromUrl(barcodeUrl: String): Barcode? {
         return try {
             // first try to read the url
             // example: "https://piggy.cards/index.php?route=tool/barcode\u0026type=code-128\u0026text=98081562014457367722189
@@ -1043,15 +1196,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                     else -> null
                 }
                 if (cardNumber != null && format != null) {
-                    applicationScope.launch {
-                        metadataProvider.updateGiftCardBarcode(
-                            transactionId,
-                            index,
-                            cardNumber.replace(" ", "").replace("-", ""),
-                            format
-                        )
-                    }.join()
-                    return true
+                    return Barcode(cardNumber.replace(" ", "").replace("-", ""), format)
                 }
             }
             val imageRequest = ImageRequest.Builder(context)
@@ -1066,23 +1211,17 @@ class GiftCardDetailsViewModel @Inject constructor(
             }.toBitmap()
             val decodeResult = Qr.scanBarcode(bitmap)
 
-            return if (decodeResult != null) {
-                applicationScope.launch {
-                    metadataProvider.updateGiftCardBarcode(
-                        transactionId,
-                        index,
-                        decodeResult.first.replace(" ", "").replace("-", ""),
-                        decodeResult.second
-                    )
-                }.join()
-                true
+            if (decodeResult != null) {
+                Barcode(decodeResult.first.replace(" ", "").replace("-", ""), decodeResult.second)
             } else {
-                log.error("ScanBarcode returned null: $barcodeUrl")
-                false
+                log.error("the barcode image could not be read")
+                null
             }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
-            log.error("Failed to resize and decode barcode: $barcodeUrl", ex)
-            false
+            log.error("Failed to load and decode the barcode image: {}", ex.javaClass.simpleName)
+            null
         }
     }
 
@@ -1091,6 +1230,9 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     private fun logOnPurchaseEvents(giftCard: GiftCard) {
+        // Bought earlier, only found again now. The saved card says so after the sheet is reopened: a purchase
+        // saves its merchant and price, a recovered order lacks one of them
+        if (isRestoredOrder || giftCard.merchantName.isBlank() || giftCard.price == 0.0) return
         analyticsService.logEvent(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE, mapOf())
         analyticsService.logEvent(
             AnalyticsConstants.DashSpend.MERCHANT_NAME,

@@ -663,7 +663,7 @@ class DashSpendViewModelTest {
                     status = "unpaid",
                     redeemUrl = link,
                     redeemUrlChallenge = "A1B2C3",
-                    fiatAmount = "25.00"
+                    fiatAmount = "23.75"
                 )
             }
             val repository = CTXSpendRepository(api, mock(), mock())
@@ -696,6 +696,8 @@ class DashSpendViewModelTest {
             val card = reopened.uiState.value.giftCards.single()
             assertEquals(link, card.merchantUrl)
             assertEquals("A1B2C3", card.redeemUrlChallenge)
+            // the card's value, not the discounted amount paid
+            assertEquals(25.0, card.price, 0.0)
             // A saved link stops polling, so nothing else would deliver the challenge later.
             verify(api, never()).getGiftCardByOrderId(any())
             verify(api, never()).getGiftCardByTxId(any())

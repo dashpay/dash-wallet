@@ -89,6 +89,12 @@ class WalletTransactionMetadataProvider @Inject constructor(
          */
         private val directionRepairMutex = kotlinx.coroutines.sync.Mutex()
 
+        /**
+         * Held while a gift card is saved, or read, and queued for the network, across every instance: the
+         * last change queued wins there, so an older copy of a card must not be queued after a newer one.
+         */
+        internal val giftCardQueueMutex = kotlinx.coroutines.sync.Mutex()
+
         /** Row types whose value and direction come from counting the inputs (or from nothing). */
         private val REPAIRABLE_TYPES = setOf(
             TransactionCategory.Sent,
@@ -371,7 +377,10 @@ class WalletTransactionMetadataProvider @Inject constructor(
             giftCardPin,
             barcodeValue,
             barcodeFormat?.let { BarcodeFormat.valueOf(it) },
-            merchantUrl
+            merchantUrl,
+            note = transactionMetadataDocumentDao.getOrder(txId),
+            index = transactionMetadataDocumentDao.getGiftCardIndex(txId) ?: 0,
+            redeemUrlChallenge = transactionMetadataDocumentDao.getGiftCardChallenge(txId)
         )
         insertOrUpdateGiftCard(giftCard)
     }
@@ -635,6 +644,12 @@ class WalletTransactionMetadataProvider @Inject constructor(
                 iconUrl,
                 0
             )
+            // The order is saved before it is paid. Queued now, not when the card arrives, or a wallet
+            // restored before then has a gift card payment without its merchant, price or order id. A
+            // failure is thrown: the payment's recovery record is then kept, and marks it again
+            giftCardQueueMutex.withLock {
+                giftCardDao.getCardForTransaction(txId.bytes).forEach { queueGiftCardData(it) }
+            }
         }
 
         if (!iconUrl.isNullOrEmpty()) {
@@ -695,54 +710,45 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     override suspend fun updateGiftCardMetadata(giftCard: GiftCard) {
-        // Room's @Update rewrites every column, so a caller passing a partially-populated
-        // GiftCard would otherwise null out fields it didn't set (number/pin/note/...).
-        // Merge against the stored row so we only ever fill in values, never erase them.
-        val existing = giftCardDao.getCardForTransaction(giftCard.txId.bytes).find { it.index == giftCard.index }
-        val merged = if (existing == null) {
-            giftCard
-        } else {
-            existing.copy(
-                merchantName = giftCard.merchantName.ifEmpty { existing.merchantName },
-                price = giftCard.price.takeIf { it != 0.0 } ?: existing.price,
-                number = giftCard.number ?: existing.number,
-                pin = giftCard.pin ?: existing.pin,
-                barcodeValue = giftCard.barcodeValue ?: existing.barcodeValue,
-                barcodeFormat = giftCard.barcodeFormat ?: existing.barcodeFormat,
-                merchantUrl = giftCard.merchantUrl ?: existing.merchantUrl,
-                note = giftCard.note ?: existing.note,
-                redeemUrlChallenge = giftCard.redeemUrlChallenge ?: existing.redeemUrlChallenge
-            )
-        }
+        giftCardQueueMutex.withLock {
+            // the caller may know only a part of the card: the rest is kept
+            val merged = giftCardDao.mergeGiftCard(giftCard, keepMerchantName = true)
 
-        if (existing == null) {
-            giftCardDao.insertGiftCard(merged)
-        } else {
-            giftCardDao.updateGiftCard(merged)
-        }
-
-        // for now, only save the first card
-        if (merged.index == 0) {
             // use the merged values: the incoming card may be partially populated and
             // must not overwrite fields the stored row already has with nulls
-            transactionMetadataChangeCacheDao.insertGiftCardData(
-                merged.txId,
-                merged.number,
-                merged.pin,
-                merged.merchantName,
-                merged.price,
-                merged.merchantUrl,
-                merged.note,
-                merged.redeemUrlChallenge,
-                merged.index
-            )
+            queueGiftCardData(merged)
         }
     }
 
+    /**
+     * Queues [giftCard] to be saved to the network. For now, only the first card of an order is. Its provider
+     * goes with it: the change that marked the payment can have been published while providers were not saved.
+     */
+    private suspend fun queueGiftCardData(giftCard: GiftCard) {
+        if (giftCard.index != 0) return
+        transactionMetadataChangeCacheDao.insertGiftCardData(
+            giftCard.txId,
+            giftCard.number,
+            giftCard.pin,
+            // an unknown name or price must not replace one saved earlier
+            giftCard.merchantName.ifEmpty { null },
+            giftCard.price.takeIf { it != 0.0 },
+            giftCard.merchantUrl,
+            giftCard.note,
+            giftCard.redeemUrlChallenge,
+            giftCard.index,
+            transactionMetadataDao.load(giftCard.txId)?.service,
+            giftCard.barcodeValue,
+            giftCard.barcodeFormat?.toString()
+        )
+    }
+
     override suspend fun updateGiftCardBarcode(txId: TxId, index: Int, barcodeValue: String, barcodeFormat: BarcodeFormat) {
-        giftCardDao.updateBarcode(txId.bytes, index, barcodeValue, barcodeFormat)
-        if (index == 0) {
-            transactionMetadataChangeCacheDao.insertBarcode(txId, barcodeValue, barcodeFormat.toString(), index)
+        giftCardQueueMutex.withLock {
+            giftCardDao.updateBarcode(txId.bytes, index, barcodeValue, barcodeFormat)
+            if (index == 0) {
+                transactionMetadataChangeCacheDao.insertBarcode(txId, barcodeValue, barcodeFormat.toString(), index)
+            }
         }
     }
 
@@ -1048,31 +1054,10 @@ class WalletTransactionMetadataProvider @Inject constructor(
     }
 
     private suspend fun insertOrUpdateGiftCard(giftCard: GiftCard) {
-        if (giftCard.merchantName.isEmpty() && giftCard.number == null && giftCard.pin == null &&
-            (giftCard.barcodeValue == null || giftCard.barcodeFormat == null)
-        ) {
-            // Empty gift card. Nothing to insert/update
-            return
-        }
+        // Any one field counts: a saved change can have only what is new, such as the price
+        if (giftCard == GiftCard(giftCard.txId, index = giftCard.index)) return
 
-        val existingGiftCard = giftCardDao.getCardForTransaction(giftCard.txId.bytes).find { it.index == giftCard.index}
-
-        if (existingGiftCard == null) {
-            giftCardDao.insertGiftCard(giftCard)
-        } else {
-            val updatedGiftCard = existingGiftCard.copy(
-                merchantName = giftCard.merchantName.ifEmpty { existingGiftCard.merchantName },
-                price = giftCard.price.takeIf { it != 0.0 } ?: existingGiftCard.price,
-                number = giftCard.number ?: existingGiftCard.number,
-                pin = giftCard.pin ?: existingGiftCard.pin,
-                barcodeValue = giftCard.barcodeValue ?: existingGiftCard.barcodeValue,
-                barcodeFormat = giftCard.barcodeFormat ?: existingGiftCard.barcodeFormat,
-                merchantUrl = giftCard.merchantUrl ?: existingGiftCard.merchantUrl,
-                note = giftCard.note ?: existingGiftCard.note,
-                redeemUrlChallenge = giftCard.redeemUrlChallenge ?: existingGiftCard.redeemUrlChallenge
-            )
-            giftCardDao.updateGiftCard(updatedGiftCard)
-        }
+        giftCardDao.mergeGiftCard(giftCard, keepMerchantName = false)
     }
 
     override suspend fun clear() {

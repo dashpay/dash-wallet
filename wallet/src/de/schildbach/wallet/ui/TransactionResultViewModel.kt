@@ -253,11 +253,19 @@ class TransactionResultViewModel @Inject constructor(
         .filterNotNull()
         .asLiveData()
 
+    /**
+     * The merchant of a gift card payment: empty while unknown (no card saved for it, or restored without its
+     * name), unset if it isn't one. Follows the saved card, which can be restored while the sheet is open.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
     val merchantName = _transactionMetadata
         .filterNotNull()
         .filter { ServiceName.isDashSpend(it.service) }
-        .map { giftCardDao.getCardForTransaction(it.txId.bytes).firstOrNull()?.merchantName }
-        .filterNotNull()
+        .map { it.txId }
+        .distinctUntilChanged()
+        .flatMapLatest { giftCardDao.observeCardForTransaction(it.bytes) }
+        .map { cards -> cards.firstOrNull()?.merchantName.orEmpty() }
+        .distinctUntilChanged()
         .asLiveData()
 
     /** The transaction [init] was given. */
