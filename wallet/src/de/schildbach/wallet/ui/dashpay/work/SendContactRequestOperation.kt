@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.dashpay.work
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkContinuation
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.slf4j.LoggerFactory
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SendContactRequestOperation(val context: Context) {
@@ -45,6 +47,9 @@ class SendContactRequestOperation(val context: Context) {
         private val log = LoggerFactory.getLogger(SendContactRequestOperation::class.java)
 
         const val WORK_NAME = "SendContactRequest.WORK#"
+
+        /** The first retry's delay, and the step each later one adds: WorkManager's minimum. */
+        const val NOT_SENT_RETRY_BACKOFF_SECONDS = 10L
 
         fun uniqueWorkName(toUserId: String) = WORK_NAME + toUserId
 
@@ -158,6 +163,11 @@ class SendContactRequestOperation(val context: Context) {
                 .setInputData(workDataOf(
                         SendContactRequestWorker.KEY_PASSWORD to password,
                         SendContactRequestWorker.KEY_TO_USER_ID to toUserId))
+                // A send that submitted nothing is made again (SendContactRequestWorker
+                // .retriesFailedSend). What it waits for takes seconds, so the retries
+                // start at WorkManager's 10 s minimum and grow by it, not from the 30 s
+                // exponential default.
+                .setBackoffCriteria(BackoffPolicy.LINEAR, NOT_SENT_RETRY_BACKOFF_SECONDS, TimeUnit.SECONDS)
                 .addTag("toUserId:$toUserId")
                 .build()
 

@@ -342,10 +342,12 @@ Several classifications **message-match** SDK error text because the SDK lacks t
 - **Writes:** `SdkDashPayWrites` (contact requests, profiles), called from `PlatformDocumentBroadcastService`
   (`service/platform/PlatformBroadcastService.kt`). The profile write is behind `USE_KOTLIN_SDK_DASHPAY_WRITES`
   with a dashj fallback. Sending a contact request has **no legacy route and no flag**: `NotBroadcast` throws
-  `ContactRequestNotSentException` (nothing was submitted, sending again is safe), `Ambiguous` throws the SDK's
-  error. Once the SDK confirms the send nothing may fail it: the request is read back through the SDK (capped at
-  30 s) and stored, and the contact sync is asked to do the rest (the dashj receiving key chain, through its
-  key-chain repair, and the row when the read-back did not return it).
+  `ContactRequestNotSentException` (nothing was submitted, sending again is safe), which
+  `SendContactRequestWorker` retries up to 5 times, 10 s linear backoff (`retriesFailedSend`: the bind or the
+  DashPay key provisioning the failed attempt started usually finishes meanwhile). `Ambiguous` throws the SDK's
+  error and is never retried. Once the SDK confirms the send nothing may fail it: the request is read back through
+  the SDK and stored and the contact's profile refreshed, all under one 30 s cap, and the contact sync is asked to
+  do the rest (the dashj receiving key chain, through its key-chain repair, and the row when it was not stored).
   The verification-link write (`SdkIdentityVerifyWrites`) has **no legacy route and no flag**:
   `broadcastIdentityVerify` returns the SDK's `SdkWriteResult` and never throws it. `NotBroadcast` leaves the
   obligation pending, and only `Ambiguous` is recorded as uncertain (`BroadcastIdentityVerifyWorker`). Because

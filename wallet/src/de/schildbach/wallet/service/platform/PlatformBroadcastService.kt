@@ -130,8 +130,9 @@ class PlatformDocumentBroadcastService @Inject constructor(
         private val log: Logger = LoggerFactory.getLogger(PlatformDocumentBroadcastService::class.java)
 
         /**
-         * Hard cap on the post-send read-back. The send has already
-         * succeeded when this runs, so the only thing at stake is whether the
+         * Hard cap on the bookkeeping after a send: the read-back, the row
+         * and the contact's profile together. The send has already succeeded
+         * when this runs, so the only thing at stake is whether the
          * bookkeeping happens now or on the next contact sync — never worth
          * minutes of spinner. Propagation normally resolves in the first
          * attempt or two (~1-3 s).
@@ -193,28 +194,44 @@ class PlatformDocumentBroadcastService @Inject constructor(
 
         // The SDK confirmed the broadcast, so the request is on Platform and NOTHING below may
         // fail or stall the operation: a caller told of a failure here would send again a
-        // request that exists. The read-back is capped, and whatever it could not do is left to
-        // the contact sync.
-        val sent = try {
-            withTimeoutOrNull(SDK_SEND_RECONCILE_CAP_MS) { readBackSentContactRequest(ownUserId, toUserId) }
+        // request that exists. The bookkeeping is capped as a whole and contained, and whatever
+        // it could not do is left to the contact sync.
+        var stored: DashPayContactRequest? = null
+        try {
+            withTimeoutOrNull(SDK_SEND_RECONCILE_CAP_MS) {
+                val row = readBackSentContactRequest(ownUserId, toUserId)?.toDashPayContactRequest()
+                    ?: return@withTimeoutOrNull
+                identityRepository.updateDashPayContactRequest(row)
+                stored = row
+                platformRepo.updateDashPayProfile(toUserId)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn("reading back the sent contact request failed; deferring to contact sync (non-fatal)", e)
-            null
+            log.warn("recording the sent contact request failed; deferring to contact sync (non-fatal)", e)
         }
-        val stored = sent?.toDashPayContactRequest()?.also { recordSentContactRequest(it) }
         if (stored == null) {
             log.warn(
-                "contact request is on Platform but was not read back within {} ms; deferring to contact sync",
+                "contact request is on Platform but was not stored within {} ms; deferring to contact sync",
                 SDK_SEND_RECONCILE_CAP_MS
             )
         }
-        // The contact sync does the rest, and all of it when the request was not read back: the
+        // The contact sync does the rest, and all of it when the request was not stored: the
         // wallet's receiving key chain for this contact (its key-chain repair adds it for a
-        // stored sent request that has none) and, for a request that is not stored yet, the row.
+        // stored sent request that has none), a profile that is missing and, for a request that
+        // is not stored yet, the row. Asked for before the listeners, which are not the wallet's
+        // code and must not stand between a sent request and its key chain.
         platformSyncService.requestContactUpdate()
-        // A request that was not read back is reported with a provisional row, for the caller's
+        if (stored != null) {
+            try {
+                platformSyncService.fireContactsUpdatedListeners()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("a contacts listener failed after a sent contact request (non-fatal)", e)
+            }
+        }
+        // A request that was not stored is reported with a provisional row, for the caller's
         // success payload (userId/toUserId) only. It is NOT stored: the stored row must come
         // from the real document, which carries the key indices and the account reference.
         return stored ?: DashPayContactRequest(
@@ -242,23 +259,6 @@ class PlatformDocumentBroadcastService @Inject constructor(
             sdkContactRequestQueries.sentContactRequestOrNull(ownUserId, toUserId)?.orElse(null)?.let { return it }
         }
         return null
-    }
-
-    /**
-     * Stores the sent request [row], refreshes the contact's profile and notifies the listeners.
-     * The request is on Platform when this runs, so no step fails the send: the contact sync
-     * stores a request that is missing and fetches a profile that is missing.
-     */
-    private suspend fun recordSentContactRequest(row: DashPayContactRequest) {
-        try {
-            identityRepository.updateDashPayContactRequest(row)
-            platformRepo.updateDashPayProfile(row.toUserId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log.warn("recording the sent contact request failed; deferring to contact sync (non-fatal)", e)
-        }
-        platformSyncService.fireContactsUpdatedListeners()
     }
 
     override suspend fun broadcastIdentityVerify(

@@ -119,6 +119,7 @@ class BroadcastContactRequestTest {
         assertTrue(result.timestamp > 0)
         coVerify(exactly = 0) { identityRepository.updateDashPayContactRequest(any()) }
         verify(exactly = 1) { platformSyncService.requestContactUpdate() }
+        verify(exactly = 0) { platformSyncService.fireContactsUpdatedListeners() }
     }
 
     // ── Sent and read back ───────────────────────────────────────────────
@@ -144,9 +145,9 @@ class BroadcastContactRequestTest {
             writes.sendContactRequest(ownId, contactId)
             identityRepository.updateDashPayContactRequest(any())
             platformRepo.updateDashPayProfile(contactId)
-            platformSyncService.fireContactsUpdatedListeners()
             // The contact sync's key-chain repair adds the wallet's receiving key chain.
             platformSyncService.requestContactUpdate()
+            platformSyncService.fireContactsUpdatedListeners()
         }
     }
 
@@ -206,19 +207,55 @@ class BroadcastContactRequestTest {
     }
 
     @Test
-    fun aStoreOrProfileRefreshThatFails_doesNotFailASentRequest() = runTest {
+    fun aProfileRefreshThatFails_doesNotFailASentRequest_andTheRowStaysStored() = runTest {
         coEvery { platformRepo.updateDashPayProfile(any<String>()) } throws IllegalStateException("profile unavailable")
 
         val result = service().sendContactRequest(contactId, key)
 
         assertEquals(11, result.accountReference)
+        coVerify(exactly = 1) { identityRepository.updateDashPayContactRequest(any()) }
         verify(exactly = 1) { platformSyncService.fireContactsUpdatedListeners() }
         verify(exactly = 1) { platformSyncService.requestContactUpdate() }
+    }
 
+    @Test
+    fun aProfileRefreshThatHangs_isUnderTheSameCap_andTheRowStaysStored() = runTest {
+        // The profile and the name reads each have a 45 s budget of their own: after a send
+        // that succeeded they may not hold the caller past the one cap.
+        coEvery { platformRepo.updateDashPayProfile(any<String>()) } coAnswers { awaitCancellation() }
+
+        val result = service().sendContactRequest(contactId, key)
+
+        assertEquals(11, result.accountReference)
+        coVerify(exactly = 1) { identityRepository.updateDashPayContactRequest(any()) }
+        verify(exactly = 1) { platformSyncService.requestContactUpdate() }
+        assertTrue(testScheduler.currentTime <= PlatformDocumentBroadcastService.SDK_SEND_RECONCILE_CAP_MS)
+    }
+
+    @Test
+    fun aRowThatCouldNotBeStored_doesNotFailASentRequest_leftToTheContactSync() = runTest {
         coEvery { identityRepository.updateDashPayContactRequest(any()) } throws IllegalStateException("database")
 
-        assertEquals(11, service().sendContactRequest(contactId, key).accountReference)
-        verify(exactly = 2) { platformSyncService.requestContactUpdate() }
+        val result = service().sendContactRequest(contactId, key)
+
+        // Not stored, so not reported as stored: the provisional row, and no listener is told
+        // of a contact the database does not hold.
+        assertEquals(ownId, result.userId)
+        assertEquals(contactId, result.toUserId)
+        assertEquals(0, result.encryptedPublicKey.size)
+        verify(exactly = 1) { platformSyncService.requestContactUpdate() }
+        verify(exactly = 0) { platformSyncService.fireContactsUpdatedListeners() }
+    }
+
+    @Test
+    fun aListenerThatThrows_doesNotFailASentRequest_norKeepTheContactSyncFromBeingAsked() = runTest {
+        every { platformSyncService.fireContactsUpdatedListeners() } throws
+            ConcurrentModificationException("a screen left while the listeners were told")
+
+        val result = service().sendContactRequest(contactId, key)
+
+        assertEquals(11, result.accountReference)
+        verify(exactly = 1) { platformSyncService.requestContactUpdate() }
     }
 
     @Test
