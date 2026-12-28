@@ -18,6 +18,7 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
@@ -167,21 +168,19 @@ class SdkProfileQueriesTest {
     }
 
     @Test
-    fun profileJson_skipsEntriesWithoutValidOwnerId() {
-        val json = """
-            [
-              ${profileJson()},
-              {"displayName":"no-owner"},
-              {"${'$'}ownerId":"###bad###","displayName":"bad-owner"},
-              "not-an-object"
-            ]
-        """.trimIndent()
-
-        val profiles = SdkProfileMapping.profilesFromJson(json)
-
-        assertNotNull(profiles)
-        assertEquals(1, profiles!!.size)
-        assertEquals(Identifier.from(identityId), profiles[0].ownerId)
+    fun profileJson_anEntryThatCannotBeRead_makesTheWholeAnswerUnknown() {
+        // Skipped, such an entry would read as "no profile" for whichever identity it is the
+        // profile of, and a blank row would replace the profile that identity has.
+        val unreadable = listOf(
+            """{"displayName":"no-owner"}""",
+            """{"${'$'}ownerId":"###bad###","displayName":"bad-owner"}""",
+            """{"${'$'}ownerId":42}""",
+            """"not-an-object""""
+        )
+        for (entry in unreadable) {
+            assertNull(entry, SdkProfileMapping.profilesFromJson("[${profileJson()},$entry]"))
+            assertNull(entry, SdkProfileMapping.profilesFromJson("[$entry]"))
+        }
     }
 
     @Test
@@ -269,13 +268,17 @@ class SdkProfileQueriesTest {
 
     @Test
     fun oneProfile_none_isADefiniteEmpty() = runBlocking {
-        val viaEmpty = queries(FakeSource(result = { "[]" })).profileOfIdentityOrNull(identityId)
-        assertNotNull(viaEmpty)
-        assertFalse(viaEmpty!!.isPresent)
+        for (noDocuments in listOf("[]", """{"documents":[],"total_count":0}""")) {
+            val result = queries(FakeSource(result = { noDocuments })).profileOfIdentityOrNull(identityId)
+            assertNotNull(result)
+            assertFalse(result!!.isPresent)
+        }
+    }
 
-        val viaNoPayload = queries(FakeSource(result = { null })).profileOfIdentityOrNull(identityId)
-        assertNotNull(viaNoPayload)
-        assertFalse(viaNoPayload!!.isPresent)
+    @Test
+    fun oneProfile_noPayloadAtAll_isUnknown_notNoProfile() = runBlocking {
+        // The SDK reports "no profile" as a payload with no documents.
+        assertNull(queries(FakeSource(result = { null })).profileOfIdentityOrNull(identityId))
     }
 
     @Test
@@ -355,14 +358,43 @@ class SdkProfileQueriesTest {
     }
 
     @Test
-    fun aBatch_aChunkWithNoPayload_hasNoProfiles_andTheRestIsStillRead() = runBlocking {
+    fun aBatch_aChunkWithNoPayload_isUnknownAsAWhole() = runBlocking {
+        // No payload is no answer for that chunk's identities, in either position.
+        val ids = (0 until 150).map { i -> Identifier.from(ByteArray(32) { (i + 1).toByte() }) }
+        for (silentCall in 0..1) {
+            var call = 0
+            val source = FakeSource(result = { if (call++ == silentCall) null else "[]" })
+
+            assertNull("chunk $silentCall", queries(source).profilesOfIdentitiesOrNull(ids))
+        }
+    }
+
+    @Test
+    fun aBatch_aChunkWithNoDocuments_hasNoProfiles_andTheRestIsStillRead() = runBlocking {
         val ids = (0 until 150).map { i -> Identifier.from(ByteArray(32) { (i + 1).toByte() }) }
         var call = 0
-        val source = FakeSource(result = { if (call++ == 0) null else "[${profileJson(ownerId = ids[149].toString())}]" })
+        val source = FakeSource(result = { if (call++ == 0) "[]" else "[${profileJson(ownerId = ids[149].toString())}]" })
 
         val profiles = queries(source).profilesOfIdentitiesOrNull(ids)
 
         assertEquals(listOf(ids[149]), profiles!!.map { it.ownerId })
+    }
+
+    @Test
+    fun theReads_takeTheSdkOnlyBudget_notTheSixSecondsOfAReadWithAFallback() = runBlocking {
+        assertEquals(SDK_IDENTITY_READ_TIMEOUT_MS, SDK_PROFILE_READ_TIMEOUT_MS)
+        assertTrue(SDK_PROFILE_READ_TIMEOUT_MS > SDK_PLATFORM_QUERY_TIMEOUT_MS)
+
+        // An answer slower than the budget is unknown; one inside it is read.
+        val slow = object : SdkProfileSource {
+            override suspend fun searchProfiles(whereJson: String, orderByJson: String?, limit: Int): String? {
+                delay(200)
+                return "[${profileJson()}]"
+            }
+        }
+        assertNull(SdkProfileQueries(slow, timeoutMs = 20).profileOfIdentityOrNull(identityId))
+        assertNull(SdkProfileQueries(slow, timeoutMs = 20).profilesOfIdentitiesOrNull(listOf(Identifier.from(identityId))))
+        assertTrue(SdkProfileQueries(slow, timeoutMs = 5_000).profileOfIdentityOrNull(identityId)!!.isPresent)
     }
 
     @Test

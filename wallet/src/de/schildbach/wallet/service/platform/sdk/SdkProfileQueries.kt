@@ -193,20 +193,19 @@ object SdkProfileMapping {
     /**
      * Maps a document-search payload to profiles.
      *
-     * Returns null when the payload cannot be read as a whole: it is not a JSON array (bare or
-     * wrapped in `{"documents": …}`), or one of its profiles carries an avatar digest that is
-     * not base64. An unreadable digest is not "no digest": stored as null it would drop a
-     * digest the profile has, so the answer is unknown instead.
-     *
-     * An entry that is not an object, or has no valid `$ownerId`, is skipped: it is no profile
-     * of any identity the caller asked about.
+     * Returns null when any part of the payload cannot be read: it is not a JSON array (bare or
+     * wrapped in `{"documents": …}`), an entry is not an object or has no valid `$ownerId`, or a
+     * profile carries an avatar digest that is not base64. Nothing unreadable is skipped. An
+     * entry with no readable owner may be the profile of an identity the caller asked about,
+     * and an unreadable digest is not "no digest": taken for absent, either would let a blank
+     * or digest-less profile replace the one the identity has.
      */
     fun profilesFromJson(json: String): List<PlatformProfile>? {
         val array = documentsArray(parseOrNull(json)) ?: return null
         val profiles = ArrayList<PlatformProfile>(array.size())
         for (element in array) {
-            val obj = (element as? JsonObject) ?: continue
-            val ownerId = obj.stringOrNull("\$ownerId")?.let { identifierOrNull(it) } ?: continue
+            val obj = (element as? JsonObject) ?: return null
+            val ownerId = obj.stringOrNull("\$ownerId")?.let { identifierOrNull(it) } ?: return null
             profiles.add(profile(obj, ownerId) ?: return null)
         }
         return profiles
@@ -277,10 +276,12 @@ object SdkProfileMapping {
  * ## Contract
  *
  * - Every method returns **null when the answer is unknown**: the SDK could not start, the query
- *   failed or timed out, or the payload could not be read. Unknown is not "no profile". There is
- *   no second client to ask, so the caller keeps what it has stored and reads again later.
+ *   failed or timed out ([timeoutMs] per round trip), the call completed with no payload, or
+ *   the payload could not be read. Unknown is not "no profile". There is no second client to
+ *   ask, so the caller keeps what it has stored and reads again later.
  * - A definite "no profile" is `Optional.empty()` for one identity, and simply no entry for
- *   that identity in a batch.
+ *   that identity in a batch. The SDK reports it as a payload with no documents, never as no
+ *   payload.
  * - These reads consult no feature flag.
  *
  * Call sites:
@@ -297,7 +298,8 @@ object SdkProfileMapping {
  */
 @Singleton
 class SdkProfileQueries internal constructor(
-    private val source: SdkProfileSource
+    private val source: SdkProfileSource,
+    private val timeoutMs: Long = SDK_PROFILE_READ_TIMEOUT_MS
 ) {
     @Inject
     constructor(
@@ -319,17 +321,20 @@ class SdkProfileQueries internal constructor(
     suspend fun profileOfIdentityOrNull(userId: String): Optional<PlatformProfile>? {
         return try {
             val ownerId = Identifier.from(userId)
-            // Bounded per round trip: a DAPI node with an expired TLS cert otherwise costs
-            // about 1.8 minutes. A timeout is an unknown answer like any other failure.
-            val payload = boundedSdkPlatformQuery("profiles.get") {
+            // Bounded per round trip. A timeout is an unknown answer like any other failure.
+            val payload = boundedSdkPlatformQuery("profiles.get", timeoutMs) {
                 source.searchProfiles(
                     whereJson = SdkProfileMapping.whereOwnerIdEquals(ownerId),
                     orderByJson = null,
                     limit = 1
                 )
             } ?: return null
-            // The SDK's own null still means "definitively no profile".
-            val json = payload.orElse(null) ?: return Optional.empty()
+            // No profile is a payload with no documents. No payload at all is no answer.
+            val json = payload.orElse(null)
+            if (json == null) {
+                log.warn("SDK profile read returned no payload; the profile is unknown")
+                return null
+            }
             val profiles = SdkProfileMapping.profilesFromJson(json)
             if (profiles == null) {
                 log.warn("SDK profile read returned a malformed payload")
@@ -359,14 +364,20 @@ class SdkProfileQueries internal constructor(
             for (chunk in userIds.chunked(GET_LIST_CHUNK_SIZE)) {
                 // Bounded PER CHUNK, not per batch, so a healthy multi-chunk
                 // list is never truncated by the budget.
-                val payload = boundedSdkPlatformQuery("profiles.getList[${chunk.size}]") {
+                val payload = boundedSdkPlatformQuery("profiles.getList[${chunk.size}]", timeoutMs) {
                     source.searchProfiles(
                         whereJson = SdkProfileMapping.whereOwnerIdIn(chunk),
                         orderByJson = SdkProfileMapping.ORDER_BY_OWNER_ID,
                         limit = chunk.size
                     )
                 } ?: return null // timed out: unknown for the whole batch
-                val json = payload.orElse(null) ?: continue // no payload = no documents for this chunk
+                // No profiles is a payload with no documents. No payload is no answer, and the
+                // batch is unknown with it.
+                val json = payload.orElse(null)
+                if (json == null) {
+                    log.warn("SDK profile list read returned no payload; the profiles are unknown")
+                    return null
+                }
                 val mapped = SdkProfileMapping.profilesFromJson(json)
                 if (mapped == null) {
                     log.warn("SDK profile list read returned a malformed payload")

@@ -77,7 +77,8 @@ class BroadcastUsernameVotesTest {
         sdkIdentityVerifyWrites = mockk(),
         sdkWalletBinder = mockk(),
         sdkMasternodeQueries = masternodes,
-        sdkVoteCasting = voteCasting
+        sdkVoteCasting = voteCasting,
+        sdkProfileQueries = mockk()
     )
 
     private fun masternodesOfTheKey(vararg proTxHashes: Sha256Hash) {

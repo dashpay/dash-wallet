@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.PublishedVerificationLink
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyWrites
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
+import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkVoteCasting
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
@@ -106,7 +107,8 @@ class PlatformDocumentBroadcastService @Inject constructor(
     val sdkIdentityVerifyWrites: SdkIdentityVerifyWrites,
     val sdkWalletBinder: SdkWalletBinder,
     val sdkMasternodeQueries: SdkMasternodeQueries,
-    val sdkVoteCasting: SdkVoteCasting
+    val sdkVoteCasting: SdkVoteCasting,
+    val sdkProfileQueries: SdkProfileQueries
 ) : PlatformBroadcastService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformDocumentBroadcastService::class.java)
@@ -429,13 +431,16 @@ class PlatformDocumentBroadcastService @Inject constructor(
             is SdkWriteResult.Broadcast -> {
                 log.info("profile broadcast via Kotlin SDK; reconciling from platform")
                 // The SDK write waits for platform confirmation, so the new
-                // revision is committed and a plain read returns it.
-                val document = platform.profiles.get(blockchainIdentity.uniqueIdString)
+                // revision is committed and a plain read returns it. Read through
+                // the Kotlin SDK like every other profile read. An unknown answer and
+                // "no profile" both mean the committed profile could not be read back.
+                val committed = sdkProfileQueries.profileOfIdentityOrNull(blockchainIdentity.uniqueIdString)
+                    ?.orElse(null)
                     ?: throw IllegalStateException(
                         "profile was broadcast via the Kotlin SDK but could not be retrieved from " +
                             "platform; local state will reconcile on the next profile sync"
                     )
-                val updatedDashPayProfile = DashPayProfile.fromDocument(document, dashPayProfile.username)
+                val updatedDashPayProfile = committed.toDashPayProfile(dashPayProfile.username)
                 platformRepo.updateDashPayProfile(updatedDashPayProfile)
                 return updatedDashPayProfile
             }
