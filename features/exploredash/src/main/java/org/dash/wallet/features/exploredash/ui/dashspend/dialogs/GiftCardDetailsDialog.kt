@@ -36,8 +36,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -53,10 +55,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
+import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -108,6 +113,7 @@ import java.text.NumberFormat
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Currency
+import org.dash.wallet.common.R as CommonR
 
 private val log = LoggerFactory.getLogger(GiftCardDetailsDialog::class.java)
 
@@ -189,7 +195,7 @@ class GiftCardDetailsDialog : ComposeBottomSheet() {
         try {
             requireActivity().openCustomTab(url)
         } catch (e: ActivityNotFoundException) {
-            log.warn("no browser to open the order help page")
+            log.warn("there is no browser to open the order help page")
         }
     }
 
@@ -336,8 +342,11 @@ internal fun GiftCardDetailsView(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .nestedScroll(rememberNestedScrollInteropConnection())
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 20.dp),
+                // the sheet is as tall as the screen but starts below its top: that much of its end is off screen
+                .padding(bottom = 20.dp + dimensionResource(CommonR.dimen.offset_dialog_margin_top)),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             MerchantHeader(uiState = uiState)
