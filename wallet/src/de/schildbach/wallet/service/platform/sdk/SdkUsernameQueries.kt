@@ -21,6 +21,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.schildbach.wallet.livedata.Resource
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -29,7 +30,6 @@ import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.contract.DataContract
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -151,7 +151,7 @@ object SdkDpnsMapping {
         return domainDocument(
             label = label,
             normalizedLabel = normalizedLabel,
-            parentDomain = Names.DEFAULT_PARENT_DOMAIN,
+            parentDomain = DpnsNames.DEFAULT_PARENT_DOMAIN,
             ownerId = identityId,
             identityId = identityId,
             contract = contract
@@ -171,7 +171,7 @@ object SdkDpnsMapping {
             val label = obj.stringOrNull("label") ?: return@mapNotNull null
             val ownerId = obj.stringOrNull("ownerId") ?: return@mapNotNull null
             val normalizedLabel = obj.stringOrNull("normalizedLabel")
-                ?: Names.normalizeString(label)
+                ?: DpnsNames.normalizeLabel(label)
             // The DPNS v1 contract keeps the resolving identity in
             // records.identity; the FFI surfaces it as recordsIdentityId and
             // for standard registrations it equals the owner.
@@ -179,7 +179,7 @@ object SdkDpnsMapping {
             val parentDomain = obj.stringOrNull("fullName")
                 ?.substringAfter('.', missingDelimiterValue = "")
                 ?.takeIf { it.isNotEmpty() }
-                ?: Names.DEFAULT_PARENT_DOMAIN
+                ?: DpnsNames.DEFAULT_PARENT_DOMAIN
             domainDocument(label, normalizedLabel, parentDomain, ownerId, identityId, contract)
         }
     }
@@ -335,7 +335,7 @@ class SdkUsernameQueries internal constructor(
                 // "fall back to dashj" here, so the bound needs no extra branch.
                 val json = boundedSdkPlatformQuery("dpns.search") {
                     source.search(
-                        Names.normalizeString(text),
+                        DpnsNames.normalizeLabel(text),
                         if (limit > 0) limit else 0
                     )
                 }?.orElse(null) ?: return null
@@ -451,7 +451,7 @@ class SdkUsernameQueries internal constructor(
     private suspend fun resolveAsResource(username: String): Resource<Document>? {
         if (!isEnabled()) return null
         val contract = contractOrNull() ?: return null
-        val normalized = Names.normalizeString(username)
+        val normalized = DpnsNames.normalizeLabel(username)
         val payload = try {
             boundedSdkPlatformQuery("dpns.resolve") { source.resolve(normalized) }
         } catch (e: Exception) {
@@ -472,7 +472,7 @@ class SdkUsernameQueries internal constructor(
 
     /** dashj parity for `names.get(text, domain)`: one document, or none. */
     private suspend fun exactMatchDocuments(text: String, contract: DataContract): List<Document>? {
-        val normalized = Names.normalizeString(text)
+        val normalized = DpnsNames.normalizeLabel(text)
         val payload = try {
             boundedSdkPlatformQuery("dpns.resolve") { source.resolve(normalized) }
         } catch (e: Exception) {

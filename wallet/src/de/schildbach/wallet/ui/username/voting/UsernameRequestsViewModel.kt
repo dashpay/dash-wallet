@@ -29,6 +29,7 @@ import de.schildbach.wallet.database.entity.ImportedMasternodeKey
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.database.entity.UsernameVote
 import de.schildbach.wallet.service.DashSystemService
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.PlatformSyncService
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -69,7 +70,6 @@ import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.voting.ResourceVoteChoice
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
@@ -318,11 +318,11 @@ class UsernameRequestsViewModel @Inject constructor(
     }
 
     suspend fun getVotes(username: String): List<UsernameVote> {
-        return usernameVoteDao.getVotes(Names.normalizeString(username))
+        return usernameVoteDao.getVotes(DpnsNames.normalizeLabel(username))
     }
 
     fun observeVotesCount(username: String): Flow<Int> {
-        return usernameVoteDao.observeVotes(Names.normalizeString(username)).flatMapLatest { flowOf(it.size) }
+        return usernameVoteDao.observeVotes(DpnsNames.normalizeLabel(username)).flatMapLatest { flowOf(it.size) }
     }
 
     fun applyFilters(
@@ -553,7 +553,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 UsernameRequest(
                     UsernameRequest.getRequestId(name, identifier.toString()),
                     name,
-                    Names.normalizeString(name),
+                    DpnsNames.normalizeLabel(name),
                     Random.nextLong(from, now),
                     identifier.toString(),
                     "https://www.figma.com/file/hh5juOSdGnNNPijJG1NGTi/DashPay%E3%83%BBIn-" +
@@ -569,7 +569,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 UsernameRequest(
                     UsernameRequest.getRequestId(name, identifier.toString()),
                     name,
-                    Names.normalizeString(name),
+                    DpnsNames.normalizeLabel(name),
                     Random.nextLong(from, now),
                     identifier.toString(),
                     null,
@@ -584,7 +584,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 UsernameRequest(
                     UsernameRequest.getRequestId(name, identifier.toString()),
                     name,
-                    Names.normalizeString(name),
+                    DpnsNames.normalizeLabel(name),
                     Random.nextLong(from, now),
                     identifier.toString(),
                     null,
@@ -599,7 +599,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 UsernameRequest(
                     UsernameRequest.getRequestId(name, identifier.toString()),
                     name,
-                    Names.normalizeString(name),                    Random.nextLong(from, now),
+                    DpnsNames.normalizeLabel(name),                    Random.nextLong(from, now),
                     identifier.toString(),
                     "https://twitter.com/ProductHunt/",
                     Random.nextInt(0, 15),
@@ -613,7 +613,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 UsernameRequest(
                     UsernameRequest.getRequestId(name, identifier.toString()),
                     name,
-                    Names.normalizeString(name),                    Random.nextLong(from, now),
+                    DpnsNames.normalizeLabel(name),                    Random.nextLong(from, now),
                     identifier.toString(),
                     null,
                     Random.nextInt(0, 15),
@@ -627,7 +627,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 UsernameRequest(
                     UsernameRequest.getRequestId(name, identifier.toString()),
                     name,
-                    Names.normalizeString(name),
+                    DpnsNames.normalizeLabel(name),
                     Random.nextLong(from, now),
                     identifier.toString(),
                     null,
@@ -642,7 +642,7 @@ class UsernameRequestsViewModel @Inject constructor(
                 UsernameRequest(
                     UsernameRequest.getRequestId(name, identifier.toString()),
                     name,
-                    Names.normalizeString(name),
+                    DpnsNames.normalizeLabel(name),
                     Random.nextLong(from, now),
                     identifier.toString(),
                     null,

@@ -42,7 +42,7 @@ package de.schildbach.wallet.ui.dashpay.utils
  * [normalized], which remains the authoritative on-chain answer.
  *
  * [normalize] is injected so the helper stays pure and host-testable; every
- * production call site passes dashj's `Names::normalizeString`, the same
+ * production call site passes `DpnsNames::normalizeLabel`, the same
  * function DPNS itself uses to derive `normalizedLabel`.
  */
 internal fun preferDisplayLabel(

@@ -19,7 +19,6 @@ package de.schildbach.wallet.database.entity
 
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import de.schildbach.wallet.service.platform.RequestedNameContext
-import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test

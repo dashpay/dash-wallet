@@ -16,7 +16,7 @@
  */
 package de.schildbach.wallet.ui.dashpay.utils
 
-import org.dashj.platform.sdk.platform.Names
+import de.schildbach.wallet.service.platform.DpnsNames
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -25,12 +25,12 @@ import org.junit.Test
  * DPNS name's human `label` on screen instead of the `normalizedLabel` dashj
  * hands back from `recoverUsernames()`.
  *
- * Uses the REAL `Names.normalizeString`, the same function DPNS derives
+ * Uses the REAL `DpnsNames.normalizeLabel`, the same function DPNS derives
  * `normalizedLabel` with, so the homoglyph folding is exercised for real.
  */
 class UsernameDisplayTest {
 
-    private val normalize: (String) -> String = Names::normalizeString
+    private val normalize: (String) -> String = DpnsNames::normalizeLabel
 
     @Test
     fun `the display label wins when it names the same DPNS entry`() {

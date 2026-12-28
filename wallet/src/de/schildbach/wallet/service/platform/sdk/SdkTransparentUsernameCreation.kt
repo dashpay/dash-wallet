@@ -21,6 +21,7 @@ import de.schildbach.wallet.Constants
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.InMemoryRequestedNameJournal
 import de.schildbach.wallet.service.platform.PendingNameOnlyRetry
 import de.schildbach.wallet.service.platform.RequestedNameContext
@@ -45,7 +46,6 @@ import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.RegistrationKeySet
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -81,10 +81,10 @@ internal suspend fun identityOwnsOrContendsFor(
     identityIdBase58: String,
     label: String
 ): Boolean {
-    val normalized = Names.normalizeString(label)
-    return repo.getOwnedUsernamesOrThrow(identityIdBase58).any { Names.normalizeString(it) == normalized } ||
+    val normalized = DpnsNames.normalizeLabel(label)
+    return repo.getOwnedUsernamesOrThrow(identityIdBase58).any { DpnsNames.normalizeLabel(it) == normalized } ||
         (
-            Names.isUsernameContestable(label) &&
+            DpnsNames.isUsernameContestable(label) &&
                 repo.getVoteContendersOrThrow(label).map.keys.any { it == Identifier.from(identityIdBase58) }
             )
 }
@@ -873,8 +873,8 @@ class SdkTransparentUsernameCreation internal constructor(
         // DASH_PAY_FEE (0.03). Either label being contestable bumps the funding
         // requirement.
         val contested = try {
-            Names.isUsernameContestable(label) ||
-                (secondaryLabel != null && Names.isUsernameContestable(secondaryLabel))
+            DpnsNames.isUsernameContestable(label) ||
+                (secondaryLabel != null && DpnsNames.isUsernameContestable(secondaryLabel))
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             return notBroadcast("contested-ness check failed", t)
@@ -1183,7 +1183,7 @@ class SdkTransparentUsernameCreation internal constructor(
         // process death between the two loses it; the reconcile publishes it once the name is
         // the identity's. A name-only retry refuses on a failed write (nothing is spent yet,
         // its retryable error is recorded); a funded creation goes on with its name.
-        if (Names.isUsernameContestable(label)) {
+        if (DpnsNames.isUsernameContestable(label)) {
             if (nameOnlyRetry) {
                 recordVerifyObligation(identityIdBase58, label)
             } else {
@@ -1828,7 +1828,7 @@ class SdkTransparentUsernameCreation internal constructor(
             source.identityCreditBalance(identityIdBase58)
         }
         val contested = try {
-            Names.isUsernameContestable(label)
+            DpnsNames.isUsernameContestable(label)
         } catch (e: Exception) {
             false
         }
@@ -1894,7 +1894,7 @@ class SdkTransparentUsernameCreation internal constructor(
         // The recovery's registration of a contested name: its verification link, best effort
         // (the name is still registered; the reconcile publishes the link once it is the
         // identity's).
-        if (Names.isUsernameContestable(label)) {
+        if (DpnsNames.isUsernameContestable(label)) {
             try {
                 recordVerifyObligation(identityIdBase58, label)
             } catch (t: Throwable) {
@@ -2182,7 +2182,7 @@ class SdkTransparentUsernameCreation internal constructor(
         // VOTING proves recovery took the replacement to its vote only when the record carries
         // the replacement: a vote check for the old name can write its snapshot back over it
         val replacementVoting = pending.creationState == IdentityCreationState.VOTING &&
-            pending.recordUsername?.let { Names.normalizeString(it) } == Names.normalizeString(request.username)
+            pending.recordUsername?.let { DpnsNames.normalizeLabel(it) } == DpnsNames.normalizeLabel(request.username)
         if (pending.recordIdentityId != identityIdBase58) {
             // another identity's record
             log.info("pending name-only retry for {}… already finished; clearing it", identityIdBase58.take(8))
@@ -2223,8 +2223,8 @@ class SdkTransparentUsernameCreation internal constructor(
             log.warn("interrupted name-only retry for {}…: ownership unreadable; retrying later", identityIdBase58.take(8))
             return false
         }
-        val contested = Names.isUsernameContestable(request.username) ||
-            (request.secondaryUsername != null && Names.isUsernameContestable(request.secondaryUsername))
+        val contested = DpnsNames.isUsernameContestable(request.username) ||
+            (request.secondaryUsername != null && DpnsNames.isUsernameContestable(request.secondaryUsername))
         try {
             // the run may have died before writing them
             persistNameContext(identityIdBase58, request.username, request.secondaryUsername, false)
@@ -2316,8 +2316,8 @@ class SdkTransparentUsernameCreation internal constructor(
         log.info("name-only retry for existing identity {}: requesting a new DPNS name", identityIdBase58)
         val (walletId, identityId, alreadyTaken) = resolved
         // already pending and on record: [launchNameRetry] wrote it before accepting
-        val contested = Names.isUsernameContestable(username) ||
-            (secondaryUsername != null && Names.isUsernameContestable(secondaryUsername))
+        val contested = DpnsNames.isUsernameContestable(username) ||
+            (secondaryUsername != null && DpnsNames.isUsernameContestable(secondaryUsername))
         // The requested names become the record's (a secondary only when one is requested, so a
         // registered secondary stays), restoring=false while they land, as in the create path.
         persistNameContext(identityIdBase58, username, secondaryUsername, false)

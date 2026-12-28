@@ -23,6 +23,7 @@ import de.schildbach.wallet.database.AppDatabase
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
@@ -34,8 +35,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.dashj.platform.dashpay.IdentityStatus
 import org.dashj.platform.dashpay.BlockchainIdentity
-import org.dashj.platform.dashpay.UsernameStatus
-import org.dashj.platform.sdk.platform.Names
+import org.dashj.platform.dashpay.UsernameStatus as LegacyUsernameStatus
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -72,9 +72,9 @@ class IdentityReplacementNameRecordTest {
     private fun recovered(primary: String, secondary: String?): BlockchainIdentity =
         mockk(relaxed = true) {
             every { registrationStatus } returns IdentityStatus.REGISTERED
-            every { primaryUsername } returns Names.normalizeString(primary)
-            every { currentUsername } returns Names.normalizeString(primary)
-            every { secondaryUsername } returns secondary?.let { Names.normalizeString(it) }
+            every { primaryUsername } returns DpnsNames.normalizeLabel(primary)
+            every { currentUsername } returns DpnsNames.normalizeLabel(primary)
+            every { secondaryUsername } returns secondary?.let { DpnsNames.normalizeLabel(it) }
             every { uniqueIdString } returns identityId
         }
 
@@ -138,10 +138,10 @@ class IdentityReplacementNameRecordTest {
         // dashj adopted the instant secondary as "primary" and calls the replacement "secondary"
         val identity = recovered(primary = "brimoztest3", secondary = "replacement22").apply {
             // keyed on the NORMALIZED labels, like dashj's maps
-            every { statusOfUsername(Names.normalizeString("replacement22")) } returns UsernameStatus.CONFIRMED
-            every { saltForUsername(Names.normalizeString("replacement22"), false) } returns replacementSalt
-            every { statusOfUsername(Names.normalizeString("brimoztest3")) } returns UsernameStatus.CONFIRMED
-            every { saltForUsername(Names.normalizeString("brimoztest3"), false) } returns secondarySalt
+            every { statusOfUsername(DpnsNames.normalizeLabel("replacement22")) } returns LegacyUsernameStatus.CONFIRMED
+            every { saltForUsername(DpnsNames.normalizeLabel("replacement22"), false) } returns replacementSalt
+            every { statusOfUsername(DpnsNames.normalizeLabel("brimoztest3")) } returns LegacyUsernameStatus.CONFIRMED
+            every { saltForUsername(DpnsNames.normalizeLabel("brimoztest3"), false) } returns secondarySalt
         }
 
         repository().updateBlockchainIdentityData(data, identity)
@@ -212,7 +212,7 @@ class IdentityReplacementNameRecordTest {
         val data = record(primary = "bobby", secondary = "bobby2")
         repository().updateBlockchainIdentityData(data, recovered(primary = "alice2", secondary = null))
 
-        assertEquals("the recovered (normalized) name", Names.normalizeString("alice2"), data.username)
+        assertEquals("the recovered (normalized) name", DpnsNames.normalizeLabel("alice2"), data.username)
     }
 
     @Test
@@ -251,7 +251,7 @@ class IdentityReplacementNameRecordTest {
             usernameStatusKeys = emptyList(),
             requestedLabel = seed.username
         )
-        assertTrue("its contest is scanned: $candidates", Names.normalizeString("replacement") in candidates)
+        assertTrue("its contest is scanned: $candidates", DpnsNames.normalizeLabel("replacement") in candidates)
     }
 
     @Test
@@ -300,8 +300,8 @@ class IdentityReplacementNameRecordTest {
             sdkIdentityQueries = mockk(relaxed = true)
         )
         val identity = recovered(primary = "brimoztest3", secondary = "replacement22").apply {
-            every { statusOfUsername(Names.normalizeString("replacement22")) } returns UsernameStatus.CONFIRMED
-            every { statusOfUsername(Names.normalizeString("brimoztest3")) } returns UsernameStatus.CONFIRMED
+            every { statusOfUsername(DpnsNames.normalizeLabel("replacement22")) } returns LegacyUsernameStatus.CONFIRMED
+            every { statusOfUsername(DpnsNames.normalizeLabel("brimoztest3")) } returns LegacyUsernameStatus.CONFIRMED
             every { getProfile() } returns null
         }
 

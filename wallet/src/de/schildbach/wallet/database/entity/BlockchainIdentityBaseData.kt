@@ -19,7 +19,6 @@ package de.schildbach.wallet.database.entity
 
 import de.schildbach.wallet.data.InvitationLinkData
 import org.bitcoinj.core.Sha256Hash
-import org.dashj.platform.dashpay.UsernameRequestStatus
 
 open class BlockchainIdentityBaseData(
     var creationState: IdentityCreationState,

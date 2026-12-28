@@ -275,7 +275,7 @@ class SdkUsernameQueriesTest {
         assertEquals("Alice", domain.label)
         assertEquals(Identifier.from(identityId), domain.dashUniqueIdentityId)
         // The SDK is queried with the normalized label (dashj parity):
-        // Names.normalizeString maps o→0 and i/l→1 after lowercasing.
+        // DpnsNames.normalizeLabel maps o→0 and i/l→1 after lowercasing.
         assertEquals("a11ce", source.resolvedName)
     }
 

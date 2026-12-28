@@ -30,7 +30,7 @@ import org.junit.Test
  */
 class ProfileDisplayUsernameTest {
 
-    // DPNS homoglyph fold used by the real Names.normalizeString (o->0, l/i->1).
+    // DPNS homoglyph fold used by the real DpnsNames.normalizeLabel (o->0, l/i->1).
     private val normalize: (String) -> String = { s ->
         s.replace('o', '0').replace('l', '1').replace('i', '1')
     }

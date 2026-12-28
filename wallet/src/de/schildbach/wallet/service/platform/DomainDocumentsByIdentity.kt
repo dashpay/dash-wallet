@@ -22,7 +22,6 @@ import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.sdk.platform.Documents
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.sdk.platform.Platform
 import org.slf4j.LoggerFactory
 
@@ -59,7 +58,7 @@ internal fun Platform.domainDocumentsForIdentities(identityIds: List<Identifier>
         documentIdOf = { it.id }
     ) { ids ->
         documents.get(
-            Names.DPNS_DOMAIN_DOCUMENT,
+            DpnsNames.DOMAIN_DOCUMENT,
             DocumentQuery.builder()
                 .whereIn("records.identity", ids)
                 .orderBy("records.identity", true)

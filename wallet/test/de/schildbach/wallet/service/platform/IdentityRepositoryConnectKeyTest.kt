@@ -125,7 +125,7 @@ class IdentityRepositoryConnectKeyTest {
         every { data.username } returns null
         every { data.usernameSecondary } returns null
         every { data.creditBalance } returns null
-        every { data.registrationStatus } returns org.dashj.platform.dashpay.IdentityStatus.REGISTERED
+        every { data.registrationStatus } returns de.schildbach.wallet.database.entity.IdentityStatus.REGISTERED
         coEvery { identityStorage.load() } returns data
         reloadable.init()
         val partial = reloadable.blockchainIdentity!!

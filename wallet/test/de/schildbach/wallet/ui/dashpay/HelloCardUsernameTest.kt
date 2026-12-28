@@ -16,7 +16,7 @@
  */
 package de.schildbach.wallet.ui.dashpay
 
-import org.dashj.platform.sdk.platform.Names
+import de.schildbach.wallet.service.platform.DpnsNames
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -32,18 +32,18 @@ import org.junit.Test
  * so the card greeted the user with "Hello br1an-s21," while the profile
  * screen showed `brian-s21` correctly.
  *
- * These use the REAL `Names.normalizeString` so the homoglyph folding
+ * These use the REAL `DpnsNames.normalizeLabel` so the homoglyph folding
  * (i/l→1, o→0, lowercased) is genuinely exercised rather than stubbed.
  */
 class HelloCardUsernameTest {
 
-    private val normalize: (String) -> String = Names::normalizeString
+    private val normalize: (String) -> String = DpnsNames::normalizeLabel
 
     /** Guards the premise: `brian-s21` really does fold to `br1an-s21`. */
     @Test
     fun `the homoglyph premise holds`() {
-        assertEquals("br1an-s21", Names.normalizeString("brian-s21"))
-        assertEquals("br1antest63a", Names.normalizeString("briantest63a"))
+        assertEquals("br1an-s21", DpnsNames.normalizeLabel("brian-s21"))
+        assertEquals("br1antest63a", DpnsNames.normalizeLabel("briantest63a"))
     }
 
     @Test

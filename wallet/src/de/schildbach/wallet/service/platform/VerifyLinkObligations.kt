@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.service.platform
 
-import org.dashj.platform.sdk.platform.Names
 
 /**
  * A contested name's verification link that still has to be published as its IdentityVerify
@@ -35,7 +34,7 @@ data class VerifyLinkObligation(
     /** The last publication failed after submitting: its document may have landed. */
     val uncertain: Boolean = false
 ) {
-    val normalizedLabel: String get() = Names.normalizeString(label)
+    val normalizedLabel: String get() = DpnsNames.normalizeLabel(label)
 
     /** The same request: identity, name and link (attempt bookkeeping aside). */
     fun sameRequest(other: VerifyLinkObligation): Boolean =
@@ -100,7 +99,7 @@ class InMemoryVerifyLinkObligationStore : VerifyLinkObligationStore {
 
     override suspend fun markVerifyUncertain(identityIdBase58: String, label: String, atMs: Long) = synchronized(lock) {
         obligation?.takeIf {
-            it.identityIdBase58 == identityIdBase58 && it.normalizedLabel == Names.normalizeString(label)
+            it.identityIdBase58 == identityIdBase58 && it.normalizedLabel == DpnsNames.normalizeLabel(label)
         }?.let { obligation = it.copy(attemptAtMs = atMs, uncertain = true) }
         Unit
     }
@@ -127,4 +126,4 @@ class InMemoryVerifyLinkObligationStore : VerifyLinkObligationStore {
  * request that was replaced (a newer link), settled or dropped since it was enqueued.
  */
 fun verifyWorkStillCurrent(obligation: VerifyLinkObligation?, label: String, link: String): Boolean =
-    obligation != null && obligation.normalizedLabel == Names.normalizeString(label) && obligation.link == link
+    obligation != null && obligation.normalizedLabel == DpnsNames.normalizeLabel(label) && obligation.link == link

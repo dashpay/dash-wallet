@@ -28,10 +28,10 @@ import androidx.recyclerview.widget.RecyclerView
 import de.schildbach.wallet.data.InvitationLinkData
 import de.schildbach.wallet.database.entity.BlockchainIdentityBaseData
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.ui.dashpay.utils.preferDisplayLabel
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.HistoryHeaderViewBinding
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 
 /**
@@ -493,7 +493,7 @@ class HistoryHeaderAdapter(
 
     /** The greeting name for [name], preferring the profile's human label. */
     private fun displayUsername(name: String?): String? =
-        helloCardUsername(name, profileUsername, Names::normalizeString)
+        helloCardUsername(name, profileUsername, DpnsNames::normalizeLabel)
 
     private fun bindCanJoinDashPay(canJoin: Boolean) {
         if (!shouldShowJoinDashPay(canJoin)) {

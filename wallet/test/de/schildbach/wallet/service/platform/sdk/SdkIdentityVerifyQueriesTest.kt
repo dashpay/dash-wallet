@@ -65,7 +65,7 @@ class SdkIdentityVerifyQueriesTest {
         assertEquals("=", parent.get("operator").asString)
         assertEquals("dash", parent.get("value").asString)
 
-        // Names.normalizeString applied, exactly like legacy get(userId, username).
+        // DpnsNames.normalizeLabel applied, exactly like legacy get(userId, username).
         val label = byField.getValue("normalizedLabel").asJsonObject
         assertEquals("=", label.get("operator").asString)
         assertEquals("w1111am0s10", label.get("value").asString)

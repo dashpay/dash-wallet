@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
@@ -31,7 +32,6 @@ import org.dashj.platform.dpp.voting.ContenderWithSerializedDocument
 import org.dashj.platform.dpp.voting.Contenders
 import org.dashj.platform.dpp.voting.ContestedDocumentVotePollWinnerInfo
 import org.dashj.platform.dpp.voting.Epoch
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import java.util.Optional
 import javax.inject.Inject
@@ -337,7 +337,7 @@ class SdkVotingQueries internal constructor(
             log.warn("DPNS contract id unavailable; falling back to dashj")
             return null
         }
-        val normalized = Names.normalizeString(username)
+        val normalized = DpnsNames.normalizeLabel(username)
         // Bounded: a DAPI node with an expired TLS cert makes this round trip
         // cost ~1.8 min before the dashj fallback below can answer in ~0.5 s.
         // A timeout returns null here, which is the SAME "fall back to dashj"

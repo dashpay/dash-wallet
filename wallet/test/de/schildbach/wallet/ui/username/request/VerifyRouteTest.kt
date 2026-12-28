@@ -18,8 +18,8 @@ package de.schildbach.wallet.ui.username.request
 
 import de.schildbach.wallet.database.entity.BlockchainIdentityData
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
 import de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation
-import org.dashj.platform.dashpay.UsernameRequestStatus
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

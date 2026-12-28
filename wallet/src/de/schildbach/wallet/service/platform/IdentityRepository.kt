@@ -15,6 +15,9 @@ import de.schildbach.wallet.database.entity.IdentityRecordKey
 import de.schildbach.wallet.database.entity.DashPayContactRequest
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.IdentityStatus
+import de.schildbach.wallet.database.entity.UsernameRequestStatus
+import de.schildbach.wallet.database.entity.UsernameStatus
 import de.schildbach.wallet.livedata.Resource
 import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.service.DashSystemService
@@ -61,16 +64,15 @@ import org.bouncycastle.crypto.params.KeyParameter
 import de.schildbach.wallet.data.WalletData
 import org.dashj.platform.dapiclient.model.GrpcExceptionInfo
 import org.dashj.platform.dashpay.BlockchainIdentity
-import org.dashj.platform.dashpay.IdentityStatus
+import org.dashj.platform.dashpay.IdentityStatus as LegacyIdentityStatus
 import org.dashj.platform.dashpay.UsernameInfo
-import org.dashj.platform.dashpay.UsernameRequestStatus
-import org.dashj.platform.dashpay.UsernameStatus
+import org.dashj.platform.dashpay.UsernameRequestStatus as LegacyUsernameRequestStatus
+import org.dashj.platform.dashpay.UsernameStatus as LegacyUsernameStatus
 import org.dashj.platform.dashpay.callback.WalletSignerCallback
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
 import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import java.util.ArrayList
 import java.util.Date
@@ -450,14 +452,14 @@ class IdentityRepositoryImpl @Inject constructor(
                 addUsername(it)
             }
 
-            registrationStatus = blockchainIdentityData.registrationStatus ?: IdentityStatus.NOT_REGISTERED
+            registrationStatus = (blockchainIdentityData.registrationStatus ?: IdentityStatus.NOT_REGISTERED).toLegacy()
             // usernameStatus, usernameSalts are not set if preorder hasn't started
             if (blockchainIdentityData.creationState >= IdentityCreationState.PREORDER_REGISTERING) {
                 val usernameStatus = UsernameInfo(
                     blockchainIdentityData.preorderSalt,
-                    blockchainIdentityData.usernameStatus ?: UsernameStatus.NOT_PRESENT,
+                    (blockchainIdentityData.usernameStatus ?: UsernameStatus.NOT_PRESENT).toLegacy(),
                     currentUsername,
-                    blockchainIdentityData.usernameRequested,
+                    blockchainIdentityData.usernameRequested?.toLegacy(),
                     blockchainIdentityData.votingPeriodStart
                 )
                 currentUsername ?.let {
@@ -468,7 +470,7 @@ class IdentityRepositoryImpl @Inject constructor(
             if (blockchainIdentityData.creationState >= IdentityCreationState.PREORDER_SECONDARY_REGISTERING) {
                 val usernameStatus = UsernameInfo(
                     blockchainIdentityData.preorderSaltSecondary,
-                    blockchainIdentityData.usernameSecondaryStatus ?: UsernameStatus.NOT_PRESENT,
+                    (blockchainIdentityData.usernameSecondaryStatus ?: UsernameStatus.NOT_PRESENT).toLegacy(),
                     blockchainIdentityData.usernameSecondary,
                     null,
                     null
@@ -551,14 +553,14 @@ class IdentityRepositoryImpl @Inject constructor(
     override suspend fun updateBlockchainIdentityData(blockchainIdentityData: BlockchainIdentityData, blockchainIdentity: BlockchainIdentity) {
         blockchainIdentityData.apply {
             creditFundingTxId = blockchainIdentity.assetLockTransaction?.txId
-            userId = if (blockchainIdentity.registrationStatus == IdentityStatus.REGISTERED)
+            userId = if (blockchainIdentity.registrationStatus == LegacyIdentityStatus.REGISTERED)
                 // Safe read: an SDK-claimed identity's rehydrated wrapper can
                 // have the lateinit unset while the record already carries the
                 // on-chain id — keep the persisted value, never crash or wipe.
                 blockchainIdentity.uniqueIdStringOrNull() ?: userId
             else null
             identity = blockchainIdentity.identity
-            registrationStatus = blockchainIdentity.registrationStatus
+            registrationStatus = blockchainIdentity.registrationStatus.toWallet()
             if (blockchainIdentity.currentUsername != null) {
                 // dashj's recoverUsernames() rewrites primaryUsername /
                 // secondaryUsername / currentUsername to the DPNS NORMALIZED
@@ -582,7 +584,7 @@ class IdentityRepositoryImpl @Inject constructor(
                     recordPrimary = username,
                     recordSecondary = usernameSecondary,
                     recoveredPrimary = recoveredPrimary,
-                    normalize = Names::normalizeString
+                    normalize = DpnsNames::normalizeLabel
                 )
                 // The record's primary is the name requested for this identity (a replacement
                 // in its vote or not landed yet) and recovery adopted another owned name: an
@@ -627,19 +629,19 @@ class IdentityRepositoryImpl @Inject constructor(
                         recoveredPrimary,
                         username
                     )
-                    if (blockchainIdentity.registrationStatus == IdentityStatus.REGISTERED) {
-                        usernameSecondaryStatus = blockchainIdentity.statusOfUsername(recoveredPrimary!!)
+                    if (blockchainIdentity.registrationStatus == LegacyIdentityStatus.REGISTERED) {
+                        usernameSecondaryStatus = blockchainIdentity.statusOfUsername(recoveredPrimary!!).toWallet()
                         preorderSaltSecondary = blockchainIdentity.saltForUsername(recoveredPrimary, false)
                     }
                 } else {
-                    username = recoveredPrimary?.let { preferDisplayLabel(username, it, Names::normalizeString) }
-                    if (blockchainIdentity.registrationStatus == IdentityStatus.REGISTERED) {
+                    username = recoveredPrimary?.let { preferDisplayLabel(username, it, DpnsNames::normalizeLabel) }
+                    if (blockchainIdentity.registrationStatus == LegacyIdentityStatus.REGISTERED) {
                         preorderSalt = blockchainIdentity.saltForUsername(blockchainIdentity.currentUsername!!, false)
-                        usernameStatus = blockchainIdentity.statusOfUsername(blockchainIdentity.currentUsername!!)
+                        usernameStatus = blockchainIdentity.statusOfUsername(blockchainIdentity.currentUsername!!).toWallet()
                     }
                     val requestStatus = blockchainIdentity.getUsernameRequestStatus(recoveredPrimary!!)
-                    if (requestStatus != UsernameRequestStatus.NONE) {
-                        usernameRequested = requestStatus
+                    if (requestStatus != LegacyUsernameRequestStatus.NONE) {
+                        usernameRequested = requestStatus.toWallet()
                     }
                     val votingStart = blockchainIdentity.getUsernameVotingStart(recoveredPrimary)
                     if (votingStart != -1L) {
@@ -653,18 +655,18 @@ class IdentityRepositoryImpl @Inject constructor(
                 // adopted the old secondary as primary): the record already has it right,
                 // primary and secondary, and must not end up with it twice.
                 val recoveredSecondaryIsRequestedPrimary = recoveredSecondary != null &&
-                    username?.let { Names.normalizeString(it) } == Names.normalizeString(recoveredSecondary)
+                    username?.let { DpnsNames.normalizeLabel(it) } == DpnsNames.normalizeLabel(recoveredSecondary)
                 if (recoveredSecondary != null && recoveredSecondaryIsRequestedPrimary && keptRequestedPrimary &&
-                    blockchainIdentity.registrationStatus == IdentityStatus.REGISTERED
+                    blockchainIdentity.registrationStatus == LegacyIdentityStatus.REGISTERED
                 ) {
                     // The registered replacement's status and salt belong to the primary fields,
                     // or they keep the lost name's (LOST_VOTE, LOCKED, an old salt).
-                    usernameStatus = blockchainIdentity.statusOfUsername(recoveredSecondary)
+                    usernameStatus = blockchainIdentity.statusOfUsername(recoveredSecondary).toWallet()
                     preorderSalt = blockchainIdentity.saltForUsername(recoveredSecondary, false)
                 }
                 recoveredSecondary?.takeUnless { recoveredSecondaryIsRequestedPrimary }?.let { name ->
-                    usernameSecondary = preferDisplayLabel(usernameSecondary, name, Names::normalizeString)
-                    usernameSecondaryStatus = blockchainIdentity.statusOfUsername(name)
+                    usernameSecondary = preferDisplayLabel(usernameSecondary, name, DpnsNames::normalizeLabel)
+                    usernameSecondaryStatus = blockchainIdentity.statusOfUsername(name).toWallet()
                     log.info("creation: secondary username: {}, usernameSecondaryStatus = {}", name, usernameSecondaryStatus)
                     preorderSaltSecondary = blockchainIdentity.saltForUsername(name, false)
                 }
@@ -781,9 +783,9 @@ class IdentityRepositoryImpl @Inject constructor(
             // dashj either way.
             val nameDocuments = sdkUsernameQueries.searchDomainDocumentsOrNull(text, onlyExactUsername, limit)
                 ?: if (!onlyExactUsername) {
-                    platform.names.search(text, Names.DEFAULT_PARENT_DOMAIN, retrieveAll = false, limit = limit)
+                    platform.names.search(text, DpnsNames.DEFAULT_PARENT_DOMAIN, retrieveAll = false, limit = limit)
                 } else {
-                    val nameDocument = platform.names.get(text, Names.DEFAULT_PARENT_DOMAIN)
+                    val nameDocument = platform.names.get(text, DpnsNames.DEFAULT_PARENT_DOMAIN)
                     if (nameDocument != null) {
                         listOf(nameDocument)
                     } else {
@@ -837,9 +839,9 @@ class IdentityRepositoryImpl @Inject constructor(
                 if (documents.size == 1) {
                     filteredNameDocuments.addAll(documents)
                 } else {
-                    val hasContestedNames = documents.any { Names.isUsernameContestable(it.normalizedLabel) }
+                    val hasContestedNames = documents.any { DpnsNames.isUsernameContestable(it.normalizedLabel) }
                     documents.forEach { document ->
-                        if (Names.isUsernameContestable(document.normalizedLabel)) {
+                        if (DpnsNames.isUsernameContestable(document.normalizedLabel)) {
                             filteredNameDocuments.add(document)
                         } else if (!hasContestedNames) {
                             filteredNameDocuments.add(document)
@@ -897,7 +899,7 @@ class IdentityRepositoryImpl @Inject constructor(
 
             // TODO: this is only needed when Proofs don't sort results
             // This was added in v0.20
-            usernameSearchResults.sortBy { Names.normalizeString(it.username) }
+            usernameSearchResults.sortBy { DpnsNames.normalizeLabel(it.username) }
 
             return@withContext usernameSearchResults
         }
@@ -1307,7 +1309,7 @@ class IdentityRepositoryImpl @Inject constructor(
                 // registered next to the old instant secondary): the cached wrapper's
                 // currentUsername can still be the old name.
                 val confirmedNames = listOfNotNull(blockchainIdentity.primaryUsername, blockchainIdentity.secondaryUsername)
-                    .filter { blockchainIdentity.statusOfUsername(it) == UsernameStatus.CONFIRMED }
+                    .filter { blockchainIdentity.statusOfUsername(it) == LegacyUsernameStatus.CONFIRMED }
                 (ownProfileUsername(confirmedNames) ?: getUsername())?.let { recovered ->
                     // getUsername() returns the wrapper's currentUsername, which
                     // recoverUsernames() left as the DPNS NORMALIZED label. The
@@ -1321,7 +1323,7 @@ class IdentityRepositoryImpl @Inject constructor(
                     val username = preferDisplayLabel(
                         loadBlockchainIdentityBaseData().username,
                         recovered,
-                        Names::normalizeString
+                        DpnsNames::normalizeLabel
                     )
                     // recovery will only get the information and place it in the database
                     val profile = if (blockchainIdentity.params is DevNetParams) {
@@ -1346,7 +1348,7 @@ class IdentityRepositoryImpl @Inject constructor(
     }
 
     override suspend fun ownProfileUsername(ownedNames: Collection<String>): String? =
-        ownedRecordPrimary(loadBlockchainIdentityBaseData().username, ownedNames, Names::normalizeString)
+        ownedRecordPrimary(loadBlockchainIdentityBaseData().username, ownedNames, DpnsNames::normalizeLabel)
 
     override suspend fun updateDashPayProfile(dashPayProfile: DashPayProfile) {
         dashPayProfileDao.insert(dashPayProfile)
@@ -1425,6 +1427,6 @@ internal fun requestedPrimaryNotRecovered(
 ): Boolean {
     if (requested == null || recordPrimary == null || identityId == null) return false
     if (requested.identityIdBase58 != identityId) return false
-    val primary = Names.normalizeString(recordPrimary)
-    return Names.normalizeString(requested.username) == primary && Names.normalizeString(recoveredPrimary) != primary
+    val primary = DpnsNames.normalizeLabel(recordPrimary)
+    return DpnsNames.normalizeLabel(requested.username) == primary && DpnsNames.normalizeLabel(recoveredPrimary) != primary
 }

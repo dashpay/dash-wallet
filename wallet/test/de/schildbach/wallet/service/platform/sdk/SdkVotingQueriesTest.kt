@@ -362,7 +362,7 @@ class SdkVotingQueriesTest {
         assertEquals(dpnsContractId, source.contractId)
         assertEquals("domain", source.documentTypeName)
         assertEquals("parentNameAndLabel", source.indexName)
-        // Names.normalizeString maps o→0 and i/l→1 after lowercasing.
+        // DpnsNames.normalizeLabel maps o→0 and i/l→1 after lowercasing.
         assertEquals("""["dash","a11ce"]""", source.indexValuesJson)
         assertEquals(2, source.resultType) // documents + vote tally
         assertEquals(true, source.allowInclude)

@@ -21,13 +21,13 @@ import android.net.Uri
 import androidx.room.TypeConverter
 import de.schildbach.wallet.data.InvitationLinkData
 import de.schildbach.wallet.database.entity.IdentityCreationState
+import de.schildbach.wallet.database.entity.IdentityStatus
+import de.schildbach.wallet.database.entity.UsernameStatus
 import org.dashj.platform.dpp.identity.Identity
 import org.dash.wallet.common.data.entity.BlockchainState
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.data.TxId
-import org.dashj.platform.dashpay.IdentityStatus
-import org.dashj.platform.dashpay.UsernameStatus
 import org.dashj.platform.sdk.KeyType
 import java.util.*
 import kotlin.collections.ArrayList

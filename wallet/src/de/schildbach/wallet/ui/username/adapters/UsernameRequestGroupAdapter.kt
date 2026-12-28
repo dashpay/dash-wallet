@@ -31,12 +31,12 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import de.schildbach.wallet.database.entity.UsernameRequest
 import de.schildbach.wallet.database.entity.UsernameVote
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.UsernameRequestDateViewBinding
 import de.schildbach.wallet_test.databinding.UsernameRequestGroupViewBinding
 import de.schildbach.wallet_test.databinding.UsernameRequestViewBinding
 import org.dash.wallet.common.ui.setRoundedRippleBackground
-import org.dashj.platform.sdk.platform.Names
 import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
@@ -183,7 +183,7 @@ class UsernameRequestGroupViewHolder(
         val context = binding.root.context
         binding.blocksButtonText.text = option.lockVotes().toString()
         binding.blocksButtonContainer.setOnClickListener {
-            usernameClickListener.invoke(UsernameRequest.block(option.username, Names.normalizeString(option.username)))
+            usernameClickListener.invoke(UsernameRequest.block(option.username, DpnsNames.normalizeLabel(option.username)))
         }
         binding.approvalsButtonContainer.isVisible = !hasMoreThanOneRequest
         binding.approvalsButtonText.text = option.requests.maxOf { it.votes }.toString()

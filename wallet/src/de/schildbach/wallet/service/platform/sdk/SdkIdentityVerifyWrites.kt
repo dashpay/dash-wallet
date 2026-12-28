@@ -18,13 +18,13 @@
 package de.schildbach.wallet.service.platform.sdk
 
 import com.google.gson.JsonObject
+import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import org.dashj.platform.dpp.contract.DataContract
 import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.wallet.IdentityVerifyDocument
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -121,7 +121,7 @@ internal class DashSdkIdentityVerifyWriteSource(
  *   never hardcoded here);
  * - document type: `identityVerify`;
  * - data (PLAINTEXT, no encryption/derivation): `normalizedLabel`
- *   (= `Names.normalizeString(username)`), `normalizedParentDomainName`
+ *   (= `DpnsNames.normalizeLabel(username)`), `normalizedParentDomainName`
  *   (= `"dash"`), `url`; revision 1.
  *
  * Everything here is pure JVM (Gson + dashj model classes): no native
@@ -139,11 +139,11 @@ object SdkIdentityVerifyMapping {
 
     /**
      * The exact normalization the legacy writer applies to the username
-     * (dashj `Names.normalizeString`: lowercase, `o`→`0`, `i`→`1`, `l`→`1`).
+     * (`DpnsNames.normalizeLabel`: lowercase, `o`→`0`, `i`→`1`, `l`→`1`).
      * Delegated — not reimplemented — so it can never drift from what the
      * legacy path broadcast.
      */
-    fun normalizedLabel(username: String): String = Names.normalizeString(username)
+    fun normalizedLabel(username: String): String = DpnsNames.normalizeLabel(username)
 
     /**
      * The rs-sdk-ffi `propertiesJson` for the create call — field-for-field

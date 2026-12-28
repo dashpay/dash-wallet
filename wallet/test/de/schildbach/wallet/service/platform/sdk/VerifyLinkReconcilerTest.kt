@@ -321,7 +321,7 @@ class VerifyLinkReconcilerTest {
             VerifyLinkReconciler.CurrentRequest(identityId, "alice", link, creationState = vote, errorMessage = "failed"),
             VerifyLinkReconciler.CurrentRequest(
                 identityId, "alice", link, creationState = vote,
-                usernameRequested = org.dashj.platform.dashpay.UsernameRequestStatus.LOST_VOTE
+                usernameRequested = de.schildbach.wallet.database.entity.UsernameRequestStatus.LOST_VOTE
             ),
             VerifyLinkReconciler.CurrentRequest(null, "alice", link, creationState = vote)
         )) {

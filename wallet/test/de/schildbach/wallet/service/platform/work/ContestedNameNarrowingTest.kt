@@ -16,7 +16,7 @@
  */
 package de.schildbach.wallet.service.platform.work
 
-import org.dashj.platform.sdk.platform.Names
+import de.schildbach.wallet.service.platform.DpnsNames
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -37,7 +37,7 @@ import org.junit.Test
  *   be DETECTED — the scan's decision is unchanged for it);
  * - every unrelated name must be skipped.
  *
- * Uses the REAL `Names.normalizeString` so the DPNS homoglyph fold (o→0, i/l→1,
+ * Uses the REAL `DpnsNames.normalizeLabel` so the DPNS homoglyph fold (o→0, i/l→1,
  * lowercase) is genuinely exercised rather than stubbed.
  */
 class ContestedNameNarrowingTest {
@@ -45,8 +45,8 @@ class ContestedNameNarrowingTest {
     /** Guards the premise: the field name really is its own normalized form. */
     @Test
     fun `the homoglyph premise holds`() {
-        assertEquals("thedesert1ynx", Names.normalizeString("thedesertlynx"))
-        assertEquals("thedesert1ynx", Names.normalizeString("thedesert1ynx"))
+        assertEquals("thedesert1ynx", DpnsNames.normalizeLabel("thedesertlynx"))
+        assertEquals("thedesert1ynx", DpnsNames.normalizeLabel("thedesert1ynx"))
     }
 
     @Test
