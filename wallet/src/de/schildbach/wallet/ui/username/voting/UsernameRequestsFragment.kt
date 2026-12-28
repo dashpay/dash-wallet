@@ -176,18 +176,18 @@ class UsernameRequestsFragment : Fragment(R.layout.fragment_username_requests) {
                             Status.SUCCESS -> {
                                 log.info("  success: {}", outputData)
                                 showVoteIndicator(votes.orEmpty(), usernames.orEmpty(), resource.status, isQuickVoting)
-                                if (!isQuickVoting) {
-                                    normalizedLabels?.firstOrNull()?.let {
-                                        viewModel.updateUsernameRequestWithVotes(it)
-                                    }
-                                } else {
-                                    viewModel.updateUsernameRequestsWithVotes()
-                                }
+                                refreshVotedRequests(normalizedLabels, isQuickVoting)
                             }
 
                             Status.ERROR -> {
                                 log.info("  error: {}", outputData)
                                 showVoteIndicator(votes.orEmpty(), usernames.orEmpty(), resource.status, isQuickVoting)
+                                // A failed batch can still have written vote rows: the votes that
+                                // landed beside the one that failed, or a vote Platform reported
+                                // as already cast. The next tap picks approve or cancel from
+                                // those rows, so the list must show them too, or it would offer
+                                // "approve" and send the cancellation.
+                                refreshVotedRequests(normalizedLabels, isQuickVoting)
                             }
 
                             Status.CANCELED -> {
@@ -203,6 +203,17 @@ class UsernameRequestsFragment : Fragment(R.layout.fragment_username_requests) {
                     }
                 }
             }
+        }
+    }
+
+    /** Re-reads the approval shown for the names of a finished batch from the vote rows. */
+    private fun refreshVotedRequests(normalizedLabels: List<String>?, isQuickVoting: Boolean) {
+        if (!isQuickVoting) {
+            normalizedLabels?.firstOrNull()?.let {
+                viewModel.updateUsernameRequestWithVotes(it)
+            }
+        } else {
+            viewModel.updateUsernameRequestsWithVotes()
         }
     }
 
