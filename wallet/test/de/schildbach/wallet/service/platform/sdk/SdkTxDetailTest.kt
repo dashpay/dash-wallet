@@ -668,6 +668,52 @@ class SdkTxDetailTest {
         assertArrayEquals(byteArrayOf(4, 3, 2, 1), bigVout.copyOfRange(32, 36))
     }
 
+    // ── An undecidable asset-lock kind (#1710 third review) ───────────
+
+    @Test
+    fun `an undecidable asset-lock kind is its fallback and is read again, a definite answer is not`() {
+        val entity = mockk<TransactionEntity> {
+            every { txid } returns decoded.txid
+            every { transactionData } returns rawTxBytes
+            accountingOf(this).net = -70_247L
+            accountingOf(this).fee = 247L
+            every { context } returns 1
+            accountingOf(this).direction = 1
+            every { firstSeen } returns 1_770_000_000L
+            every { blockTimestamp } returns 0
+        }
+        val db = mockk<DashDatabase> {
+            every { transactionDao() } returns mockk<TransactionDao> { coEvery { getByTxid(any()) } returns entity }
+            every { txoDao() } returns mockk()
+        }
+        val sdkService = mockk<DashSdkService> {
+            coEvery { ensureStarted() } returns Unit
+            every { databaseOrNull() } returns db
+        }
+        val displayCacheDao = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
+            coEvery { getEntriesByIds(any()) } returns emptyList()
+        }
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } throws UnsatisfiedLinkError("no native library")
+            for ((answer, expected) in listOf<Pair<() -> AssetLockKind?, Pair<AssetLockKind?, Boolean>>>(
+                { throw AssetLockKindUnavailableException(AssetLockKind.TOPUP_UNDECIDED) } to (AssetLockKind.TOPUP_UNDECIDED to true),
+                { throw AssetLockKindUnavailableException(null) } to (null to true),
+                { null } to (null to false)
+            )) {
+                val resolver = mockk<AssetLockKindResolver>(relaxed = true) {
+                    coEvery { kindForOrThrow(any()) } answers { answer() }
+                }
+                val detail = runBlocking { testProvider(sdkService, displayCacheDao, resolver).load(decoded.txidDisplayHex) }
+                assertNotNull(detail)
+                assertEquals(expected.first, detail!!.assetLockKind)
+                assertEquals(expected.second, detail.lockRecipientUnread)
+            }
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
+    }
+
     // ── Native-lib failure hardening ──────────────────────────────────
 
     @Test

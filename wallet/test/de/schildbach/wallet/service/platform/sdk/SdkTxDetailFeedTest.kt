@@ -96,6 +96,45 @@ class SdkTxDetailFeedTest {
     }
 
     @Test
+    fun `an unread refresh keeps the shown identity across identity-send kinds and an unknown kind`() = runTest {
+        // #1710 third review: a read can move an identity send between someone else's and
+        // undecided, or fail to tell the kind at all; the identity stays on show either way. A
+        // transaction read as definitely not a lock drops it.
+        val shownDetail = detail().copy(
+            assetLockKind = AssetLockKind.TOPUP_EXTERNAL,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        for ((loaded, keeps) in listOf(
+            shownDetail.copy(assetLockKind = AssetLockKind.TOPUP_UNDECIDED, identityRecipient = null, lockRecipientUnread = true) to true,
+            shownDetail.copy(assetLockKind = null, identityRecipient = null, lockRecipientUnread = true) to true,
+            shownDetail.copy(assetLockKind = AssetLockKind.SHIELD_EXTERNAL, identityRecipient = null, lockRecipientUnread = true) to false,
+            shownDetail.copy(assetLockKind = null, identityRecipient = null) to false
+        )) {
+            var stored = shownDetail
+            val shown = mutableListOf<SdkTxDetail>()
+            val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+            val job = launch {
+                sdkTxDetailFeed(load = { stored }, refreshSignals = signals, firstPoll = 1.seconds, maxPoll = 4.seconds)
+                    .collect { shown += it }
+            }
+            runCurrent()
+            advanceTimeBy(1_001)
+            stored = loaded
+            signals.emit(Unit)
+            runCurrent()
+            val last = shown.last()
+            if (keeps) {
+                assertEquals("$loaded", "EeEuq3fullidentityidfs17jG", last.identityRecipient)
+                // An unknown kind keeps the shown one; a fallback kind is the read's.
+                assertEquals(loaded.assetLockKind ?: shownDetail.assetLockKind, last.assetLockKind)
+            } else {
+                assertEquals("$loaded", null, last.identityRecipient)
+            }
+            job.cancel()
+        }
+    }
+
+    @Test
     fun `an absent row is polled with backoff until it lands`() = runTest {
         var reads = 0
         var stored: SdkTxDetail? = null

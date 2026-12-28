@@ -1263,7 +1263,13 @@ class ExternalSendServiceImpl internal constructor(
      * 0 / 4 / 12 s, iOS `schedulePlatformResync`, each one SDK pass).
      * No-op default keeps host tests inert.
      */
-    private val onPlatformBalanceChanged: () -> Unit = {}
+    private val onPlatformBalanceChanged: () -> Unit = {},
+    /**
+     * Enqueue the top-up recovery drain ([de.schildbach.wallet.service.platform.work.ResumeTopUpsOperation],
+     * one unique run, KEEP): prod wires it; no-op default keeps host tests inert. May throw; the
+     * caller contains it.
+     */
+    private val scheduleTopUpRecovery: () -> Unit = {}
 ) : ExternalSendService {
 
     @Inject
@@ -1281,7 +1287,8 @@ class ExternalSendServiceImpl internal constructor(
         fundingGate: PendingPaymentFundingGate,
         assetLockKindResolver: AssetLockKindResolver,
         platformAddressSyncService: dagger.Lazy<PlatformAddressSyncService>,
-        topUpRecovery: SdkTopUpRecoveryService
+        topUpRecovery: SdkTopUpRecoveryService,
+        @dagger.hilt.android.qualifiers.ApplicationContext context: android.content.Context
     ) : this(
         source = DashSdkExternalSendSource(
             sdkService, sendPaymentService, sdkL1SendService, cutoverUiDataService, shieldedBalanceService,
@@ -1292,7 +1299,13 @@ class ExternalSendServiceImpl internal constructor(
         platformFundingStore = DashPayConfigPlatformFundingStore(dashPayConfig),
         seedAssetLockKind = { displayHex, kind -> assetLockKindResolver.seed(displayHex, kind) },
         fundingSelection = fundingGate.selectionLock,
-        onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() }
+        onPlatformBalanceChanged = { platformAddressSyncService.get().schedulePlatformResync() },
+        scheduleTopUpRecovery = {
+            val application = checkNotNull(context.applicationContext as? android.app.Application) {
+                "no Application to schedule top-up recovery from"
+            }
+            de.schildbach.wallet.service.platform.work.ResumeTopUpsOperation(application).enqueue()
+        }
     )
 
     /** Single-flight for [send] AND [resumePendingPlatformFunding]: the one owner of the funding record. */
@@ -1917,8 +1930,10 @@ class ExternalSendServiceImpl internal constructor(
      *    after its lock was built) is resumed ([ExternalSendSource.resumeTopUpToRecordedRecipient])
      *    instead of building a second one, and this request is not executed
      *    ([NotSentReason.EARLIER_TOP_UP_COMPLETED]). A lock Platform rejects as already consumed
-     *    is stale (its credits landed) and skipped. A lock list that cannot be read refuses the
-     *    send: it cannot prove no lock exists.
+     *    answers this request the same way, unless it was already known stale
+     *    ([isKnownStaleWhenConsumed]: "recovered from chain" before the resume and when the send
+     *    began), which is skipped. A lock list that cannot be read refuses the send: it cannot
+     *    prove no lock exists.
      * 2. Otherwise one fresh build under the fresh-funding hold. A failure classified as
      *    pre-broadcast ([classifyBroadcastFailure]; `NotFound` for an identity Platform does not
      *    have) is Not sent only when the SDK did not report the lock built and the lock list,
@@ -1928,9 +1943,9 @@ class ExternalSendServiceImpl internal constructor(
      *    rebuilt.
      * Both steps run with no recovery drain pass in progress
      * ([ExternalSendSource.excludingTopUpRecovery]): a drain cannot consume the lock step 1
-     * found before step 1 resumes it, so a lock Platform calls already consumed there was
-     * consumed before this send began. A send made after a drain completed an earlier lock is
-     * a new request and builds its own lock.
+     * found before step 1 resumes it. A send made after a drain completed an earlier lock (or
+     * after the SDK recorded one "recovered from chain") is a new request and builds its own
+     * lock.
      */
     private suspend fun sendCoreToExternalIdentity(
         pair: String,
@@ -1983,6 +1998,20 @@ class ExternalSendServiceImpl internal constructor(
         mark: SubmissionMark,
         openAtStart: List<TrackedAssetLock>
     ): SdkWriteResult<Boolean> {
+        // The recovery drain worker, scheduled once before the first resume or build: should this
+        // process die mid-call, or the call end "may have gone through", it completes the lock. It
+        // waits for this request's exclusion to end before draining. Best-effort: a failed
+        // enqueue never changes this request.
+        var recoveryScheduled = false
+        fun scheduleRecoveryOnce() {
+            if (recoveryScheduled) return
+            recoveryScheduled = true
+            try {
+                scheduleTopUpRecovery()
+            } catch (e: Exception) {
+                log.warn("external send {}: could not schedule top-up recovery ({})", pair, safeErrorSummary(e))
+            }
+        }
         val earlier = try {
             this.source.unresolvedExternalTopUpLocks(walletIdHex, identityId)
         } catch (e: CancellationException) {
@@ -1991,28 +2020,40 @@ class ExternalSendServiceImpl internal constructor(
             return SdkWriteResult.NotBroadcast("resume-gate lookup failed", e)
         }
         // A lock open when this request began and gone now left the list while this request
-        // waited for a drain pass. Consumed: that earlier top-up completed and answers this
-        // request, as the gate below would have. Anything else (no such row, another status, a
-        // status that cannot be read) is not a completed payment, and nothing is built either.
+        // waited for a drain pass ([leftLockOutcome]); nothing is built in any case. Consumed:
+        // that earlier top-up completed and answers this request, as the gate below would have.
+        // Refunded, or still open but no longer offered: Not sent. No row, another status or an
+        // unreadable one: whether it paid is unknown, so it may have gone through. "Not sent"
+        // there would let the next send build a second lock while this one may have been
+        // credited.
         val stillOpen = earlier.mapTo(HashSet()) { it.outPointKey() }
         val left = openAtStart.filter { it.outPointKey() !in stillOpen }
         if (left.isNotEmpty()) {
-            val completed = left.any { lock ->
-                isShieldLockConsumed(
-                    readOrNull("tracked top-up lock status") {
-                        this.source.trackedAssetLockStatus(walletIdHex, lock.outPointKey())
-                    }
-                )
+            val outcomes = left.map { lock ->
+                try {
+                    leftLockOutcome(this.source.trackedAssetLockStatus(walletIdHex, lock.outPointKey()))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.warn("external send {}: top-up lock status unreadable ({})", pair, safeErrorSummary(e))
+                    leftLockOutcome(null, unreadable = true)
+                }
             }
-            return if (completed) {
-                log.info("external send {}: an earlier top-up lock was completed while this send waited", pair)
-                SdkWriteResult.Broadcast(true)
-            } else {
-                SdkWriteResult.NotBroadcast("an earlier top-up lock left the open list unconsumed")
+            return when {
+                LeftLockOutcome.COMPLETED in outcomes -> {
+                    log.info("external send {}: an earlier top-up lock was completed while this send waited", pair)
+                    SdkWriteResult.Broadcast(true)
+                }
+                LeftLockOutcome.UNKNOWN in outcomes -> SdkWriteResult.Ambiguous(
+                    IllegalStateException("an earlier top-up lock left the open list with an unknown outcome")
+                )
+                else -> SdkWriteResult.NotBroadcast("an earlier top-up lock left the open list unconsumed")
             }
         }
+        val statusAtStart = openAtStart.associate { it.outPointKey() to it.status }
         for (lock in earlier) {
             mark.submitting()
+            scheduleRecoveryOnce()
             try {
                 this.source.resumeTopUpToRecordedRecipient(walletIdHex, lock)
                 return SdkWriteResult.Broadcast(true)
@@ -2020,7 +2061,15 @@ class ExternalSendServiceImpl internal constructor(
                 throw e
             } catch (e: Exception) {
                 if (!isAlreadyConsumed(e)) return classifyBroadcastFailure(e)
-                log.info("external send {}: an earlier top-up lock was already consumed; skipped", pair)
+                // [lock] is the snapshot read before this resume. Not known stale: this rejection
+                // is the first anyone learns that lock completed (a submission whose result was
+                // lost), or a drain learned it while this request waited. The earlier top-up
+                // answers this request: nothing is built.
+                if (!lock.isKnownStaleWhenConsumed(statusAtStart[lock.outPointKey()])) {
+                    log.info("external send {}: an earlier top-up lock had already completed", pair)
+                    return SdkWriteResult.Broadcast(true)
+                }
+                log.info("external send {}: a known stale top-up lock was already consumed; skipped", pair)
             }
         }
         // A NEW lock below Platform's top-up minimum would be broadcast and then rejected;
@@ -2035,6 +2084,7 @@ class ExternalSendServiceImpl internal constructor(
         // Set from the SDK's worker thread when the lock is built (platform#5933).
         val lockBuilt = AtomicBoolean(false)
         return try {
+            scheduleRecoveryOnce()
             this.source.withFreshCoreFunding {
                 mark.submitting()
                 this.source.coreTopUpExternalIdentity(walletIdHex, identityId, amount.duffs) {

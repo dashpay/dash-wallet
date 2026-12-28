@@ -116,9 +116,11 @@ data class SdkTxDetail(
      */
     val identityRecipient: String? = null,
     /**
-     * True when the lock's recipient ([shieldLock] / [identityRecipient]) of a payment that
-     * shows one could not be read this time: unknown, not "none recorded". Transient: the feed
-     * keeps the recipient it already shows and reads again ([sdkTxDetailFeed]).
+     * True when the asset-lock kind ([AssetLockKindUnavailableException]; [assetLockKind] is then
+     * its fallback, or null) or the lock's recipient ([shieldLock] / [identityRecipient]) of a
+     * payment that shows one could not be read this time: unknown, not "not a lock" or "none
+     * recorded". Transient: the feed keeps the kind and recipient it already shows and reads
+     * again on its backoff ([sdkTxDetailFeed]).
      */
     val lockRecipientUnread: Boolean = false
 ) {
@@ -333,7 +335,7 @@ internal fun buildSdkTxDetail(
         shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true },
         recipientsPendingMirror = recipientsPendingMirror,
         identityRecipient = identityRecipient?.takeIf { assetLockKind?.isIdentitySend == true },
-        lockRecipientUnread = lockRecipientUnread && assetLockKind?.showsLockRecipient == true
+        lockRecipientUnread = lockRecipientUnread
     )
 }
 
@@ -792,11 +794,18 @@ class SdkTxDetailProvider internal constructor(
         // Classify a wallet-authored internal move as a Platform-funding asset
         // lock (upgrade / top-up / invite) so the sheet renders "sent to" + the
         // "…Fee" title instead of "moved internally to". Null for a plain move.
-        val assetLockKind = assetLockKindResolver.kindFor(txIdDisplayHex.lowercase())
+        // An undecidable kind is unknown, not "not a lock": its fallback (as [kindFor] gives it),
+        // and the detail is read again ([SdkTxDetail.lockRecipientUnread]).
+        var lockRecipientUnread = false
+        val assetLockKind = try {
+            assetLockKindResolver.kindForOrThrow(txIdDisplayHex.lowercase())
+        } catch (e: AssetLockKindUnavailableException) {
+            lockRecipientUnread = true
+            e.fallbackKind
+        }
         // A Core → Shielded payment shows its lock amount and recipient. Fail-soft: an
         // unreadable lock leaves the sheet on the transaction's own amount and outputs, or the
         // feed on the recipient it already shows ([SdkTxDetail.lockRecipientUnread]).
-        var lockRecipientUnread = false
         val shieldLock = if (assetLockKind?.isShieldSend == true) {
             try {
                 assetLockKindResolver.shieldLockDetailFor(txIdDisplayHex.lowercase())

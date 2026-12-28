@@ -1460,7 +1460,9 @@ class SdkTxStoreWalkerTest {
         val noCache = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
             io.mockk.coEvery { getEntriesByIds(any()) } returns emptyList()
         }
-        val kinds = mockk<AssetLockKindResolver> { io.mockk.coEvery { kindFor(any()) } returns null }
+        val kinds = mockk<AssetLockKindResolver> { io.mockk.coEvery { kindFor(any()) } returns null
+            io.mockk.coEvery { kindForOrThrow(any()) } returns null
+        }
         val provider = SdkTxDetailProvider(service, noCache, kinds)
 
         // The sheet first, so it cannot lean on what the list's walk persisted.

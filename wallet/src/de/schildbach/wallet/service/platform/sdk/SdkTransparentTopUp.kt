@@ -73,20 +73,27 @@ internal data class ManagedIdentityRef(
 }
 
 /**
- * The own-identity top-up resume gate's match: a top-up lock ({IDENTITY_TOP_UP,
- * IDENTITY_TOP_UP_NOT_BOUND}) at [registrationIndex], unless its row records a recipient other
- * than [identityId] — an External Send Core top-up of someone else's identity (platform#5931),
- * which resuming into this identity would pay to the wrong one — or records none
- * ([awaitsTopUpRecipient]): an unbound lock a restore rebuilt may be someone else's too, and waits
- * for the user to assign its recipient (no UI yet). An unbound lock thus matches only when it
- * records [identityId].
+ * The own-identity top-up resume gate's match:
+ * - a bound top-up lock (IDENTITY_TOP_UP) at [registrationIndex] that records no recipient or
+ *   [identityId];
+ * - an unbound one (IDENTITY_TOP_UP_NOT_BOUND) that records [identityId], at whatever index: an
+ *   External Send top-up of an identity this wallet manages only later (at its own registration
+ *   index, while the lock sits at 0). The SDK resumes it as this identity's top-up whatever its
+ *   index (platform `validate_existing_asset_lock_role`), and building instead would pay twice.
+ * Never a lock recording another identity (an External Send top-up of someone else's identity,
+ * platform#5931, which resuming here would pay to the wrong one), nor an unbound lock recording
+ * none ([awaitsTopUpRecipient]): a restore may have rebuilt someone else's, and it waits for the
+ * user to assign its recipient (no UI yet).
  */
 internal fun TrackedAssetLock.isOwnTopUpResumeCandidate(registrationIndex: Int, identityId: ByteArray): Boolean =
-    (fundingType == TrackedAssetLock.FundingType.IDENTITY_TOP_UP ||
-        fundingType == TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND) &&
-        this.registrationIndex == registrationIndex &&
-        !awaitsTopUpRecipient() &&
-        identityRecipient.let { it == null || it.contentEquals(identityId) }
+    !awaitsTopUpRecipient() &&
+        when (fundingType) {
+            TrackedAssetLock.FundingType.IDENTITY_TOP_UP ->
+                this.registrationIndex == registrationIndex &&
+                    identityRecipient.let { it == null || it.contentEquals(identityId) }
+            TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND -> identityRecipient?.contentEquals(identityId) == true
+            else -> false
+        }
 
 /**
  * The asset lock of the own identity's top-up among [rows] (the bound wallet's `asset_locks` rows

@@ -569,7 +569,16 @@ class SdkTransparentTopUpTest {
         assertFalse(lock(unbound, other).isOwnTopUpResumeCandidate(registrationIndex, identityId))
         assertTrue(lock(unbound, identityId).isOwnTopUpResumeCandidate(registrationIndex, identityId))
         assertTrue(lock(TrackedAssetLock.FundingType.IDENTITY_TOP_UP, null).isOwnTopUpResumeCandidate(registrationIndex, identityId))
-        assertFalse(lock(unbound, identityId, index = registrationIndex + 1).isOwnTopUpResumeCandidate(registrationIndex, identityId))
+        // #1710 third review: an External Send top-up of this identity, made before the wallet
+        // managed it, sits at index 0 while the identity's own index is another. It is this
+        // identity's lock: the gate resumes it whatever its index, never building a second one.
+        assertTrue(lock(unbound, identityId, index = 0).isOwnTopUpResumeCandidate(registrationIndex, identityId))
+        assertTrue(lock(unbound, identityId, index = registrationIndex + 1).isOwnTopUpResumeCandidate(registrationIndex, identityId))
+        assertFalse(lock(unbound, other, index = 0).isOwnTopUpResumeCandidate(registrationIndex, identityId))
+        // A bound lock keeps the index rule.
+        assertFalse(
+            lock(TrackedAssetLock.FundingType.IDENTITY_TOP_UP, null, index = 0).isOwnTopUpResumeCandidate(registrationIndex, identityId)
+        )
         assertFalse(
             lock(TrackedAssetLock.FundingType.IDENTITY_REGISTRATION, null).isOwnTopUpResumeCandidate(registrationIndex, identityId)
         )

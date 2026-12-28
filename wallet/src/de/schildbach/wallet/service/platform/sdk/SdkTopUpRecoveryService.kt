@@ -68,6 +68,45 @@ internal fun TrackedAssetLock.awaitsTopUpRecipient(): Boolean =
     identityRecipientUnassigned ||
         (fundingType == TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND && identityRecipient == null)
 
+/** `asset_locks.statusRaw` of a lock Platform refunded to the wallet (7): it paid nothing. */
+internal const val ASSET_LOCK_STATUS_REFUNDED = 7
+
+/**
+ * `asset_locks.statusRaw` values of a lock still open for a top-up: built (0), broadcast (1),
+ * InstantSend-locked (2), chain-locked (3), recovered from chain (5).
+ */
+internal val OPEN_TOP_UP_LOCK_STATUSES = setOf(0, 1, 2, 3, 5)
+
+/**
+ * How a top-up lock that left the recovery list while a request waited ended, from its stored
+ * `asset_locks.statusRaw` (null: no row; [unreadable]: the read failed). Consumed (4, 6): the
+ * earlier top-up completed. Refunded (7): it paid nothing. Still open: only no longer offered.
+ * Anything else: whether it paid is unknown.
+ */
+internal enum class LeftLockOutcome { COMPLETED, REFUNDED, STILL_OPEN, UNKNOWN }
+
+internal fun leftLockOutcome(statusRaw: Int?, unreadable: Boolean = false): LeftLockOutcome = when {
+    unreadable || statusRaw == null -> LeftLockOutcome.UNKNOWN
+    isShieldLockConsumed(statusRaw) -> LeftLockOutcome.COMPLETED
+    statusRaw == ASSET_LOCK_STATUS_REFUNDED -> LeftLockOutcome.REFUNDED
+    statusRaw in OPEN_TOP_UP_LOCK_STATUSES -> LeftLockOutcome.STILL_OPEN
+    else -> LeftLockOutcome.UNKNOWN
+}
+
+/**
+ * Whether a resume Platform rejected as already consumed found a lock already KNOWN stale, so the
+ * request may skip it and build its own: the snapshot the gate resumed ([this], read before the
+ * resume) was already "recovered from chain" (5) and so was the lock when the request began
+ * ([statusAtStart]; null when it was not open then). The SDK records a lock "recovered from
+ * chain" the first time Platform rejects it as consumed (with a ChainLock proof at hand), and a
+ * phrase restore rebuilds chain-locked locks that way. Any other status means this rejection is
+ * the first anyone learns the lock completed, or that a drain learned it while the request waited
+ * for it: the earlier top-up answers this request.
+ */
+internal fun TrackedAssetLock.isKnownStaleWhenConsumed(statusAtStart: TrackedAssetLock.Status?): Boolean =
+    status == TrackedAssetLock.Status.RECOVERED_FROM_CHAIN &&
+        (statusAtStart == null || statusAtStart == TrackedAssetLock.Status.RECOVERED_FROM_CHAIN)
+
 /**
  * Whether a failed resume proves the lock's credits ALREADY landed — a
  * terminal outcome that must never be retried (WorkManager would otherwise
