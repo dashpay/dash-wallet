@@ -311,24 +311,12 @@ class SdkTopUpRecoveryService internal constructor(
      * throws (short of cancellation): every failure lands in the report
      * so the worker can decide success vs retry.
      *
-     * Runs under [drainLock]: never while an External Send decides between resuming an
-     * earlier lock and building a new one ([excludingDrain]).
+     * Each resume runs under [drainLock]: never while a top-up decides between resuming an
+     * earlier lock and building a new one ([excludingDrain]). The lock is taken per resume, not
+     * for the whole pass, so a top-up waits behind one resume at most. A lock the top-up
+     * completed meanwhile is answered "already consumed" by the SDK's own record.
      */
-    suspend fun drainPendingTopUps(): TopUpDrainReport = drainLock.withLock { drainPendingTopUpsLocked() }
-
-    /**
-     * Run [block] with no drain pass in progress, and none starting until it returns. The
-     * External Send Core top-up of someone else's identity reads the tracked locks, then
-     * resumes one or builds a new lock, in [block]: a drain consuming the earlier lock in
-     * between would make that send build a second lock for a request the earlier lock
-     * answers. Not reentrant: [block] must not drain.
-     */
-    suspend fun <T> excludingDrain(block: suspend () -> T): T = drainLock.withLock { block() }
-
-    /** Held by each drain pass and by [excludingDrain]. */
-    private val drainLock = Mutex()
-
-    private suspend fun drainPendingTopUpsLocked(): TopUpDrainReport {
+    suspend fun drainPendingTopUps(): TopUpDrainReport {
         val walletIdHex = try {
             source.boundWalletIdOrNull()
                 ?: return TopUpDrainReport.NOTHING_TO_DO.also {
@@ -383,17 +371,19 @@ class SdkTopUpRecoveryService internal constructor(
             try {
                 if (recorded) {
                     // Someone else's identity possibly: its balance is not logged.
-                    source.resumeTopUpToRecordedRecipient(walletIdHex, lock)
+                    drainLock.withLock { source.resumeTopUpToRecordedRecipient(walletIdHex, lock) }
                     log.info(
                         "drain: resumed top-up lock {}:{} to its recorded identity",
                         lock.outpointTxid.toTxidHex(), lock.outpointVout
                     )
                 } else {
-                    val balance = source.resumeTopUp(
-                        walletIdHex,
-                        checkNotNull(identityId) { "no identity for an unrecorded lock" },
-                        lock
-                    )
+                    val balance = drainLock.withLock {
+                        source.resumeTopUp(
+                            walletIdHex,
+                            checkNotNull(identityId) { "no identity for an unrecorded lock" },
+                            lock
+                        )
+                    }
                     log.info(
                         "drain: resumed top-up lock {}:{} — new credit balance {}",
                         lock.outpointTxid.toTxidHex(), lock.outpointVout, balance
@@ -429,6 +419,17 @@ class SdkTopUpRecoveryService internal constructor(
             awaitingRecipient = awaitingRecipient
         )
     }
+
+    /**
+     * Run [block] with no drain resume in progress, and none starting until it returns. A top-up
+     * reads the tracked locks, then resumes one or builds a new lock, in [block]: a drain
+     * consuming the earlier lock in between would make it build a second lock for a request the
+     * earlier lock answers. Not reentrant: [block] must not drain.
+     */
+    suspend fun <T> excludingDrain(block: suspend () -> T): T = drainLock.withLock { block() }
+
+    /** Held by each drain resume and by [excludingDrain]. */
+    private val drainLock = Mutex()
 
     /**
      * Whether the SDK currently tracks any resumable top-up locks — the

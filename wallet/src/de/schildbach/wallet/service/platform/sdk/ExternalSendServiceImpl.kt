@@ -1304,7 +1304,10 @@ class ExternalSendServiceImpl internal constructor(
             val application = checkNotNull(context.applicationContext as? android.app.Application) {
                 "no Application to schedule top-up recovery from"
             }
-            de.schildbach.wallet.service.platform.work.ResumeTopUpsOperation(application).enqueue()
+            // Appended, never dropped: a drain run that already passed this send's lock, or waits
+            // in retry backoff, must not swallow it.
+            de.schildbach.wallet.service.platform.work.ResumeTopUpsOperation(application)
+                .enqueue(androidx.work.ExistingWorkPolicy.APPEND_OR_REPLACE)
         }
     )
 
@@ -1906,6 +1909,9 @@ class ExternalSendServiceImpl internal constructor(
                     mark.submitting()
                     this.source.coreTopUpIdentity(destination.identityIdBase58, amount.duffs)
                 }
+                // A lock that may be on the network is completed by the recovery drain, as the
+                // own top-up worker and the external top-up schedule it.
+                if (result is SdkWriteResult.Ambiguous) scheduleTopUpRecoveryBestEffort(pair)
                 when (result) {
                     // The resume gate completed an earlier, unfinished top-up of this
                     // identity instead: this request was not executed (no new lock).
@@ -1985,6 +1991,15 @@ class ExternalSendServiceImpl internal constructor(
         }
     }
 
+    /** [scheduleTopUpRecovery], best-effort: a failed enqueue never changes the send's outcome. */
+    private fun scheduleTopUpRecoveryBestEffort(pair: String) {
+        try {
+            scheduleTopUpRecovery()
+        } catch (e: Exception) {
+            log.warn("external send {}: could not schedule top-up recovery ({})", pair, safeErrorSummary(e))
+        }
+    }
+
     /**
      * [sendCoreToExternalIdentity]'s resume gate and build, run under
      * [ExternalSendSource.excludingTopUpRecovery]. Broadcast(true): an earlier lock was resumed
@@ -2006,11 +2021,7 @@ class ExternalSendServiceImpl internal constructor(
         fun scheduleRecoveryOnce() {
             if (recoveryScheduled) return
             recoveryScheduled = true
-            try {
-                scheduleTopUpRecovery()
-            } catch (e: Exception) {
-                log.warn("external send {}: could not schedule top-up recovery ({})", pair, safeErrorSummary(e))
-            }
+            scheduleTopUpRecoveryBestEffort(pair)
         }
         val earlier = try {
             this.source.unresolvedExternalTopUpLocks(walletIdHex, identityId)

@@ -707,7 +707,7 @@ class SdkTxDetailTest {
                 val detail = runBlocking { testProvider(sdkService, displayCacheDao, resolver).load(decoded.txidDisplayHex) }
                 assertNotNull(detail)
                 assertEquals(expected.first, detail!!.assetLockKind)
-                assertEquals(expected.second, detail.lockRecipientUnread)
+                assertEquals(expected.second, detail.assetLockKindUnread)
             }
         } finally {
             unmockkObject(TransactionDecoder)

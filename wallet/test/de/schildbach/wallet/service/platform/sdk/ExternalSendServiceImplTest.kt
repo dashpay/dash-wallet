@@ -857,6 +857,28 @@ class ExternalSendServiceImplTest {
     }
 
     @Test
+    fun coreToOwnIdentity_anUnconfirmedTopUp_schedulesRecovery_aConfirmedOneDoesNot() = runBlocking {
+        // #1710 fourth review (sweep): the managed route's "may have gone through" left its lock
+        // to the periodic check; it schedules the recovery drain as the external route does.
+        var scheduled = 0
+        fun serviceScheduling(src: FakeSource) = ExternalSendServiceImpl(
+            src,
+            AddressNetwork.DASH_TESTNET,
+            FakeStore(),
+            ioDispatcher = Dispatchers.Unconfined,
+            fundingSelection = FundingSelectionLock(),
+            scheduleTopUpRecovery = { scheduled++ }
+        )
+        val unconfirmed = source().apply {
+            coreTopUpResult = { SdkWriteResult.Ambiguous(IllegalStateException("unconfirmed")) }
+        }
+        assertEquals(ExternalSendResult.MayHaveGoneThrough, serviceScheduling(unconfirmed).send(SendBalance.CORE, ownIdentity, amount, false))
+        assertEquals(1, scheduled)
+        serviceScheduling(source()).send(SendBalance.CORE, ownIdentity, amount, false)
+        assertEquals(1, scheduled)
+    }
+
+    @Test
     fun coreToSomeoneElsesIdentity_schedulesRecovery_onceBeforeTheResumeOrBuild_andNeverWhenNothingIsAttempted() =
         runBlocking {
             // coderabbit 5076551653: a send that may have gone through (or a process death

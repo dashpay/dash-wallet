@@ -131,12 +131,45 @@ class SdkTopUpRecoveryServiceTest {
         entered.await()
         val drain = async { service.drainPendingTopUps() }
         repeat(5) { yield() }
-        assertEquals(0, source.boundCalls)
+        // It may enumerate, but resumes nothing while the section runs.
         assertEquals(0, source.recordedResumeCalls)
         release.complete(Unit)
         section.await()
         assertEquals(1, drain.await().resumed)
         assertEquals(1, source.recordedResumeCalls)
+    }
+
+    @Test
+    fun drain_releasesTheLockBetweenResumes_soATopUpWaitsBehindOneResumeAtMost() = runBlocking {
+        // #1710 fourth review: the drain held the lock for its whole pass, so a top-up waited
+        // behind every pending resume. It now takes it per resume.
+        val order = mutableListOf<String>()
+        val firstResumeEntered = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val first = lock(TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND, firstByte = 1, recipient = externalId)
+        val second = lock(TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND, firstByte = 2, recipient = externalId)
+        val source = object : SdkTopUpRecoverySource {
+            override suspend fun boundWalletIdOrNull(): String? = walletId
+            override suspend fun trackedRecoveryLocks(walletIdHex: String) = listOf(first, second)
+            override suspend fun resumeTopUp(walletIdHex: String, identityId: ByteArray, lock: TrackedAssetLock) = 0L
+            override suspend fun resumeTopUpToRecordedRecipient(walletIdHex: String, lock: TrackedAssetLock): Long {
+                if (lock === first) {
+                    firstResumeEntered.complete(Unit)
+                    releaseFirst.await()
+                }
+                order += "resume ${lock.outpointTxid[0]}"
+                return 0L
+            }
+        }
+        val service = SdkTopUpRecoveryService(source = source, identityIdBytes = { null }, sdkIsStarted = { true })
+        val drain = async { service.drainPendingTopUps() }
+        firstResumeEntered.await()
+        val topUp = async { service.excludingDrain { order += "top-up" } }
+        repeat(5) { yield() }
+        releaseFirst.complete(Unit)
+        topUp.await()
+        assertEquals(2, drain.await().resumed)
+        assertEquals(listOf("resume 1", "top-up", "resume 2"), order)
     }
 
     @Test

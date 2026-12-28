@@ -696,6 +696,50 @@ class SdkTransparentTopUpTest {
     )
 
     @Test
+    fun anExternalSendLockOfANowManagedIdentity_firstFoundConsumed_answersTheRequest_andBuildsNothing() {
+        // #1710 fourth review (coderabbit 5079176144): an unbound lock at index 0 recording this
+        // identity (an External Send top-up made before the wallet managed it), the identity now
+        // managed at index 3, still listed (BROADCAST) but already consumed: the earlier top-up
+        // answers a new purchase; never a second lock.
+        val source = fakeSource()
+        val lock = TrackedAssetLock(
+            outpointTxid = ByteArray(32) { if (it == 0) 0x42 else 0 },
+            outpointVout = 0,
+            fundingType = TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND,
+            status = TrackedAssetLock.Status.BROADCAST,
+            registrationIndex = 0,
+            instantLockPresent = false,
+            chainLockHeight = 0,
+            identityRecipient = identityId.copyOf()
+        )
+        assertEquals(3, registrationIndex)
+        assertTrue(lock.isOwnTopUpResumeCandidate(registrationIndex, identityId))
+        source.unresolvedLock = { lock }
+        source.onResume = { throw alreadyConsumedFailure() }
+        val recorded = mutableListOf<Pair<String, String>>()
+        val seeded = mutableListOf<Pair<String, AssetLockKind>>()
+        val topUp = SdkTransparentTopUp(
+            source = source,
+            cutoverCommitted = { true },
+            recordTopUp = { txHex, toUserId -> recorded += txHex to toUserId },
+            seedAssetLockKind = { txHex, kind -> seeded += txHex to kind },
+            fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
+        )
+        val result = runBlocking { topUp.topUpReportingLockTxId(identityBase58, amountDuffs, newUserIntent = true) }
+        val outcome = (result as SdkWriteResult.Broadcast).value
+        assertEquals(SdkTransparentTopUp.BALANCE_ALREADY_CREDITED, outcome.creditBalance)
+        assertTrue(outcome.resumedEarlier)
+        assertEquals(0, source.topUpFromCoreCalls)
+        // Labelled from the lock itself, never the read by the identity's index (which would not
+        // find a lock stored at index 0).
+        val txid = displayHexOf(lock.outpointTxid)
+        assertEquals(txid, outcome.lockTxIdDisplayHexOrNull)
+        assertNull(source.lastTxidQueryIdentity)
+        assertEquals(listOf(txid to identityBase58), recorded)
+        assertEquals(listOf(txid to AssetLockKind.TOPUP), seeded)
+    }
+
+    @Test
     fun aDrainCompletingTheLockWhileTheTopUpWaits_answersIt_andBuildsNothing() {
         for (newIntent in listOf(true, false)) {
             val source = fakeSource()
@@ -864,17 +908,28 @@ class SdkTransparentTopUpTest {
     }
 
     @Test
-    fun aDrainCannotStartDuringTheResumeOrBuild() = runBlocking {
-        var drainPasses = 0
+    fun aDrainCannotResumeDuringTheResumeOrBuild() = runBlocking {
+        var drainResumes = 0
         val recovery = SdkTopUpRecoveryService(
             source = object : SdkTopUpRecoverySource {
-                override suspend fun boundWalletIdOrNull(): String? {
-                    drainPasses++
-                    return null
-                }
-                override suspend fun trackedRecoveryLocks(walletIdHex: String) = emptyList<TrackedAssetLock>()
+                override suspend fun boundWalletIdOrNull(): String? = walletId
+                override suspend fun trackedRecoveryLocks(walletIdHex: String) = listOf(
+                    TrackedAssetLock(
+                        outpointTxid = ByteArray(32) { 9 },
+                        outpointVout = 0,
+                        fundingType = TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND,
+                        status = TrackedAssetLock.Status.BROADCAST,
+                        registrationIndex = 0,
+                        instantLockPresent = false,
+                        chainLockHeight = 0,
+                        identityRecipient = ByteArray(32) { 8 }
+                    )
+                )
                 override suspend fun resumeTopUp(walletIdHex: String, identityId: ByteArray, lock: TrackedAssetLock) = 0L
-                override suspend fun resumeTopUpToRecordedRecipient(walletIdHex: String, lock: TrackedAssetLock) = 0L
+                override suspend fun resumeTopUpToRecordedRecipient(walletIdHex: String, lock: TrackedAssetLock): Long {
+                    drainResumes++
+                    return 0L
+                }
             },
             identityIdBytes = { null }
         )
@@ -896,12 +951,12 @@ class SdkTransparentTopUpTest {
         try {
             building.await()
             val drain = async(Dispatchers.Default) { recovery.drainPendingTopUps() }
-            assertNull("a drain ran during the build", withTimeoutOrNull(300) { drain.await() })
-            assertEquals(0, drainPasses)
+            assertNull("a drain resumed during the build", withTimeoutOrNull(300) { drain.await() })
+            assertEquals(0, drainResumes)
             release.countDown()
             assertTrue(send.await() is SdkWriteResult.Broadcast)
             drain.await()
-            assertEquals(1, drainPasses)
+            assertEquals(1, drainResumes)
         } finally {
             release.countDown()
         }

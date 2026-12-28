@@ -556,7 +556,10 @@ class TransactionResultViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             sdkTxDetailFeed(
                 load = { loadSdkDetailOrNull(txId) },
-                refreshSignals = refreshes
+                refreshSignals = refreshes,
+                // A detail already published (the source choice reads it first) is what an
+                // unread first read keeps.
+                shown = _sdkTxDetail.value
             ).collect { detail -> publishSdkDetail(txId, detail) }
         }
         // A top-up's credits land after its lock: re-read on every refresh, not only when the
