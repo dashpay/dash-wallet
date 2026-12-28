@@ -35,7 +35,6 @@ import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.GiftCard
 import org.dash.wallet.common.data.entity.TransactionMetadata
-import org.dash.wallet.common.payments.parsers.AddressNetwork
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
@@ -102,7 +101,6 @@ class GiftCardDetailsCardsRelayTest {
     private fun viewModel(
         cardsRelayRepository: CardsRelayRepository,
         note: String? = orderId,
-        networkId: String = AddressNetwork.ID_MAINNET,
         // a provider that becomes known only later (a restored card), else CardsRelay from the start
         lateMetadata: MutableStateFlow<TransactionMetadata?>? = null
     ): GiftCardDetailsViewModel {
@@ -133,7 +131,7 @@ class GiftCardDetailsCardsRelayTest {
             mock(),
             mock(),
             cardsRelayRepository,
-            mock { on { this.networkId } doReturn networkId },
+            mock(),
             mock(),
             CardsRelayRefundChecker(giftCardDao, { cardsRelayRepository }, mock())
         ).also { viewModels.add(it) }
@@ -304,7 +302,7 @@ class GiftCardDetailsCardsRelayTest {
     }
 
     @Test
-    fun onlyAMainnetCardsRelayOrder_hasAHelpPage() {
+    fun onlyACardsRelayOrder_hasAHelpPage() {
         val viewModel = viewModel(mock())
         val card = GiftCard.fromHex(txId, note = "f5178c6b-d45c-4a79")
         val order = GiftCardUIState(giftCards = listOf(card), serviceName = ServiceName.CardsRelay)
@@ -319,8 +317,6 @@ class GiftCardDetailsCardsRelayTest {
         assertEquals(null, viewModel.orderHelpUrl(order.copy(serviceName = ServiceName.CTXSpend)))
         assertEquals(null, viewModel.orderHelpUrl(order.copy(giftCards = listOf(card.copyCard(note = null)))))
         assertEquals(null, viewModel.orderHelpUrl(order.copy(giftCards = emptyList())))
-        // the page is the live site's: it has no testnet orders
-        assertEquals(null, viewModel(mock(), networkId = AddressNetwork.ID_TESTNET).orderHelpUrl(order))
     }
 
     @Test

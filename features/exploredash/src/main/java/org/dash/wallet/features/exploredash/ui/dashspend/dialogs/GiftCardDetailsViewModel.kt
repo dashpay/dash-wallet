@@ -1226,13 +1226,13 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     /**
-     * CardsRelay's help page for the order of [state], or null when there is none: another provider, a card
-     * without its order id, or testnet, whose orders the page doesn't know.
+     * CardsRelay's help page for the order of [state], or null when there is none: another provider, or a card
+     * without its order id.
      */
     fun orderHelpUrl(state: GiftCardUIState): String? {
         val orderId = state.giftCard?.note
         if (state.serviceName != ServiceName.CardsRelay || orderId.isNullOrBlank()) return null
-        return CardsRelayConstants.orderHelpUrl(orderId).takeIf { walletData.networkId.isMainNetId() }
+        return CardsRelayConstants.orderHelpUrl(orderId)
     }
 
     fun logEvent(event: String) {
