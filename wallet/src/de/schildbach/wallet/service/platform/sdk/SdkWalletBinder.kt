@@ -2436,6 +2436,14 @@ class SdkWalletBinder internal constructor(
     private var discoveryRetrySettled = false
 
     /**
+     * A [rearmIdentityDiscovery] request not applied yet. The request is made while a bind pass
+     * may hold [mutex] (a publication starts that pass just before it is refused), so it is kept
+     * here and applied by whoever holds the lock next ([applyDiscoveryRearm]).
+     */
+    @Volatile
+    private var discoveryRearmRequested = false
+
+    /**
      * Starts the retry over for whatever wallet is bound next. Its state answers for one bound
      * wallet: "the identity is managed" and the attempts already spent say nothing about a wallet
      * that replaced it, or about the same wallet after its rows were re-created. Kept across such
@@ -2447,6 +2455,7 @@ class SdkWalletBinder internal constructor(
         discoveryRetryNextAtMs = 0L
         discoveryRetryExhaustedLogged = false
         discoveryRetrySettled = false
+        discoveryRearmRequested = false
     }
 
     /**
@@ -2494,38 +2503,43 @@ class SdkWalletBinder internal constructor(
     suspend fun maybeRetryIdentityDiscovery(): Boolean {
         try {
             if (discoveryRetrySettled) return false
-            val walletId = boundWalletIdHex ?: return false
-            val userId = identityConfig.loadBase().userId ?: return false
-            val identityId = try {
-                Identifier.from(userId).toBuffer()
-            } catch (e: Exception) {
-                return false // malformed stored id — nothing a retry can do
-            }
-            if (sdkService.isIdentityManaged(walletId, identityId)) {
-                discoveryRetrySettled = true
-                if (discoveryRetryAttempts > 0) {
-                    log.info("identity-discovery retry: identity now managed; standing down")
-                }
-                return false
-            }
-            if (discoveryRetryAttempts >= DISCOVERY_RETRY_MAX_ATTEMPTS) {
-                if (!discoveryRetryExhaustedLogged) {
-                    discoveryRetryExhaustedLogged = true
-                    log.warn(
-                        "identity-discovery retry exhausted after {} attempts: the SDK wallet " +
-                            "still does not manage the app identity — SDK DashPay/contact " +
-                            "features stay degraded until a refused SDK-only write asks for " +
-                            "another scan, or the next process start",
-                        DISCOVERY_RETRY_MAX_ATTEMPTS
-                    )
-                }
-                return false
-            }
-            if (now() < discoveryRetryNextAtMs) return false
-            // A bind pass owns the mutex while it runs its own discovery —
-            // don't pile a concurrent scan on top; the next sync tick re-checks.
+            // Everything below runs under the lock: which wallet is bound, whether it manages
+            // the identity, and the state written from that answer. A reset for a re-created
+            // or replaced wallet takes the same lock, so an answer about the old wallet is
+            // never written over the reset. A bind pass owns the lock while it runs its own
+            // discovery: don't pile a concurrent scan on top, the next sync tick re-checks.
             if (!mutex.tryLock()) return false
             try {
+                val walletId = boundWalletIdHex ?: return false
+                val userId = identityConfig.loadBase().userId ?: return false
+                val identityId = try {
+                    Identifier.from(userId).toBuffer()
+                } catch (e: Exception) {
+                    return false // malformed stored id — nothing a retry can do
+                }
+                if (sdkService.isIdentityManaged(walletId, identityId)) {
+                    discoveryRetrySettled = true
+                    discoveryRearmRequested = false
+                    if (discoveryRetryAttempts > 0) {
+                        log.info("identity-discovery retry: identity now managed; standing down")
+                    }
+                    return false
+                }
+                applyDiscoveryRearm()
+                if (discoveryRetryAttempts >= DISCOVERY_RETRY_MAX_ATTEMPTS) {
+                    if (!discoveryRetryExhaustedLogged) {
+                        discoveryRetryExhaustedLogged = true
+                        log.warn(
+                            "identity-discovery retry exhausted after {} attempts: the SDK wallet " +
+                                "still does not manage the app identity — SDK DashPay/contact " +
+                                "features stay degraded until a refused SDK-only write asks for " +
+                                "another scan, or the next process start",
+                            DISCOVERY_RETRY_MAX_ATTEMPTS
+                        )
+                    }
+                    return false
+                }
+                if (now() < discoveryRetryNextAtMs) return false
                 val attempt = ++discoveryRetryAttempts
                 discoveryRetryNextAtMs = now() + discoveryRetryDelayMs(attempt)
                 log.info(
@@ -2541,8 +2555,16 @@ class SdkWalletBinder internal constructor(
                             "({} identity(ies) discovered); healing keys",
                         attempt, walletId.take(8), found.size
                     )
-                    healIdentityKeys(walletId, identityId)
+                    if (!healIdentityKeys(walletId, identityId)) {
+                        // Attached, but its keys could not be stored now (a locked device, an
+                        // expired Keystore window). Only a bind pass heals an attached
+                        // identity's keys, and a latched pass does nothing: drop the latch so
+                        // the next bind trigger runs the heal again. Without this the identity
+                        // is managed and can sign nothing until the next process start.
+                        completed = false
+                    }
                     discoveryRetrySettled = true
+                    discoveryRearmRequested = false
                     return true
                 } else {
                     log.warn(
@@ -2573,27 +2595,42 @@ class SdkWalletBinder internal constructor(
      *
      * The retry stays bounded. One refused write buys one scan, and that scan still waits for the
      * backoff window the last attempt set, so scans are never closer together than
-     * [DISCOVERY_RETRY_MAX_DELAY_MS]. Nothing changes while attempts are left, once the identity
-     * was seen managed, or while a bind pass or a scan holds the lock (the next refused write
-     * asks again).
+     * [DISCOVERY_RETRY_MAX_DELAY_MS]. Nothing changes while attempts are left or once the
+     * identity was seen managed.
      *
-     * @return whether another attempt was granted.
+     * The request is not lost while a bind pass or a scan holds the lock. The publication that
+     * is refused starts a bind pass just before, so the lock is often taken at this moment; the
+     * request is kept and applied by the next [maybeRetryIdentityDiscovery].
+     *
+     * @return whether another attempt was granted by this call. False also when the request was
+     *   only kept for later.
      */
     fun rearmIdentityDiscovery(): Boolean {
         if (discoveryRetrySettled) return false
+        discoveryRearmRequested = true
         if (!mutex.tryLock()) return false
         try {
-            if (discoveryRetryAttempts < DISCOVERY_RETRY_MAX_ATTEMPTS) return false
-            discoveryRetryAttempts = DISCOVERY_RETRY_MAX_ATTEMPTS - 1
-            discoveryRetryExhaustedLogged = false
-            log.info(
-                "identity-discovery retry re-armed for one attempt: an SDK-only write was refused " +
-                    "while the SDK wallet does not manage the app identity"
-            )
-            return true
+            return applyDiscoveryRearm()
         } finally {
             mutex.unlock()
         }
+    }
+
+    /**
+     * Applies a kept [rearmIdentityDiscovery] request: one more attempt if the retry had used up
+     * its own, nothing otherwise. Caller holds [mutex].
+     */
+    private fun applyDiscoveryRearm(): Boolean {
+        if (!discoveryRearmRequested) return false
+        discoveryRearmRequested = false
+        if (discoveryRetryAttempts < DISCOVERY_RETRY_MAX_ATTEMPTS) return false
+        discoveryRetryAttempts = DISCOVERY_RETRY_MAX_ATTEMPTS - 1
+        discoveryRetryExhaustedLogged = false
+        log.info(
+            "identity-discovery retry re-armed for one attempt: an SDK-only write was refused " +
+                "while the SDK wallet does not manage the app identity"
+        )
+        return true
     }
 
     /**

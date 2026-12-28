@@ -27,12 +27,15 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.bitcoinj.wallet.Wallet
 import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.data.BlockchainServiceConfig
@@ -3857,6 +3860,142 @@ class SdkWalletBinderTest {
 
         binder.maybeRetryIdentityDiscovery()
         assertEquals(afterRebind + 1, sdk.discoverCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    // ── The retry and the bind latch, the lock, and a request made under it ──
+
+    @Test
+    fun aRetryThatAttachesTheIdentity_butCannotStoreItsKeys_leavesTheNextBindToHealThem() = runBlocking {
+        // The bind's own scan missed and latched. A later retry attaches the identity while the
+        // device is locked: its keys cannot be stored. A latched bind pass heals nothing, so the
+        // identity was managed and could sign nothing until the next process start.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        var attached = false
+        sdk.managed = { _, _ -> attached }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock) // scan misses: latched
+        assertEquals(0, sdk.healCalls)
+
+        sdk.onDiscover = { _, _ -> attached = true; emptyList() }
+        sdk.onHealKeys = { _, _ ->
+            IdentityKeyHealReport(keysChecked = 4, healthy = 0, repaired = 0, watchOnly = 0, failed = 4)
+        }
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        assertTrue("the retry attached the identity", binder.maybeRetryIdentityDiscovery())
+        assertEquals(1, sdk.healCalls)
+
+        // The device is unlocked again: the next bind trigger stores the keys.
+        sdk.onHealKeys = { _, _ ->
+            IdentityKeyHealReport(keysChecked = 4, healthy = 0, repaired = 4, watchOnly = 0, failed = 0)
+        }
+        binder.bindIfEnabled(unlock)
+        assertEquals("the bind pass ran the heal again", 2, sdk.healCalls)
+
+        // Healed: latched again, a further trigger does nothing.
+        binder.bindIfEnabled(unlock)
+        assertEquals(2, sdk.healCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aRetryThatAttachesTheIdentity_andStoresItsKeys_keepsTheBindLatched() = runBlocking {
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        var attached = false
+        sdk.managed = { _, _ -> attached }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock)
+
+        sdk.onDiscover = { _, _ -> attached = true; emptyList() }
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        assertTrue(binder.maybeRetryIdentityDiscovery())
+        assertEquals(1, sdk.healCalls)
+
+        val bindsBefore = sdk.bindCalls
+        binder.bindIfEnabled(unlock)
+        assertEquals("nothing is left to heal: the latched pass does not run again", 1, sdk.healCalls)
+        assertEquals(bindsBefore, sdk.bindCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun aReArmRequestMadeWhileTheLockIsHeld_isKeptForTheNextSyncPass() = runBlocking {
+        // A publication starts a bind pass and is refused a moment later, so its request for
+        // another scan arrives while the lock is taken. Dropped, as it used to be, the same
+        // thing happens at every later publication and no scan ever follows.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        exhaustDiscoveryRetry(binder) { clock += it }
+        assertTrue(binder.rearmIdentityDiscovery())
+
+        // The re-armed scan is in flight and holds the lock.
+        val scanning = CompletableDeferred<Unit>()
+        val mayFinish = CompletableDeferred<Unit>()
+        sdk.onDiscover = { _, _ ->
+            scanning.complete(Unit)
+            mayFinish.await()
+            emptyList()
+        }
+        val scan = launch(Dispatchers.Default) { binder.maybeRetryIdentityDiscovery() }
+        scanning.await()
+        assertFalse("not granted now: the lock is taken", binder.rearmIdentityDiscovery())
+        mayFinish.complete(Unit)
+        scan.join()
+        val scans = sdk.discoverCalls
+
+        // Exhausted again, but the request was kept: the next pass after the window scans.
+        sdk.onDiscover = { _, _ -> emptyList() }
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(scans + 1, sdk.discoverCalls)
+
+        // One request, one scan.
+        clock += SdkWalletBinder.DISCOVERY_RETRY_MAX_DELAY_MS
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals(scans + 1, sdk.discoverCalls)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun anAnswerAboutTheOldWallet_isNotWrittenOverAResetForItsReplacement() = runBlocking {
+        // The retry asks whether the bound wallet manages the identity. While that question is
+        // out, the wallet's rows are destroyed and the binder is reset for their re-creation.
+        // Written after the reset, the old wallet's "managed" would settle the retry for the
+        // new rows and stop every later scan and re-arm.
+        var clock = 0L
+        val sdk = FakeSdkService()
+        sdk.onBind = { _, _ -> walletId }
+        sdk.managed = { _, _ -> false }
+        sdk.onDiscover = { _, _ -> emptyList() }
+        val binder = binder(sdk, now = { clock }, scope = this)
+        binder.bindIfEnabled(unlock)
+
+        var reset: Job? = null
+        sdk.managed = { _, _ ->
+            // The reset arrives while the retry's question is out, and gets as long as it needs
+            // to finish first if nothing holds it back.
+            reset = launch(Dispatchers.Default) { binder.resetForWalletRecreation() }
+            runBlocking { withTimeoutOrNull(500) { reset?.join() } }
+            true // the old rows did hold the identity
+        }
+        binder.maybeRetryIdentityDiscovery()
+        reset?.join()
+
+        sdk.managed = { _, _ -> false } // the re-created rows do not hold it yet
+        binder.bindIfEnabled(unlock)
+        val afterRebind = sdk.discoverCalls
+        binder.maybeRetryIdentityDiscovery()
+        assertEquals("the retry scans for the re-created wallet", afterRebind + 1, sdk.discoverCalls)
         coroutineContext.cancelChildren()
     }
 
