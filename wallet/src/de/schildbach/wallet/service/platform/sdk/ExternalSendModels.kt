@@ -116,9 +116,9 @@ fun pickerBalances(
 /**
  * The source the External Send picks until the user picks one: the balance of the
  * destination's own kind ([destinationKind]: Core pays Core, Shielded pays Shielded, Platform
- * pays Platform, Identity pays an identity) when [ownKindFunded] (that balance is known, above
- * zero and covers the amount asked), [sources] lists it and [isSupported] says the pair is
- * supported; otherwise the
+ * pays Platform, Identity pays an identity) when [ownKindFunded] (that balance, less the pair's
+ * fee reserve if it keeps one ([afterOwnKindFeeReserve]), is known, above zero and covers the
+ * amount asked), [sources] lists it and [isSupported] says the pair is supported; otherwise the
  * first supported source in [sources] order; otherwise the first source.
  */
 fun defaultSendSource(

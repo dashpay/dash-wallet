@@ -897,6 +897,70 @@ class ExternalSendViewModelTest {
     }
 
     @Test
+    fun initialSource_leavesAPlatformBalance_thatCannotAlsoPayTheFeeReserve() {
+        service.balances.getValue(SendBalance.CORE).value = twoDash
+        service.balances.getValue(SendBalance.PLATFORM).value = oneDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        // No amount yet: Platform can send something.
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+        viewModel.type("1")
+        // One duff short of the amount and the reserve (100 000 duffs): Core, which pays it.
+        service.balances.getValue(SendBalance.PLATFORM).value = Dash(oneDash.duffs + 99_999)
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.CORE, source)
+            assertNull(amountProblem)
+            assertTrue(canContinueAmount)
+        }
+        // Exactly the amount: the same.
+        service.balances.getValue(SendBalance.PLATFORM).value = oneDash
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        // The amount and the reserve: the own kind, and it can continue.
+        service.balances.getValue(SendBalance.PLATFORM).value = Dash(oneDash.duffs + 100_000)
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.PLATFORM, source)
+            assertNull(amountProblem)
+            assertTrue(canContinueAmount)
+        }
+    }
+
+    @Test
+    fun initialSource_leavesAnIdentityBalance_thatCannotAlsoPayTheFeeReserve() {
+        service.hasIdentity.value = true
+        service.ownIdentity = false
+        service.balances.getValue(SendBalance.SHIELDED).value = twoDash
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(identityId)
+        viewModel.type("1")
+        // Core cannot pay another's identity: Shielded, the first that can.
+        service.balances.getValue(SendBalance.IDENTITY).value = oneDash
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.SHIELDED, source)
+            assertTrue(canContinueAmount)
+        }
+        service.balances.getValue(SendBalance.IDENTITY).value = Dash(oneDash.duffs + 100_000)
+        with(viewModel.uiState.value) {
+            assertEquals(SendBalance.IDENTITY, source)
+            assertTrue(canContinueAmount)
+        }
+    }
+
+    @Test
+    fun initialSource_withNoAmount_isNotAPlatformBalanceWithinTheFeeReserve() {
+        // At the reserve nothing can be sent from it, as from an empty balance.
+        service.balances.getValue(SendBalance.PLATFORM).value = Dash(100_000)
+        val viewModel = buildViewModel()
+        viewModel.goToAmount(platformAddress)
+        assertEquals(SendBalance.CORE, viewModel.uiState.value.source)
+        service.balances.getValue(SendBalance.PLATFORM).value = Dash(100_001)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+        // A pick of the user's stays whatever it holds.
+        viewModel.onSourceSelected(SendBalance.PLATFORM)
+        service.balances.getValue(SendBalance.PLATFORM).value = Dash(100_000)
+        assertEquals(SendBalance.PLATFORM, viewModel.uiState.value.source)
+    }
+
+    @Test
     fun initialSource_neverChangesUnderAnOpenConfirmSheet() {
         service.balances.getValue(SendBalance.CORE).value = twoDash
         service.max[SendBalance.CORE] = twoDash

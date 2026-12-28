@@ -1305,15 +1305,20 @@ class ExternalSendViewModel internal constructor(
         // Never under an open confirm sheet: it shows (and Confirm sends) the request built from
         // the current source. A pick that is no longer listed closes the sheet elsewhere.
         if (state.confirm != null && state.source in state.sources) return false
+        val ownKind = balanceKindOf(destination)
+        // What the amount page would let the own kind send ([ExternalSendUIState.limit]): its
+        // balance less the fee reserve, for a pair that keeps one.
+        val ownKindSendable = afterOwnKindFeeReserve(ownKind, ownKind, state.destinationKindBalance)
+            ?: state.destinationKindBalance
         val pick = defaultSendSource(
             state.sources,
-            balanceKindOf(destination),
+            ownKind,
             // The own kind only when it can cover what is asked: a smaller own-kind balance
             // must not replace a source that pays the request. While the quick send hides the
             // balances the own kind whatever it holds: a pick that follows the amount would
             // tell whether that balance covers it.
             ownKindFunded = state.balanceHidden ||
-                state.destinationKindBalance?.let { it.isPositive && it >= state.amount } == true
+                ownKindSendable?.let { it.isPositive && it >= state.amount } == true
         ) {
             state.supportOf(it) == SendSupport.SUPPORTED
         }
