@@ -22,6 +22,7 @@ import android.graphics.Bitmap
 import android.os.Bundle
 import android.util.Size
 import android.view.View
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -196,6 +197,7 @@ class GiftCardDetailsDialog : ComposeBottomSheet() {
             requireActivity().openCustomTab(url)
         } catch (e: ActivityNotFoundException) {
             log.warn("there is no browser to open the order help page")
+            Toast.makeText(requireContext(), R.string.gift_card_order_help_no_browser, Toast.LENGTH_LONG).show()
         }
     }
 

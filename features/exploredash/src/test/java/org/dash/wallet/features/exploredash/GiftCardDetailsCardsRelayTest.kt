@@ -124,7 +124,7 @@ class GiftCardDetailsCardsRelayTest {
         }
         return GiftCardDetailsViewModel(
             mock(),
-            mock(),
+            CoroutineScope(Dispatchers.Unconfined),
             giftCardDao,
             metadataProvider,
             mock(),
@@ -528,13 +528,17 @@ class GiftCardDetailsCardsRelayTest {
         assertTrue(viewModel.uiState.value.pollingStopped)
     }
 
-    /** A payment restored with its provider only: no card row until the view model saves one. */
+    /**
+     * A payment restored with its provider only: no card row until the view model saves one. Unless the card
+     * was [restoredBefore] the sheet opened.
+     */
     private fun viewModelWithNoCard(
         cardsRelayRepository: CardsRelayRepository,
         provider: String = ServiceName.CardsRelay,
-        restoredMeanwhile: GiftCard? = null
+        restoredMeanwhile: GiftCard? = null,
+        restoredBefore: List<GiftCard> = emptyList()
     ): GiftCardDetailsViewModel {
-        val rows = MutableStateFlow<List<GiftCard>>(emptyList())
+        val rows = MutableStateFlow(restoredBefore)
         giftCardDao = mock {
             on { observeCardForTransaction(any()) } doReturn rows
             onBlocking { getCardForTransaction(any()) } doAnswer { rows.value }
@@ -598,6 +602,33 @@ class GiftCardDetailsCardsRelayTest {
         assertFalse(viewModel.uiState.value.noSavedCard)
         // it was bought before the restore: not a purchase now
         verify(analytics, never()).logEvent(eq(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE), any())
+    }
+
+    @Test
+    fun cardRestoredWithoutItsOrderId_getsIt_andTheHelpPage() {
+        val restored = GiftCard.fromHex(txId, "Merchant", 10.0)
+        val waiting = listOf(GiftCardInfo(id = orderId, status = GiftCardStatus.PAID))
+        // still on its way, delivered, and closed without a card
+        for (order in listOf(waiting, delivered, rejected("REFUNDED"))) {
+            val cardsRelay = signedIn {
+                onBlocking { getGiftCardByTxId(txId) } doReturn order
+                onBlocking { getGiftCard(orderId) } doReturn order
+            }
+            val viewModel = viewModelWithNoCard(cardsRelay, restoredBefore = listOf(restored))
+            viewModel.init(txId)
+
+            val state = viewModel.awaitState { it.status == order.first().status && it.giftCard?.note != null }
+
+            assertEquals(orderId, state.giftCard?.note)
+            // what the card had stays
+            assertEquals("Merchant", state.giftCard?.merchantName)
+            assertEquals(10.0, state.giftCard!!.price, 0.0)
+            assertEquals(
+                "https://cardsrelay.com/order-help?orderId=$orderId",
+                viewModel.orderHelpUrl(state.copy(serviceName = ServiceName.CardsRelay))
+            )
+            viewModel.viewModelScope.cancel()
+        }
     }
 
     @Test

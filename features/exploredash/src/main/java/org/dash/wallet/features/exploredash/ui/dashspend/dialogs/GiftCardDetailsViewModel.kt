@@ -653,6 +653,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             log.warn("the CardsRelay cards of {} are not saved yet: asking again", txid)
                             return@withContext
                         }
+                        saveOrderIdIfMissing(txid, giftCard.id)
                     }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
@@ -1044,6 +1045,23 @@ class GiftCardDetailsViewModel @Inject constructor(
             }
         }
         return withTimeoutOrNull(SAVED_CARD_WAIT) { uiState.first { it.giftCards.isNotEmpty() } } != null
+    }
+
+    /**
+     * Saves the [orderId] of an order found by its transaction to the cards restored without one: the order
+     * number and the help page need it, and the order is asked for by it from then on.
+     */
+    private suspend fun saveOrderIdIfMissing(txid: String, orderId: String) {
+        if (orderId.isBlank()) return
+        val cards = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).filter { it.note.isNullOrBlank() }
+        if (cards.isEmpty()) return
+        applicationScope.launch {
+            cards.forEach { card ->
+                metadataProvider.updateGiftCardMetadata(
+                    GiftCard.fromHex(txId = txid, index = card.index, note = orderId)
+                )
+            }
+        }.join()
     }
 
     /**
