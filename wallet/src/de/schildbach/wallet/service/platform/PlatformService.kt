@@ -33,7 +33,6 @@ import org.dashj.platform.dpp.identity.Identity
 import org.dashj.platform.sdk.platform.Identities
 import org.dashj.platform.sdk.platform.Names
 import org.dashj.platform.sdk.platform.Platform
-import org.dashj.platform.wallet.IdentityVerify
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 
@@ -48,7 +47,6 @@ interface PlatformService {
     val names: Names
     val profiles: Profiles
     val contactRequests: ContactRequests
-    val identityVerify: IdentityVerify
     val client: DapiClient
     val params: NetworkParameters
 
@@ -174,13 +172,10 @@ class PlatformServiceImplementation internal constructor(
     // throwing initializer leaves the lazy uninitialized, so the next read runs it again.
     private val _profiles by lazy { if (platformSupported) Profiles(platform) else null }
     private val _contactRequests by lazy { if (platformSupported) ContactRequests(platform) else null }
-    private val _identityVerify by lazy { if (platformSupported) IdentityVerify(platform) else null }
     override val profiles
         get() = _profiles!!
     override val contactRequests
         get() = _contactRequests!!
-    override val identityVerify
-        get() = _identityVerify!!
     override val dpp: DashPlatformProtocol by lazy { platform.dpp }
     override val identities: Identities by lazy { platform.identities }
     override val names: Names by lazy { platform.names }

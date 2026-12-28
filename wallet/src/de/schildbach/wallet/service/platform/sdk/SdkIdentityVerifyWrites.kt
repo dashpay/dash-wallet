@@ -20,12 +20,8 @@ package de.schildbach.wallet.service.platform.sdk
 import com.google.gson.JsonObject
 import de.schildbach.wallet.service.platform.DpnsNames
 import de.schildbach.wallet.service.platform.SystemContractIds
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
-import org.dashj.platform.dpp.contract.DataContract
-import org.dashj.platform.dpp.document.Document
 import org.dashj.platform.dpp.identifier.Identifier
-import org.dashj.platform.wallet.IdentityVerifyDocument
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -34,7 +30,7 @@ import javax.inject.Singleton
  * Seam over the Kotlin SDK's GENERIC document-create surface
  * ([org.dashfoundation.dashsdk.documents.DocumentTransactions.create] via
  * [org.dashfoundation.dashsdk.wallet.PlatformWalletManager]), so the
- * flag/preflight/no-double-broadcast orchestration in
+ * preflight/single-attempt orchestration in
  * [SdkIdentityVerifyWrites] is host-JVM unit-testable — the real call needs
  * `libdash_sdk`.
  */
@@ -92,8 +88,8 @@ internal class DashSdkIdentityVerifyWriteSource(
     ) {
         val manager = manager()
         val wallet = checkNotNull(manager.wallets.value[walletIdHex]) { "SDK wallet not loaded" }
-        // The returned confirmed-document JSON is not needed: the caller
-        // rebuilds the (fully client-determined) document from its inputs.
+        // The returned confirmed-document JSON is not needed: every field the caller
+        // reports (the normalized label and the link) is decided by its own inputs.
         manager.documentTransactions.create(
             walletHandle = wallet.handle,
             ownerId = ownerId,
@@ -124,8 +120,8 @@ internal class DashSdkIdentityVerifyWriteSource(
  *   (= `DpnsNames.normalizeLabel(username)`), `normalizedParentDomainName`
  *   (= `"dash"`), `url`; revision 1.
  *
- * Everything here is pure JVM (Gson + dashj model classes): no native
- * calls, no Android — covered by host unit tests.
+ * Everything here is pure JVM (Gson): no native calls, no Android — covered
+ * by host unit tests.
  */
 object SdkIdentityVerifyMapping {
 
@@ -158,128 +154,67 @@ object SdkIdentityVerifyMapping {
         properties.addProperty("url", url)
         return properties.toString()
     }
-
-    /**
-     * A minimal, locally-built identity-verify [DataContract] — just enough
-     * for the non-null `Document.dataContract` field of a synthesized
-     * document. Never sent anywhere (mirrors
-     * [SdkProfileMapping.minimalDashPayContract]).
-     */
-    fun minimalContract(contractId: Identifier): DataContract = DataContract(
-        hashMapOf<String, Any?>(
-            "\$id" to contractId.toString(),
-            "ownerId" to ByteArray(32),
-            "protocolVersion" to 1,
-            "version" to 1,
-            "documents" to hashMapOf<String, Any?>(DOCUMENT_TYPE to hashMapOf<String, Any?>())
-        )
-    )
-
-    /**
-     * Rebuild the broadcast document as the legacy
-     * [IdentityVerifyDocument] the routed caller
-     * (`PlatformBroadcastService.broadcastIdentityVerify` →
-     * `BroadcastIdentityVerifyWorker`, which reads only `normalizedLabel`
-     * and `url`) returns. Every data field of an identityVerify document is
-     * client-determined, so the rebuild equals what landed on Platform;
-     * only the server-assigned system fields (`$id`, timestamps) are
-     * synthetic placeholders, and no routed caller reads them.
-     */
-    fun syntheticDocument(
-        contractId: Identifier,
-        ownerId: Identifier,
-        username: String,
-        url: String
-    ): IdentityVerifyDocument {
-        val map = hashMapOf<String, Any?>(
-            "\$id" to ByteArray(32),
-            "\$type" to DOCUMENT_TYPE,
-            "\$dataContractId" to contractId.toString(),
-            "\$ownerId" to ownerId.toString(),
-            "\$revision" to 1L,
-            "normalizedLabel" to normalizedLabel(username),
-            "normalizedParentDomainName" to PARENT_DOMAIN,
-            "url" to url
-        )
-        return IdentityVerifyDocument(Document(map, minimalContract(contractId)))
-    }
 }
 
 /**
- * Routes the wallet's identityVerify document WRITE — publishing the
- * verification link for a (contested) username — to the Dash Platform
- * Kotlin SDK's GENERIC document-create API, behind the SAME runtime flag as
- * the other Platform document writes,
- * [DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES] (default OFF; same trust
- * domain, no new flag).
+ * A verification link as it was published: the name it is for, normalized, and the link. Both
+ * are what the writer sent, so they equal what is on Platform.
+ */
+data class PublishedVerificationLink(val normalizedLabel: String, val url: String)
+
+/**
+ * Publishes the wallet's identityVerify document, the verification link of a (contested)
+ * username, through the Dash Platform Kotlin SDK's generic document-create API. This is the only
+ * writer behind [de.schildbach.wallet.service.platform.PlatformBroadcastService.broadcastIdentityVerify]:
+ * there is no second client to fall back to.
  *
- * Outcome of evaluating dashpay/platform#4088 the light way: the generic
- * `DocumentTransactions.create(walletHandle, ownerId, contractId,
- * documentType, propertiesJson, signerHandle)` expresses this document
- * completely (plaintext fields, no SDK-side derivation), so NO dedicated
- * identityVerify SDK surface is needed.
+ * `DocumentTransactions.create(walletHandle, ownerId, contractId, documentType, propertiesJson,
+ * signerHandle)` expresses this document completely (plaintext fields, nothing derived SDK-side),
+ * so it needs no dedicated identityVerify surface (dashpay/platform#4088).
  *
- * ## Contract (identical to [SdkDashPayWrites] — writes must not double-fire)
+ * ## Contract: one attempt, three outcomes
  *
- * Every write returns an [SdkWriteResult]:
- * - [SdkWriteResult.NotBroadcast] whenever the SDK path was not or could
- *   not have been used (flag off, SDK bootstrap failure, wallet not bound,
- *   identity not managed, contract id unavailable, malformed inputs, or a
- *   provably pre-broadcast validation error) — the call site then runs the
- *   legacy dashj path unchanged.
- * - [SdkWriteResult.Broadcast] on confirmed broadcast, carrying the rebuilt
- *   [IdentityVerifyDocument] — the call site skips the dashj broadcast.
- * - [SdkWriteResult.Ambiguous] when the failed attempt cannot be proven
- *   pre-broadcast ([classifyBroadcastFailure]) — the call site must throw
- *   and never auto-retry via dashj.
+ * - [SdkWriteResult.NotBroadcast]: nothing was submitted. The wallet is not bound to the SDK, the
+ *   identity is not one the SDK wallet manages, the contract id is unavailable on this network,
+ *   an input is malformed, or the SDK rejected the document before sending it. Publishing again
+ *   later is safe.
+ * - [SdkWriteResult.Broadcast]: the SDK confirmed the document, carrying the
+ *   [PublishedVerificationLink].
+ * - [SdkWriteResult.Ambiguous]: the attempt failed in a way that cannot be proven pre-broadcast
+ *   ([classifyBroadcastFailure]), so the document may be on Platform. The caller must not publish
+ *   again until a lookup proves it absent.
  *
- * ## Divergence from the legacy path (documented, accepted)
+ * There is no read before the write: publishing a link that already exists is rejected by
+ * Platform and surfaces as an error. The caller
+ * ([de.schildbach.wallet.service.platform.sdk.VerifyLinkReconciler]) looks the document up first.
  *
- * Legacy `IdentityVerify.create` first queries for an existing document and
- * silently returns it instead of re-broadcasting. The SDK path skips that
- * pre-read (like [SdkDashPayWrites.sendContactRequest] does for its
- * duplicate case): re-publishing an existing link is rejected by Platform
- * and surfaces as an error, exactly as a duplicate contact request would.
- *
- * Routed call site:
- * - [de.schildbach.wallet.service.platform.PlatformDocumentBroadcastService.broadcastIdentityVerify]
- *   (reached via `BroadcastIdentityVerifyWorker`/`Operation` from the
- *   username-request verification UI).
- * NOT routed (stays legacy until the identity-creation flow migrates):
- * - `CreateIdentityService`'s inline `IdentityVerify.createForDashDomain`
- *   during initial contested-username registration.
+ * Not routed here: `CreateIdentityService`'s inline `IdentityVerify.createForDashDomain` of the
+ * dashj identity-creation flow, which goes away with that flow.
  */
 @Singleton
 class SdkIdentityVerifyWrites internal constructor(
     private val source: SdkIdentityVerifyWriteSource,
-    private val dashPayConfig: DashPayConfig,
     private val contractId: () -> Identifier?
 ) {
     @Inject
     constructor(
         sdkService: DashSdkService,
-        dashPayConfig: DashPayConfig,
         systemContractIds: SystemContractIds
     ) : this(
         source = DashSdkIdentityVerifyWriteSource(sdkService),
-        dashPayConfig = dashPayConfig,
         // Null on a network without an identity-verify contract → NotBroadcast.
         contractId = { systemContractIds.contractId(SdkIdentityVerifyMapping.APP_NAME) }
     )
 
     /**
-     * SDK-path replacement for the broadcast step of
-     * `PlatformBroadcastService.broadcastIdentityVerify` (legacy:
-     * `platform.identityVerify.createForDashDomain(username, url, identity,
-     * signer)`). [ownUserId] is the base58 identity id; the caller has
-     * already authenticated the user.
+     * Publishes [url] as the verification link of [username] under the `dash` domain, owned by
+     * [ownUserId] (the base58 identity id). One attempt; see the class doc for the outcomes.
      */
     suspend fun createForDashDomain(
         ownUserId: String,
         username: String,
         url: String
-    ): SdkWriteResult<IdentityVerifyDocument> {
-        if (!isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
+    ): SdkWriteResult<PublishedVerificationLink> {
         val ownId = identityBytesOrNull(ownUserId)
             ?: return SdkWriteResult.NotBroadcast("malformed own identity id")
         val contract = contractIdOrNull()
@@ -312,10 +247,8 @@ class SdkIdentityVerifyWrites internal constructor(
                 propertiesJson = SdkIdentityVerifyMapping.propertiesJson(username, url)
             )
             SdkWriteResult.Broadcast(
-                SdkIdentityVerifyMapping.syntheticDocument(
-                    contractId = contract,
-                    ownerId = Identifier.from(ownUserId),
-                    username = username,
+                PublishedVerificationLink(
+                    normalizedLabel = SdkIdentityVerifyMapping.normalizedLabel(username),
                     url = url
                 )
             )
@@ -323,13 +256,13 @@ class SdkIdentityVerifyWrites internal constructor(
             if (t is CancellationException) throw t
             when (val classified = classifyBroadcastFailure(t)) {
                 is SdkWriteResult.NotBroadcast -> {
-                    log.warn("SDK identityVerify create rejected pre-broadcast; falling back to dashj", t)
+                    log.warn("SDK identityVerify create rejected before it was sent; nothing published", t)
                     classified
                 }
                 is SdkWriteResult.Ambiguous -> {
                     log.error(
                         "SDK identityVerify create failed with an outcome that may already be " +
-                            "broadcast; surfacing the error WITHOUT retrying via dashj",
+                            "broadcast; reporting it as uncertain",
                         t
                     )
                     classified
@@ -340,14 +273,14 @@ class SdkIdentityVerifyWrites internal constructor(
     }
 
     private fun notBroadcast(reason: String, cause: Throwable?): SdkWriteResult.NotBroadcast {
-        log.info("SDK identityVerify create not attempted ({}); using dashj", reason, cause)
+        log.info("SDK identityVerify create not attempted ({}); nothing published", reason, cause)
         return SdkWriteResult.NotBroadcast(reason, cause)
     }
 
     private fun contractIdOrNull(): Identifier? = try {
         contractId()
     } catch (e: Exception) {
-        log.warn("identity-verify contract id lookup failed; keeping dashj path", e)
+        log.warn("identity-verify contract id lookup failed; nothing published", e)
         null
     }
 
@@ -355,13 +288,6 @@ class SdkIdentityVerifyWrites internal constructor(
         Identifier.from(base58).toBuffer()
     } catch (e: Exception) {
         null
-    }
-
-    private suspend fun isEnabled(): Boolean = try {
-        dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) == true
-    } catch (e: Exception) {
-        log.warn("failed to read USE_KOTLIN_SDK_DASHPAY_WRITES; keeping dashj path", e)
-        false
     }
 
     companion object {

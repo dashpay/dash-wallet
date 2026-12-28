@@ -28,7 +28,10 @@ import de.schildbach.wallet.service.platform.verifyWorkStillCurrent
 import de.schildbach.wallet.service.platform.uniqueIdStringOrNull
 import org.slf4j.LoggerFactory
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
+import de.schildbach.wallet.service.platform.sdk.PublishedVerificationLink
+import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import de.schildbach.wallet.service.work.BaseWorker
+import kotlinx.coroutines.CancellationException
 import org.bitcoinj.crypto.KeyCrypterException
 import org.bouncycastle.crypto.params.KeyParameter
 import de.schildbach.wallet.data.WalletData
@@ -91,25 +94,91 @@ class BroadcastIdentityVerifyWorker @AssistedInject constructor(
         }
 
         return try {
-            val identityVerifyDocument = platformBroadcastService.broadcastIdentityVerify(username, url, encryptionKey)
-            Result.success(workDataOf(
-                    KEY_USERNAME to identityVerifyDocument.normalizedLabel,
-                    KEY_URL to identityVerifyDocument.url
-            ))
+            val outcome = verifyPublicationOutcome(
+                platformBroadcastService.broadcastIdentityVerify(username, url, encryptionKey)
+            )
+            val published = outcome.published
+            if (outcome.mayHaveBeenSubmitted) {
+                outcome.cause?.let { analytics.logError(it, "Identity Verify: the document may have been broadcast") }
+                log.error("the verification link may have been published: {}", outcome.errorMessage, outcome.cause)
+                markUncertain(identity.uniqueIdStringOrNull(), username)
+            } else if (published == null) {
+                log.warn("verification link not published: {}", outcome.errorMessage, outcome.cause)
+            }
+            if (published != null) {
+                Result.success(workDataOf(KEY_USERNAME to published.normalizedLabel, KEY_URL to published.url))
+            } else {
+                // Not submitted: the obligation stays pending, and the reconcile publishes it
+                // on a later pass.
+                Result.failure(workDataOf(KEY_ERROR_MESSAGE to outcome.errorMessage))
+            }
+        } catch (ex: CancellationException) {
+            // Stopped mid-publication. The reconcile recorded this attempt before enqueuing the
+            // work, so it publishes again only once the attempt has settled and a lookup proves
+            // the document absent.
+            throw ex
         } catch (ex: Exception) {
             analytics.logError(ex, "Identity Verify: failed to broadcast identity verify document")
-            // Fail safe: past this point the document may have been submitted (the SDK throws
-            // for an Ambiguous outcome). Recorded on the obligation, so the reconcile publishes
-            // again only once a lookup proves the document absent.
-            try {
-                identity.uniqueIdStringOrNull()?.let {
-                    identityConfig.markVerifyUncertain(it, username, System.currentTimeMillis())
-                }
-            } catch (e: Exception) {
-                log.warn("could not record the uncertain verification-link publication", e)
-            }
+            // Fail safe: an outcome is returned, so anything thrown here is unexpected and may
+            // have happened after the document was submitted.
+            markUncertain(identity.uniqueIdStringOrNull(), username)
             Result.failure(workDataOf(
                     KEY_ERROR_MESSAGE to formatExceptionMessage("broadcast identity verify", ex)))
         }
     }
+
+    /**
+     * Records on the obligation that the publication for [username] may have been submitted, so
+     * the reconcile publishes again only once a lookup proves the document absent. Best effort:
+     * the attempt time the reconcile recorded already holds the next publication back.
+     */
+    private suspend fun markUncertain(identityId: String?, username: String) {
+        try {
+            identityId?.let { identityConfig.markVerifyUncertain(it, username, System.currentTimeMillis()) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not record the uncertain verification-link publication", e)
+        }
+    }
 }
+
+/**
+ * What [BroadcastIdentityVerifyWorker] does with one publication attempt.
+ *
+ * [published] is set only when the document is on Platform. [mayHaveBeenSubmitted] is true only
+ * when the attempt failed after it could have been sent: the worker then records the obligation
+ * as uncertain. An attempt that submitted nothing is neither, and leaves the obligation pending.
+ */
+internal data class VerifyPublicationOutcome(
+    val published: PublishedVerificationLink?,
+    val mayHaveBeenSubmitted: Boolean,
+    val errorMessage: String?,
+    val cause: Throwable? = null
+)
+
+/** The most of an error message the worker puts in its output: WorkManager caps the output at 10 KB. */
+internal const val VERIFY_ERROR_MESSAGE_MAX = 1024
+
+/** Maps the write's three outcomes to what the worker reports and records; see [VerifyPublicationOutcome]. */
+internal fun verifyPublicationOutcome(result: SdkWriteResult<PublishedVerificationLink>): VerifyPublicationOutcome =
+    when (result) {
+        is SdkWriteResult.Broadcast -> VerifyPublicationOutcome(
+            published = result.value,
+            mayHaveBeenSubmitted = false,
+            errorMessage = null
+        )
+        is SdkWriteResult.NotBroadcast -> VerifyPublicationOutcome(
+            published = null,
+            mayHaveBeenSubmitted = false,
+            errorMessage = "nothing published: ${result.reason}".take(VERIFY_ERROR_MESSAGE_MAX),
+            cause = result.cause
+        )
+        is SdkWriteResult.Ambiguous -> VerifyPublicationOutcome(
+            published = null,
+            mayHaveBeenSubmitted = true,
+            errorMessage = (result.cause.message ?: "Unknown error - ${result.cause.javaClass.simpleName}")
+                .take(VERIFY_ERROR_MESSAGE_MAX),
+            cause = result.cause
+        )
+    }
