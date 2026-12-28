@@ -1280,8 +1280,8 @@ internal fun planShieldedHistoryRows(
  *   unlock Core fee, when its protocol version took one, is inside its gross.
  * @param timestampMs the record time, or `<= 0` when unknown (shown as such).
  * @param statusRes "Pending" / "Failed" / "Unknown" / "Confirmed".
- * @param routeRes the kind's route ("Platform → Shielded", …), or null when the
- *   route is the destination ([platformActivityTypeText]).
+ * @param routeRes the kind's route ("Platform → Shielded", …), or null when it has none and
+ *   the Type text is chosen from the rest of the detail ([platformActivityTypeText]).
  * @param fromBalanceRes / [toBalanceRes] balance names for the From / To rows;
  *   null where the kind names none.
  * @param toAddress the counterparty's full address, or a funded foreign identity's
@@ -1299,6 +1299,8 @@ internal fun planShieldedHistoryRows(
  * @param shieldedTransfer a payment within the pool ([isShieldedTransfer]): a Received (2), a
  *   Sent (3) or a ShieldedSpend (7) to an Orchard address. The sheet's top icon is then the
  *   shield, not the direction arrow (the History row keeps [iconType]).
+ * @param identityShielded the entry is of an Identity Shielded account ([isIdentityShieldedAccount]);
+ *   a payment to a username names that balance in Type (a Sent has no [fromBalanceRes]).
  */
 data class PlatformActivityDetail(
     @StringRes val titleRes: Int,
@@ -1319,7 +1321,8 @@ data class PlatformActivityDetail(
     val identityId: String? = null,
     val restoredSpend: Boolean = false,
     val toRecipient: ShieldedTipRecipient? = null,
-    val shieldedTransfer: Boolean = false
+    val shieldedTransfer: Boolean = false,
+    val identityShielded: Boolean = false
 ) {
     /** Value-free: a detail carries amounts, addresses, ids and a memo, which must never reach a log. */
     override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, statusRes=$statusRes)"
@@ -1335,12 +1338,20 @@ fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
 
 /**
  * The sheet's "Type" text: the memo when there is one, else the route, else the
- * shortened destination, else the shielded balance's name — the Home row's route pill, except that an
- * Identity Shielded receipt's memo shows only here (its To row names the balance). Pure.
+ * shortened destination, else the shielded balance's name. This is the Home row's route pill,
+ * except that:
+ * - an Identity Shielded receipt's memo shows only here (its To row names the balance);
+ * - a payment with a recorded recipient ([PlatformActivityDetail.toRecipient]) shows the name of
+ *   the balance it was paid from ([PlatformActivityDetail.identityShielded]), where the pill shows
+ *   the shortened address: the sheet has the full address in its own row;
+ * - a Sent of Identity Shielded with neither a recipient nor an address reads "Shielded" here,
+ *   as its detail has no [PlatformActivityDetail.fromBalanceRes], and "Identity Shielded" there.
+ * Pure.
  */
 fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int) -> String): String =
     detail.memo?.takeIf { it.isNotBlank() }
         ?: detail.routeRes?.let(resolveString)
+        ?: detail.toRecipient?.let { resolveString(shieldedRouteRes(detail.identityShielded)) }
         ?: detail.toAddress?.let(::shortenForRow)
         ?: resolveString(shieldedRouteRes(detail.fromBalanceRes == R.string.username_pay_source_identity_shielded))
 
@@ -1382,7 +1393,8 @@ fun platformActivityDetailOf(
             ?.let { Base58.encode(it) },
         restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND,
         toRecipient = tipRecipient?.takeIf { ownTransfer == null && isNameableTipSend(entry) },
-        shieldedTransfer = isShieldedTransfer(entry)
+        shieldedTransfer = isShieldedTransfer(entry),
+        identityShielded = isIdentityShieldedAccount(entry.accountIndex)
     )
 }
 
