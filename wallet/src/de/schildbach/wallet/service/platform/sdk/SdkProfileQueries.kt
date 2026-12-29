@@ -49,53 +49,12 @@ interface SdkProfileSource {
     suspend fun searchProfiles(whereJson: String, orderByJson: String?, limit: Int): String?
 }
 
-/**
- * Production [SdkProfileSource]: boots the SDK on demand, fetches (and
- * caches, per SDK handle) the DashPay [org.dashfoundation.dashsdk.queries.DataContractRef],
- * and queries `sdk.documents`.
- */
+/** Production [SdkProfileSource] over [DashSdkDashPayDocumentSearch]. */
 internal class DashSdkProfileSource(
-    private val service: DashSdkService,
-    private val dashPayContractId: () -> Identifier?
+    private val documents: DashSdkDashPayDocumentSearch
 ) : SdkProfileSource {
-
-    private var cachedContract: org.dashfoundation.dashsdk.queries.DataContractRef? = null
-    private var cachedForSdk: org.dashfoundation.dashsdk.Sdk? = null
-
-    private suspend fun sdk(): org.dashfoundation.dashsdk.Sdk {
-        service.ensureStarted()
-        return checkNotNull(service.sdkOrNull()) { "SDK runtime missing after ensureStarted()" }
-    }
-
-    private suspend fun contract(sdk: org.dashfoundation.dashsdk.Sdk): org.dashfoundation.dashsdk.queries.DataContractRef {
-        synchronized(this) {
-            cachedContract?.takeIf { cachedForSdk === sdk }?.let { return it }
-        }
-        val id = checkNotNull(dashPayContractId()) { "DashPay contract id unavailable" }
-        val fetched = sdk.contracts.fetch(id.toString())
-        synchronized(this) {
-            // A racing fetch may have won; keep the first and close ours.
-            val existing = cachedContract?.takeIf { cachedForSdk === sdk }
-            if (existing != null) {
-                fetched.close()
-                return existing
-            }
-            cachedContract = fetched
-            cachedForSdk = sdk
-            return fetched
-        }
-    }
-
-    override suspend fun searchProfiles(whereJson: String, orderByJson: String?, limit: Int): String? {
-        val sdk = sdk()
-        return sdk.documents.search(
-            contract = contract(sdk),
-            documentType = SdkProfileMapping.DOCUMENT_TYPE,
-            whereJson = whereJson,
-            orderByJson = orderByJson,
-            limit = limit
-        )
-    }
+    override suspend fun searchProfiles(whereJson: String, orderByJson: String?, limit: Int): String? =
+        documents.search(SdkProfileMapping.DOCUMENT_TYPE, whereJson, orderByJson, limit)
 }
 
 /**
@@ -330,8 +289,10 @@ class SdkProfileQueries internal constructor(
         systemContractIds: SystemContractIds
     ) : this(
         source = DashSdkProfileSource(
-            sdkService,
-            { systemContractIds.contractId(SystemContractIds.DASHPAY) }
+            DashSdkDashPayDocumentSearch(
+                sdkService,
+                { systemContractIds.contractId(SystemContractIds.DASHPAY) }
+            )
         )
     )
 

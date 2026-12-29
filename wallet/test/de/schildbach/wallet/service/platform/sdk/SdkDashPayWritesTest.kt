@@ -19,6 +19,7 @@ package de.schildbach.wallet.service.platform.sdk
 
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -37,9 +38,10 @@ import org.junit.Test
  * no-double-broadcast decision table. No native calls; the SDK write
  * surface is faked via [SdkDashPayWriteSource].
  *
- * Invariant under test: the dashj fallback (a [SdkWriteResult.NotBroadcast]
- * return) is produced ONLY on outcomes where the SDK provably submitted
- * nothing; every unprovable failure is [SdkWriteResult.Ambiguous].
+ * Invariant under test: [SdkWriteResult.NotBroadcast] (the profile write's
+ * dashj fallback; for a contact request, "not sent, sending again is safe")
+ * is produced ONLY on outcomes where the SDK provably submitted nothing;
+ * every unprovable failure is [SdkWriteResult.Ambiguous].
  */
 class SdkDashPayWritesTest {
 
@@ -795,11 +797,10 @@ class SdkDashPayWritesTest {
     // ── Preflight: everything before the broadcast is NotBroadcast ───────
 
     @Test
-    fun flagOff_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
+    fun profileWrite_flagOff_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
         val source = readySource()
         val writes = writes(source, enabled = false)
 
-        assertTrue(writes.sendContactRequest(ownUserId, toUserId) is SdkWriteResult.NotBroadcast)
         assertTrue(
             writes.createOrUpdateProfile(ownUserId, "d", null, null, null, false, true)
                 is SdkWriteResult.NotBroadcast
@@ -808,12 +809,31 @@ class SdkDashPayWritesTest {
     }
 
     @Test
-    fun flagReadFailure_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
+    fun profileWrite_flagReadFailure_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
         val source = readySource()
         val writes = writes(source, enabled = null)
 
-        assertTrue(writes.sendContactRequest(ownUserId, toUserId) is SdkWriteResult.NotBroadcast)
+        assertTrue(
+            writes.createOrUpdateProfile(ownUserId, "d", null, null, null, false, true)
+                is SdkWriteResult.NotBroadcast
+        )
         assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
+    }
+
+    @Test
+    fun contactRequest_consultsNoFlag_itIsSentWithTheFlagOffOrUnreadable() = runBlocking {
+        // The SDK is the only writer of a contact request: a flag that is off, or cannot be
+        // read, must not turn the send into "not sent" when nothing else would send it.
+        for (flag in listOf(false, null)) {
+            val source = readySource()
+            val config = config(flag)
+
+            val result = SdkDashPayWrites(source, config).sendContactRequest(ownUserId, toUserId)
+
+            assertTrue("flag=$flag", result is SdkWriteResult.Broadcast)
+            assertEquals("flag=$flag", 1, source.broadcastCalls)
+            coVerify(exactly = 0) { config.get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) }
+        }
     }
 
     @Test
@@ -968,7 +988,7 @@ class SdkDashPayWritesTest {
     // toUserId = the requester), so the accept write is served by the same
     // facade method. These tests lock in that contract: the reciprocal
     // direction maps ids exactly like a plain send, and a pre-broadcast SDK
-    // rejection of the reciprocal still falls back cleanly to dashj.
+    // rejection of the reciprocal is "not sent", never "may be sent".
 
     @Test
     fun acceptDirection_reciprocalSend_isBroadcast_withRequesterAsRecipient() = runBlocking {
@@ -985,10 +1005,10 @@ class SdkDashPayWritesTest {
     }
 
     @Test
-    fun acceptDirection_preBroadcastRejection_isNotBroadcast_dashjFallbackSafe() = runBlocking {
+    fun acceptDirection_preBroadcastRejection_isNotBroadcast_safeToSendAgain() = runBlocking {
         // If the SDK ever rejects a reciprocal send pre-broadcast (e.g. it
-        // wants its dedicated accept API instead), the accept flow must fall
-        // back to the unchanged dashj path — not error out.
+        // wants its dedicated accept API instead), the accept flow must learn
+        // that nothing was sent, not that the outcome is unknown.
         val requesterUserId = Identifier.from(ByteArray(32) { 7 }).toString()
         val source = readySource().apply {
             onSendContactRequest = { _, _, _ ->
@@ -1002,7 +1022,7 @@ class SdkDashPayWritesTest {
     }
 
     @Test
-    fun broadcastValidationFailure_isNotBroadcast_dashjFallbackSafe() = runBlocking {
+    fun broadcastValidationFailure_isNotBroadcast_safeToSendAgain() = runBlocking {
         val source = readySource().apply {
             onSendContactRequest = { _, _, _ -> throw DashSdkError.InvalidParameter("bad recipient") }
         }
@@ -1013,9 +1033,10 @@ class SdkDashPayWritesTest {
     }
 
     @Test
-    fun acceptDirection_keystoreAuthWindowExpiry_isNotBroadcast_dashjFallbackSafe() = runBlocking {
-        // Pressing Accept outside the 30 s Keystore auth window must fall
-        // back to the legacy dashj path instead of dead-ending as Ambiguous.
+    fun acceptDirection_keystoreAuthWindowExpiry_isNotBroadcast_safeToSendAgain() = runBlocking {
+        // Pressing Accept outside the 30 s Keystore auth window signs nothing,
+        // so it must read as "not sent" (accept again after unlocking), not
+        // dead-end as Ambiguous.
         val requesterUserId = Identifier.from(ByteArray(32) { 7 }).toString()
         val source = readySource().apply {
             onSendContactRequest = { _, _, _ ->
@@ -1059,7 +1080,7 @@ class SdkDashPayWritesTest {
     @Test
     fun everyOutcome_makesAtMostOneBroadcastAttempt() = runBlocking {
         // The facade must never retry internally — retries are the caller's
-        // (and only for NotBroadcast, via the dashj path).
+        // (and only for NotBroadcast).
         val outcomes = listOf<(String, ByteArray, ByteArray) -> Unit>(
             { _, _, _ -> },
             { _, _, _ -> throw DashSdkError.InvalidParameter("x") },

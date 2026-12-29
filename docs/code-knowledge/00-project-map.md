@@ -324,10 +324,12 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   existing identity via DIP-9 discovery, and stores identity private keys (`ensureIdentityKeysSignable`).
   Single-flight (`Mutex`), idempotent latch, **never throws** (except cancellation), never prompts — callers pass a
   `WalletUnlock`.
-- **Reads:** `SdkProfileQueries` returns `null` when the SDK must not be used (flag off, bootstrap failure, native
-  failure, malformed payload, **6 s timeout**) and the caller then runs the legacy dashj-platform code. The 6 s
-  budget and why it exists (mainnet DAPI nodes with expired TLS certs):
-  `service/platform/sdk/SdkPlatformQueryBudget.kt`.
+- **Reads:** `SdkProfileQueries` (DashPay profiles) and `SdkContactRequestQueries` (the contact request just
+  sent) have **no legacy route and no flag**: `null` is *unknown* (bootstrap failure, native failure, no payload,
+  an unreadable payload, an answer about another identity, 45 s timeout), never "no profile" or "no request", and
+  each call site fails its pass instead of storing a blank. The budgets and why they exist:
+  `service/platform/sdk/SdkPlatformQueryBudget.kt`. The contact sync still reads contact requests through the
+  legacy client.
   `SdkUsernameQueries` (DPNS resolve, search, an identity's names) and `SdkVotingQueries` (a contested name's
   vote state) have **no legacy route and no flag**: their `null` means *unknown*, each call site turns it into
   its own error (`PlatformRepo.getUsername` returns `Resource.error`, `getVoteContendersOrThrow` and the other
@@ -337,9 +339,16 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   `SdkIdentityVerifyQueries` (a contender's verification link) is the same: no legacy route, no flag, 45 s bound
   (`SDK_VERIFY_LINK_READ_TIMEOUT_MS`). On unknown the voting list keeps the link it has stored, the reconciler
   waits, and identity recovery throws (`verificationUrlOrThrow`).
-- **Writes:** `SdkDashPayWrites` (contact requests, profiles) behind `USE_KOTLIN_SDK_DASHPAY_WRITES`, called from
-  `PlatformDocumentBroadcastService` (`service/platform/PlatformBroadcastService.kt:161`, `:411`).
-  The verification-link write (`SdkIdentityVerifyWrites`, `:296`) has **no legacy route and no flag**:
+- **Writes:** `SdkDashPayWrites` (contact requests, profiles), called from `PlatformDocumentBroadcastService`
+  (`service/platform/PlatformBroadcastService.kt`). The profile write is behind `USE_KOTLIN_SDK_DASHPAY_WRITES`
+  with a dashj fallback. Sending a contact request has **no legacy route and no flag**: `NotBroadcast` throws
+  `ContactRequestNotSentException` (nothing was submitted, sending again is safe), which
+  `SendContactRequestWorker` retries up to 5 times, 10 s linear backoff (`retriesFailedSend`: the bind or the
+  DashPay key provisioning the failed attempt started usually finishes meanwhile). `Ambiguous` throws the SDK's
+  error and is never retried. Once the SDK confirms the send nothing may fail it: the request is read back through
+  the SDK and stored and the contact's profile refreshed, all under one 30 s cap, and the contact sync is asked to
+  do the rest (the dashj receiving key chain, through its key-chain repair, and the row when it was not stored).
+  The verification-link write (`SdkIdentityVerifyWrites`) has **no legacy route and no flag**:
   `broadcastIdentityVerify` returns the SDK's `SdkWriteResult` and never throws it. `NotBroadcast` leaves the
   obligation pending, and only `Ambiguous` is recorded as uncertain (`BroadcastIdentityVerifyWorker`). Because
   nothing else can make this write, its bind skips the flag check (`SdkWalletBinder.bindForSdkOnlyWriteInBackground`)

@@ -144,6 +144,15 @@ internal const val SDK_DPNS_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
 internal const val SDK_PROFILE_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
 
 /**
+ * Wall-clock ceiling for ONE Kotlin-SDK DashPay contact-request round trip in
+ * [SdkContactRequestQueries].
+ *
+ * No legacy fallback, so the same bound as [SDK_DPNS_READ_TIMEOUT_MS] and for
+ * the same reason. A timeout is unknown, never "no request was sent".
+ */
+internal const val SDK_CONTACT_REQUEST_READ_TIMEOUT_MS = SDK_IDENTITY_READ_TIMEOUT_MS
+
+/**
  * Wall-clock ceiling for ONE Kotlin-SDK contested-name round trip in
  * [SdkVotingQueries] (a name's vote state, and the devnet recovery listing).
  *

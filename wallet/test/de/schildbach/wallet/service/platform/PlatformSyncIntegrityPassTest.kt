@@ -25,6 +25,7 @@ import de.schildbach.wallet.service.platform.sdk.DpnsName
 import de.schildbach.wallet.service.platform.sdk.PlatformProfile
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
+import de.schildbach.wallet.ui.dashpay.OnContactsUpdated
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -43,6 +44,7 @@ import org.dashj.platform.sdk.client.ClientAppDefinition
 import org.dashj.platform.sdk.platform.Contracts
 import org.dashj.platform.sdk.platform.Documents
 import org.dashj.platform.sdk.platform.Platform
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -274,5 +276,33 @@ class PlatformSyncIntegrityPassTest {
             )
         }
         verify(exactly = 0) { platform.profiles }
+    }
+
+    @Test
+    fun aListenerThatLeavesWhileTheListenersAreTold_doesNotBreakTheDispatch() {
+        // Screens remove themselves on the main thread while a sync or a send tells the
+        // listeners on another. The dispatch must neither throw nor skip the ones that stay.
+        val service = service()
+        val told = ArrayList<String>()
+        lateinit var leaving: OnContactsUpdated
+        leaving = object : OnContactsUpdated {
+            override fun onContactsUpdated() {
+                told.add("leaving")
+                service.removeContactsUpdatedListener(leaving)
+            }
+        }
+        service.addContactsUpdatedListener(leaving)
+        for (name in listOf("second", "third")) {
+            service.addContactsUpdatedListener(object : OnContactsUpdated {
+                override fun onContactsUpdated() {
+                    told.add(name)
+                }
+            })
+        }
+
+        service.fireContactsUpdatedListeners()
+        service.fireContactsUpdatedListeners()
+
+        assertEquals(listOf("leaving", "second", "third", "second", "third"), told)
     }
 }

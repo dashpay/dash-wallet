@@ -108,6 +108,7 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.slf4j.MarkerFactory
 import java.util.Date
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -494,7 +495,9 @@ class PlatformSynchronizationService @Inject constructor(
      */
     private val identityDiscoverySince = AtomicLong(0L)
 
-    private val onContactsUpdatedListeners = arrayListOf<OnContactsUpdated>()
+    // Screens add and remove themselves on the main thread while a sync or a send dispatches on
+    // another: iteration must not see the list change under it.
+    private val onContactsUpdatedListeners = CopyOnWriteArrayList<OnContactsUpdated>()
     private val onPreBlockContactListeners = arrayListOf<OnPreBlockProgressListener>()
     private var lastPreBlockStage: PreBlockStage = PreBlockStage.None
     // TODO: cancel these on shutdown?

@@ -24,11 +24,14 @@ import androidx.work.workDataOf
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import de.schildbach.wallet.WalletApplication
+import de.schildbach.wallet.service.platform.ContactRequestNotSentException
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
 import de.schildbach.wallet.service.work.BaseWorker
+import kotlinx.coroutines.CancellationException
 import org.bitcoinj.crypto.KeyCrypterException
 import org.bouncycastle.crypto.params.KeyParameter
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import org.slf4j.LoggerFactory
 
 @HiltWorker
 class SendContactRequestWorker @AssistedInject constructor(
@@ -50,6 +53,29 @@ class SendContactRequestWorker @AssistedInject constructor(
         fun extractToUserId(date: Data): String? {
             return date.getString(KEY_TO_USER_ID)
         }
+
+        /**
+         * Attempts allowed after a send that submitted nothing before the request fails for
+         * good. With the 10 s linear backoff [SendContactRequestOperation] sets, the retries
+         * span about two and a half minutes.
+         */
+        const val MAX_NOT_SENT_RETRIES = 5
+
+        /**
+         * Whether a send that failed with [failure] on attempt [runAttemptCount] (0-based) is
+         * made again. Pure.
+         *
+         * Only [ContactRequestNotSentException] is: nothing was submitted, so a second request
+         * cannot duplicate the first, and the usual causes pass on their own (the wallet is
+         * still binding to the SDK, or the identity's DashPay key is being provisioned, both
+         * started by the attempt that failed). Nothing else would send the request later:
+         * the one to an inviter is enqueued once, with no screen showing its failure. Any other
+         * failure may have submitted the request and is never sent again here.
+         */
+        fun retriesFailedSend(failure: Exception, runAttemptCount: Int): Boolean =
+            failure is ContactRequestNotSentException && runAttemptCount < MAX_NOT_SENT_RETRIES
+
+        private val log = LoggerFactory.getLogger(SendContactRequestWorker::class.java)
     }
 
     override suspend fun doWorkWithBaseProgress(): Result {
@@ -73,7 +99,13 @@ class SendContactRequestWorker @AssistedInject constructor(
                     KEY_USER_ID to sendContactRequestResult.userId,
                     KEY_TO_USER_ID to sendContactRequestResult.toUserId
             ))
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
+            if (retriesFailedSend(ex, runAttemptCount)) {
+                log.info("Contact Request: not sent (attempt {}); retrying: {}", runAttemptCount, ex.message)
+                return Result.retry()
+            }
             analytics.logError(ex, "Contact Request: failed to send contact request")
             Result.failure(workDataOf(
                     KEY_ERROR_MESSAGE to formatExceptionMessage("send contact request", ex)))

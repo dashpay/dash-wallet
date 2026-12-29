@@ -356,11 +356,11 @@ internal class DashSdkDashPayKeyProvisionSource(
  * ## Trigger, idempotency and cost
  *
  * Driven lazily from [SdkDashPayWrites]'s contact-request preflight — the one
- * write that needs the key — and therefore only when
- * `USE_KOTLIN_SDK_DASHPAY_WRITES` is on, the wallet is bound and the identity
- * is managed. It is FIRE-AND-FORGET: the triggering contact request is NOT
- * blocked; it takes the unchanged dashj fallback while the transition lands,
- * and the NEXT contact request routes through the SDK.
+ * write that needs the key — and therefore only when the wallet is bound and
+ * the identity is managed. It is FIRE-AND-FORGET: the triggering contact
+ * request does not wait for it and is NOT sent (there is no dashj path to
+ * take meanwhile); a request made once the transition has landed goes
+ * through.
  *
  * Idempotency is guaranteed by the DETECTION itself, not by a flag: a
  * successful update makes the SDK persist the pair's `public_keys` rows
@@ -371,10 +371,14 @@ internal class DashSdkDashPayKeyProvisionSource(
  * [Mutex]-guarded in-flight set makes concurrent triggers single-flight.
  *
  * An `IdentityUpdateTransition` costs credits from the identity's own balance,
- * so failures must not spam:
+ * so an update that may have been submitted must not be repeated:
  * - [SdkWriteResult.NotBroadcast] (provably pre-broadcast — validation,
- *   derive/store failure, insufficient credits) is retryable but capped at
- *   [MAX_ATTEMPTS] per process;
+ *   derive/store failure, insufficient credits) submitted nothing and spent
+ *   nothing, so the next contact request starts another run, however many
+ *   failed before. There is no cap: a contact request has no dashj path, so
+ *   an identity that stopped trying (a device locked through a few attempts)
+ *   could not send one for the rest of the process. Runs are single-flight
+ *   and only a contact request starts one;
  * - [SdkWriteResult.Ambiguous] (the transition MAY have landed) is STICKY for
  *   the process — never re-submitted, because a duplicate keyId would be
  *   rejected on chain after paying the fee. The next process start re-reads
@@ -418,7 +422,7 @@ class SdkDashPayKeyProvisioning internal constructor(
         /** [count] retryable failures so far. */
         data class Retryable(val count: Int) : Memo()
 
-        /** Terminal for this process (ambiguous outcome or attempts exhausted). */
+        /** Terminal for this process: the update may have been submitted. */
         data class Blocked(val reason: String) : Memo()
     }
 
@@ -505,13 +509,15 @@ class SdkDashPayKeyProvisioning internal constructor(
                 is SdkWriteResult.Broadcast -> Memo.Satisfied
                 is SdkWriteResult.Ambiguous ->
                     Memo.Blocked("outcome unconfirmed — never re-submitted this process")
+                // Nothing was submitted: the next request may try again, with no cap (see the
+                // class KDoc). The count is kept for the log only.
                 is SdkWriteResult.NotBroadcast -> {
                     val attempts = ((outcomes[key] as? Memo.Retryable)?.count ?: 0) + 1
-                    if (attempts >= MAX_ATTEMPTS) {
-                        Memo.Blocked("gave up after $attempts attempt(s): ${result.reason}")
-                    } else {
-                        Memo.Retryable(attempts)
-                    }
+                    log.info(
+                        "DashPay key provisioning for {}… has failed {} time(s) before submitting",
+                        key.take(8), attempts
+                    )
+                    Memo.Retryable(attempts)
                 }
             }
         }
@@ -650,7 +656,7 @@ class SdkDashPayKeyProvisioning internal constructor(
                         is SdkWriteResult.NotBroadcast -> {
                             log.warn(
                                 "DashPay key provisioning for {}… rejected pre-broadcast; contact requests " +
-                                    "keep using the dashj fallback",
+                                    "are not sent until a later run succeeds",
                                 idHex.take(8), t
                             )
                             classified
@@ -686,12 +692,5 @@ class SdkDashPayKeyProvisioning internal constructor(
 
     companion object {
         private val log = LoggerFactory.getLogger(SdkDashPayKeyProvisioning::class.java)
-
-        /**
-         * Retryable (provably pre-broadcast) provisioning attempts allowed per
-         * process. Bounds the credit spend of a persistently failing identity
-         * without wedging a wallet that hits one transient failure.
-         */
-        internal const val MAX_ATTEMPTS = 3
     }
 }

@@ -23,7 +23,9 @@ import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.CastVoteResult
+import de.schildbach.wallet.service.platform.sdk.PlatformContactRequest
 import de.schildbach.wallet.service.platform.sdk.PublishedVerificationLink
+import de.schildbach.wallet.service.platform.sdk.SdkContactRequestQueries
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
 import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyWrites
 import de.schildbach.wallet.service.platform.sdk.SdkMasternodeQueries
@@ -34,21 +36,17 @@ import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
 import de.schildbach.wallet.service.platform.sdk.UsernameVoteChoice
 import de.schildbach.wallet.service.platform.sdk.WalletUnlock
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
-import org.bitcoinj.core.Context
 import org.bitcoinj.core.ECKey
 import org.bitcoinj.core.KeyId
-import org.bitcoinj.evolution.EvolutionContact
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.bouncycastle.crypto.params.KeyParameter
 import de.schildbach.wallet.data.WalletData
 import org.dash.wallet.common.services.analytics.AnalyticsConstants
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.services.analytics.AnalyticsTimer
-import org.dashj.platform.dashpay.ContactRequest
-import org.dashj.platform.dashpay.RetryDelayType
 import org.dashj.platform.dashpay.callback.WalletSignerCallback
-import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -67,6 +65,16 @@ interface PlatformBroadcastService {
         avatarBytes: ByteArray? = null
     ): DashPayProfile
     suspend fun sendContactRequest(toUserId: String): DashPayContactRequest
+
+    /**
+     * Sends a contact request to identity [toUserId], through the Kotlin SDK only. One attempt.
+     *
+     * Returns the request once it is on Platform: the stored row, or a provisional one (ids
+     * only, not stored) when the request could not be read back and the contact sync is left to
+     * store it. Throws [ContactRequestNotSentException] when nothing was submitted (sending
+     * again is safe), and the SDK's error when the request may have been submitted.
+     * [encryptionKey] only lets the wallet (re)bind to the SDK in the background.
+     */
     suspend fun sendContactRequest(toUserId: String, encryptionKey: KeyParameter): DashPayContactRequest
 
     /**
@@ -95,6 +103,13 @@ interface PlatformBroadcastService {
     ): List<CastVoteResult>
 }
 
+/**
+ * A contact request that was not submitted: [reason] says why. Nothing is on Platform, so sending
+ * it again is safe.
+ */
+class ContactRequestNotSentException(val reason: String, cause: Throwable? = null) :
+    Exception("contact request not sent: $reason", cause)
+
 class PlatformDocumentBroadcastService @Inject constructor(
     val dashSystemService: DashSystemService,
     val platform: PlatformService,
@@ -108,19 +123,27 @@ class PlatformDocumentBroadcastService @Inject constructor(
     val sdkWalletBinder: SdkWalletBinder,
     val sdkMasternodeQueries: SdkMasternodeQueries,
     val sdkVoteCasting: SdkVoteCasting,
-    val sdkProfileQueries: SdkProfileQueries
+    val sdkProfileQueries: SdkProfileQueries,
+    val sdkContactRequestQueries: SdkContactRequestQueries
 ) : PlatformBroadcastService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformDocumentBroadcastService::class.java)
 
         /**
-         * Hard cap on the post-send reconcile fetch. The send has already
-         * succeeded when this runs, so the only thing at stake is whether the
+         * Hard cap on the bookkeeping after a send: the read-back, the row
+         * and the contact's profile together. The send has already succeeded
+         * when this runs, so the only thing at stake is whether the
          * bookkeeping happens now or on the next contact sync — never worth
          * minutes of spinner. Propagation normally resolves in the first
-         * watch attempt or two (~1-3 s).
+         * attempt or two (~1-3 s).
          */
         const val SDK_SEND_RECONCILE_CAP_MS = 30_000L
+
+        /** How often the sent request is read back before the contact sync is left to find it. */
+        const val SENT_REQUEST_READ_ATTEMPTS = 10
+
+        /** The pause between two read-backs of the sent request. */
+        const val SENT_REQUEST_READ_DELAY_MS = 1_000L
     }
 
     @Throws(Exception::class)
@@ -138,165 +161,104 @@ class PlatformDocumentBroadcastService @Inject constructor(
 
     @Throws(Exception::class)
     override suspend fun sendContactRequest(toUserId: String, encryptionKey: KeyParameter): DashPayContactRequest {
-        // getContactIdentity (not identities.get) tolerates the legacy dashj
-        // identity cache being unable to CBOR-serialize a v4.1 identity — e.g.
-        // an iOS username being ACCEPTED here (accept is this reciprocal
-        // sendContactRequest). identities.get fetches the identity fine but its
-        // storeIdentity cache write throws "No converter for ...", losing the
-        // fetched identity and aborting the accept before any broadcast (SDK or
-        // dashj) is even attempted. Both branches below need this identity, so
-        // recovering it uncached fixes the SDK Broadcast path and the dashj
-        // fallback alike.
-        val potentialContactIdentity = platform.getContactIdentity(Identifier.from(toUserId))
-        // NEVER string-interpolate a legacy dashj Identity/BaseObject: its
-        // toString() routes through hashCode() -> CBOR toBuffer(), which throws
-        // "No converter for ..." on v4.x contract-bound identities (the exact
-        // crash getContactIdentity above just recovered from). Log the id only.
-        log.info("potential contact identity: ${potentialContactIdentity?.id}")
-        val blockchainIdentity = identityRepository.blockchainIdentity
-            ?: throw IllegalStateException("blockchain identity not available; ensure identity is loaded before calling PlatformBroadcastService.sendContactRequest")
+        // An identity that is not loaded, or is loaded without its id yet, has sent nothing.
+        val ownUserId = identityRepository.blockchainIdentity?.uniqueIdStringOrNull()
+            ?: throw ContactRequestNotSentException("the identity is not loaded")
 
-        // Phase 3f: opportunistic background (re)bind — this call site
-        // already holds the wallet decrypt key, so a bind that failed (or
-        // never ran) at platform-sync start is healed here and the NEXT
-        // write can take the SDK path. Fire-and-forget: never blocks or
-        // fails this broadcast; inert unless a USE_KOTLIN_SDK_* flag is on.
-        sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(encryptionKey))
+        // Opportunistic background (re)bind: this call site holds the wallet decrypt key, so a
+        // bind that failed (or never ran) at platform-sync start is healed here and the NEXT
+        // request can be sent. Fire-and-forget, and whatever the Kotlin-SDK flags say: this
+        // write has no other client, so with every flag off nothing else would bind the wallet.
+        sdkWalletBinder.bindForSdkOnlyWriteInBackground(WalletUnlock.EncryptionKey(encryptionKey))
 
-        // Phase 3e/3g (docs/kotlin-sdk-migration-plan.md): DashPay write path
-        // behind USE_KOTLIN_SDK_DASHPAY_WRITES (default off). This single
-        // routing also covers ACCEPTING an incoming contact request — in this
-        // app "accept" is exactly this reciprocal sendContactRequest (all
-        // accept UI actions funnel here via SendContactRequestWorker); the
-        // direction-specific bookkeeping (sending keychain + incoming DB row)
-        // is done by PlatformSyncService when the incoming request is synced,
-        // independent of which stack broadcasts the reciprocal. The result is
-        // three-valued to keep the no-double-broadcast invariant:
-        // NotBroadcast → the SDK definitively submitted nothing, run the
-        // dashj path below unchanged; Broadcast → the request is on
-        // Platform, reconcile local state from it and do NOT run dashj;
-        // Ambiguous → surface the failure exactly like a dashj broadcast
-        // failure — never retry via dashj in the same call.
-        when (val sdkResult = sdkDashPayWrites.sendContactRequest(blockchainIdentity.uniqueIdString, toUserId)) {
-            is SdkWriteResult.Broadcast -> {
-                log.info("contact request sent via Kotlin SDK; reconciling from platform")
-                // The SDK confirmed the broadcast, so the document is
-                // committed and NOTHING on this reconcile path may fail or
-                // stall the operation. The uncapped watch below used to grind
-                // for minutes (legacy CBOR identity-cache rejections driving
-                // fetch retries and repeated quorum searches) with the user
-                // on a spinner — and then THROW — for a send that had
-                // already succeeded.
-                val document = try {
-                    withTimeoutOrNull(SDK_SEND_RECONCILE_CAP_MS) {
-                        platform.contactRequests.watchContactRequest(
-                            Identifier.from(blockchainIdentity.uniqueIdString),
-                            Identifier.from(toUserId),
-                            10,
-                            1000,
-                            RetryDelayType.LINEAR
-                        )
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    log.warn("post-send reconcile fetch failed; deferring to contact sync (non-fatal)", e)
-                    null
-                }
-                if (document != null) {
-                    return finalizeSentContactRequest(
-                        ContactRequest(document),
-                        blockchainIdentity,
-                        potentialContactIdentity!!,
-                        toUserId,
-                        encryptionKey
-                    )
-                }
-                // Success-with-deferred-reconcile: the request is on Platform
-                // but could not be fetched back in time. The contact sync pass
-                // performs this exact bookkeeping (row insert, DIP-15 sending
-                // keychain, listeners) from the fetched document — prompt it
-                // and report success. The returned row is provisional, for the
-                // caller's success payload (userId/toUserId) only; it is NOT
-                // persisted — the persisted row must come from the real
-                // document, which carries the key indices and accountReference.
-                log.warn(
-                    "contact request is on Platform but was not reconciled within {} ms; deferring to contact sync",
-                    SDK_SEND_RECONCILE_CAP_MS
-                )
-                platformSyncService.requestContactUpdate()
-                return DashPayContactRequest(
-                    userId = blockchainIdentity.uniqueIdString,
-                    toUserId = toUserId,
-                    accountReference = 0,
-                    encryptedPublicKey = ByteArray(0),
-                    senderKeyIndex = 0,
-                    recipientKeyIndex = 0,
-                    timestamp = System.currentTimeMillis(),
-                    encryptedAccountLabel = null,
-                    autoAcceptProof = null
-                )
+        // The Kotlin SDK is the only writer. This also covers ACCEPTING an incoming request: in
+        // this app "accept" is this reciprocal send (every accept action funnels here through
+        // SendContactRequestWorker), and the bookkeeping for the incoming half is done by
+        // PlatformSyncService when that request is synced.
+        when (val sdkResult = sdkDashPayWrites.sendContactRequest(ownUserId, toUserId)) {
+            is SdkWriteResult.NotBroadcast -> {
+                log.warn("contact request not sent: {}", sdkResult.reason)
+                // One cause is an SDK wallet that does not manage the identity after its
+                // discovery retry gave up. Nothing else here would look for the identity again,
+                // so ask for one more scan; the binder ignores the request in every other case.
+                sdkWalletBinder.rearmIdentityDiscovery()
+                // There is no second client to run: the caller learns that nothing was sent.
+                throw ContactRequestNotSentException(sdkResult.reason, sdkResult.cause)
             }
             is SdkWriteResult.Ambiguous -> {
-                log.error(
-                    "SDK contact request outcome ambiguous (may be broadcast); surfacing error " +
-                        "without dashj retry"
-                )
+                log.error("SDK contact request outcome ambiguous (may be broadcast); surfacing the error")
                 throw sdkResult.cause as? Exception ?: RuntimeException(sdkResult.cause)
             }
-            is SdkWriteResult.NotBroadcast -> {
-                // Fall through to the unchanged dashj path.
-            }
+            is SdkWriteResult.Broadcast -> log.info("contact request sent via Kotlin SDK; reading it back")
         }
 
-        // The legacy create below signs with the identity's HIGH/AUTHENTICATION key, resolved
-        // through AuthenticationKeyChain.findKeyFromPubKey — which only knows keys ISSUED on
-        // the BLOCKCHAIN_IDENTITY chain. SDK-created identities that were handed to dashj via
-        // the restore path have none issued (the chain has lookahead 0), so signing fails with
-        // "signer callback returned 0". Backfill any missing chain keys here; this repairs
-        // wallets restored before the fix in RestoreIdentityWorker and is a no-op otherwise.
-        platformRepo.ensureIdentityChainKeys(blockchainIdentity.identity, encryptionKey)
-
-        // Create Contact Request
-        val timer = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_CONTACT_REQUEST_SEND)
-        val cr = platform.contactRequests.create(blockchainIdentity, potentialContactIdentity!!, encryptionKey)
-        timer.logTiming()
-        log.info("contact request sent")
-
-        return finalizeSentContactRequest(cr, blockchainIdentity, potentialContactIdentity, toUserId, encryptionKey)
+        // The SDK confirmed the broadcast, so the request is on Platform and NOTHING below may
+        // fail or stall the operation: a caller told of a failure here would send again a
+        // request that exists. The bookkeeping is capped as a whole and contained, and whatever
+        // it could not do is left to the contact sync.
+        var stored: DashPayContactRequest? = null
+        try {
+            withTimeoutOrNull(SDK_SEND_RECONCILE_CAP_MS) {
+                val row = readBackSentContactRequest(ownUserId, toUserId)?.toDashPayContactRequest()
+                    ?: return@withTimeoutOrNull
+                identityRepository.updateDashPayContactRequest(row)
+                stored = row
+                platformRepo.updateDashPayProfile(toUserId)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("recording the sent contact request failed; deferring to contact sync (non-fatal)", e)
+        }
+        if (stored == null) {
+            log.warn(
+                "contact request is on Platform but was not stored within {} ms; deferring to contact sync",
+                SDK_SEND_RECONCILE_CAP_MS
+            )
+        }
+        // The contact sync does the rest, and all of it when the request was not stored: the
+        // wallet's receiving key chain for this contact (its key-chain repair adds it for a
+        // stored sent request that has none), a profile that is missing and, for a request that
+        // is not stored yet, the row. Asked for before the listeners, which are not the wallet's
+        // code and must not stand between a sent request and its key chain.
+        platformSyncService.requestContactUpdate()
+        if (stored != null) {
+            try {
+                platformSyncService.fireContactsUpdatedListeners()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.warn("a contacts listener failed after a sent contact request (non-fatal)", e)
+            }
+        }
+        // A request that was not stored is reported with a provisional row, for the caller's
+        // success payload (userId/toUserId) only. It is NOT stored: the stored row must come
+        // from the real document, which carries the key indices and the account reference.
+        return stored ?: DashPayContactRequest(
+            userId = ownUserId,
+            toUserId = toUserId,
+            accountReference = 0,
+            encryptedPublicKey = ByteArray(0),
+            senderKeyIndex = 0,
+            recipientKeyIndex = 0,
+            timestamp = System.currentTimeMillis(),
+            encryptedAccountLabel = null,
+            autoAcceptProof = null
+        )
     }
 
     /**
-     * Post-broadcast bookkeeping shared by the dashj and Kotlin-SDK contact
-     * request paths (extracted unchanged from the dashj flow): add the
-     * DIP-15 receiving friendship keychain for this contact if missing,
-     * refresh bloom filters, persist the request + contact profile, and
-     * notify listeners.
+     * The request [ownUserId] just sent to [toUserId], read through the Kotlin SDK. A node may
+     * answer before it has the request, and an answer may be unknown, so the read is repeated up
+     * to [SENT_REQUEST_READ_ATTEMPTS] times, [SENT_REQUEST_READ_DELAY_MS] apart. Null when no
+     * attempt returned it.
      */
-    private suspend fun finalizeSentContactRequest(
-        cr: ContactRequest,
-        blockchainIdentity: org.dashj.platform.dashpay.BlockchainIdentity,
-        potentialContactIdentity: org.dashj.platform.dpp.identity.Identity,
-        toUserId: String,
-        encryptionKey: KeyParameter
-    ): DashPayContactRequest {
-        // add our receiving from this contact keychain if it doesn't exist
-        val contact = EvolutionContact(blockchainIdentity.uniqueIdString, toUserId)
-
-        if (!walletDataProvider.wallet!!.hasReceivingKeyChain(contact)) {
-            Context.propagate(walletDataProvider.wallet!!.context)
-            blockchainIdentity.addPaymentKeyChainFromContact(potentialContactIdentity, cr, encryptionKey)
-
-            // update bloom filters now on main thread
-            platformSyncService.postUpdateBloomFilters()
+    private suspend fun readBackSentContactRequest(ownUserId: String, toUserId: String): PlatformContactRequest? {
+        repeat(SENT_REQUEST_READ_ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(SENT_REQUEST_READ_DELAY_MS)
+            sdkContactRequestQueries.sentContactRequestOrNull(ownUserId, toUserId)?.orElse(null)?.let { return it }
         }
-
-        log.info("contact request: $cr")
-        val dashPayContactRequest = DashPayContactRequest.fromDocument(cr)
-        identityRepository.updateDashPayContactRequest(dashPayContactRequest) // update the database since the cr was accepted
-        platformRepo.updateDashPayProfile(toUserId) // update the profile
-        platformSyncService.fireContactsUpdatedListeners() // trigger listeners
-        return dashPayContactRequest
+        return null
     }
 
     override suspend fun broadcastIdentityVerify(

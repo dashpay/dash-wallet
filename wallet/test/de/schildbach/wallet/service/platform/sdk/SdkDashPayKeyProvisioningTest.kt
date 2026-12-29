@@ -23,7 +23,11 @@ import io.mockk.coVerify
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.identity.ContractBounds
 import org.dashfoundation.dashsdk.identity.IdentityPubkey
 import org.dashfoundation.dashsdk.identity.KeyPurpose
@@ -31,6 +35,7 @@ import org.dashfoundation.dashsdk.identity.KeyType
 import org.dashfoundation.dashsdk.identity.RegistrationKeys
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -201,6 +206,58 @@ class SdkDashPayKeyProvisioningTest {
         assertTrue("must be NotBroadcast, got $result", result is SdkWriteResult.NotBroadcast)
         coVerify(exactly = 0) { source.addIdentityKeys(any(), any(), any()) }
         coVerify(exactly = 0) { source.storeIdentityPrivateKey(any(), any(), any()) }
+    }
+
+    // ── Runs started by a contact request ────────────────────────────────
+
+    @Test
+    fun `a run that submitted nothing never stops the next one, however many failed before`() = runTest {
+        // A device locked through several contact requests: each run fails while deriving, before
+        // anything is submitted. A contact request has no dashj path, so an identity that
+        // stopped trying could not send one for the rest of the process.
+        var locked = true
+        val source = source(legacyLayout)
+        coEvery { source.deriveIdentityKeyPair(walletIdHex, any(), 0, any()) } answers {
+            if (locked) throw IllegalStateException("device locked")
+            val keyType = secondArg<KeyType>()
+            ByteArray(32) { 1 } to data(keyType, arg<Int>(3))
+        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val provisioning = SdkDashPayKeyProvisioning(source = source, executorScope = CoroutineScope(dispatcher))
+        provisioning.ioDispatcher = dispatcher
+
+        repeat(6) { attempt ->
+            assertTrue("run ${attempt + 1} must start", provisioning.requestProvisioning(walletIdHex, identityId))
+            advanceUntilIdle()
+            assertEquals(DashPayKeyState.MISSING, provisioning.state(walletIdHex, identityId))
+        }
+        coVerify(exactly = 0) { source.addIdentityKeys(any(), any(), any()) }
+
+        locked = false
+        assertTrue(provisioning.requestProvisioning(walletIdHex, identityId))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { source.addIdentityKeys(walletIdHex, identityId, any()) }
+        assertEquals(DashPayKeyState.PRESENT, provisioning.state(walletIdHex, identityId))
+    }
+
+    @Test
+    fun `a run whose update may have been submitted is not started again in this process`() = runTest {
+        // A second update with the same key ids would be refused on chain after paying its fee.
+        val source = source(legacyLayout)
+        coEvery { source.addIdentityKeys(walletIdHex, identityId, any()) } throws
+            DashSdkError.NetworkError("dapi unreachable")
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val provisioning = SdkDashPayKeyProvisioning(source = source, executorScope = CoroutineScope(dispatcher))
+        provisioning.ioDispatcher = dispatcher
+
+        assertTrue(provisioning.requestProvisioning(walletIdHex, identityId))
+        advanceUntilIdle()
+
+        assertFalse(provisioning.requestProvisioning(walletIdHex, identityId))
+        advanceUntilIdle()
+        coVerify(exactly = 1) { source.addIdentityKeys(any(), any(), any()) }
+        assertEquals(DashPayKeyState.UNKNOWN, provisioning.state(walletIdHex, identityId))
     }
 
     private fun assertPair(rows: List<IdentityPubkey>, firstKeyId: Int) {

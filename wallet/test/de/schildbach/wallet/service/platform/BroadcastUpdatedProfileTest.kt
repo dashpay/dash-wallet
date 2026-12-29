@@ -81,7 +81,8 @@ class BroadcastUpdatedProfileTest {
         sdkWalletBinder = mockk<SdkWalletBinder>(relaxed = true),
         sdkMasternodeQueries = mockk(),
         sdkVoteCasting = mockk(),
-        sdkProfileQueries = profiles
+        sdkProfileQueries = profiles,
+        sdkContactRequestQueries = mockk()
     )
 
     private fun broadcast() = runBlocking {
