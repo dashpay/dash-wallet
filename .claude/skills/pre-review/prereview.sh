@@ -18,6 +18,7 @@
 #     codex login                    a ChatGPT plan (browser); `codex login --device-auth` without a browser
 #     printenv CODEX_API_KEY | codex login --with-api-key    an OpenAI API key, stored in Codex's own login (preferred:
 #                                    CODEX_API_KEY / OPENAI_API_KEY in the environment work too, but see README.md)
+#     a model_provider in ~/.codex/config.toml that serves the model with its own credentials (a proxy): no login
 #   check: codex exec --skip-git-repo-check -m gpt-6.1-sol "Reply: OK"
 #
 # The gate is per clone and off by default. With it on, a push to dash-wallet needs, for each pushed ref's tip, a
@@ -74,7 +75,8 @@ refresh_base() {
 }
 
 # verdict <repo> <sha> → clean | suggestions | blocking | stale (reviewed, but not over merge_base(base, sha)..sha
-# against the base's current tip: another base, or the base moved) | none
+# against the base's current tip: another base, or the base moved; or recorded without proof that the model's commands
+# ran, which records made before that check lack) | none
 read -r -d '' VERDICT_PY <<'PY'
 import json, os, subprocess, sys
 repo, sha = sys.argv[1:3]
@@ -91,7 +93,7 @@ _, tip = git("rev-parse", "--verify", "-q", base + "^{commit}")
 # the review must have been of exactly need..sha AND against the base as it is now. An older base is not enough even
 # when it is an ancestor of need: a branch that undoes a change the base made after it shows the undo in need..sha
 # only. And a base that moved on without changing the merge base was never checked against this branch.
-ok = bool(need) and bool(tip) and (rec.get("base") or "") == need and (rec.get("base_tip") or "") == tip
+ok = bool(need) and bool(tip) and (rec.get("base") or "") == need and (rec.get("base_tip") or "") == tip and rec.get("proven") is True
 print((rec.get("verdict") or "none") if ok else "stale")
 PY
 verdict() { python3 -c "$VERDICT_PY" "$@"; }
@@ -177,7 +179,7 @@ review_locked() {
   mb=$(git -C "$repo" merge-base "$base" "$sha") || { say "no merge base of $sha and $base"; return 2; }
   mkdir -p "$VERDICTS"
   if [[ "$mb" == "$sha" ]]; then   # the commit is on the base: nothing of ours in the range (the record keeps that base)
-    { printf '{"verdict": "clean", "counts": {}, "base": "%s", "base_tip": "%s", "base_ref": "%s", "model": "none: no commits over the base"}' \
+    { printf '{"verdict": "clean", "counts": {}, "base": "%s", "base_tip": "%s", "base_ref": "%s", "model": "none: no commits over the base", "proven": true}' \
       "$mb" "$(git -C "$repo" rev-parse --verify -q "$base^{commit}")" "$base" > "$VERDICTS/.$sha.json.$$" && mv "$VERDICTS/.$sha.json.$$" "$VERDICTS/$sha.json"; } \
       2>/dev/null || { rm -f "$VERDICTS/.$sha.json.$$" 2>/dev/null; say "cannot write $VERDICTS/$sha.json: not reviewed"; return 2; }
     say "${sha:0:10} has no commits over $base, nothing to review"; passed "$repo" "$sha"; return
@@ -195,8 +197,6 @@ review_locked() {
   fi
   # codex exec (0.163) reads an API key from CODEX_API_KEY, not OPENAI_API_KEY; the familiar name is accepted and copied
   [[ -n "${OPENAI_API_KEY:-}" && -z "${CODEX_API_KEY:-}" ]] && export CODEX_API_KEY="$OPENAI_API_KEY"
-  waitfor codex login status >/dev/null 2>&1 || [[ -n "${CODEX_API_KEY:-}" ]] \
-    || { say "Codex has no access to ChatGPT: codex login (a ChatGPT plan) or CODEX_API_KEY (an API key); README.md, Setup"; return 2; }
   # the bot's own rules or no verdict: a review by other rules must not be cached as one the gate trusts
   fetch_prompts || { say "cannot fetch the pinned review prompts (thepastaclaw/skills@${PC_SHA:0:10}): not reviewed, try again"; return 2; }
   local rules="these files exactly: $PC/review-agent.md (scope, required checks, severities), $PC/review.md and \
@@ -273,10 +273,17 @@ $PC/project.md (dash-wallet rules), and for money, keys, identities, persistence
   fi
   # the model's scratch: its own folder (TMPDIR below), not the shared temp dirs where other reviews keep their files
   mkdir -m 700 "$wt/tmp" || { say "cannot create $wt/tmp"; return 2; }
+  # proof that the model's commands ran: its report must quote this file. Where the sandbox cannot start (on Linux it
+  # runs codex's own binary, which the profile below has to let it read) a model has reported zero findings unread
+  local token; token=$(python3 -c 'import secrets; print(secrets.token_hex(16))') && printf '%s\n' "$token" > "$wt/tmp/check" \
+    || { say "cannot write $wt/tmp/check"; return 2; }
+  # codex itself: npm's @openai folder (the launcher and the binary are packages of their own there), else the executable
+  local codex_bin; codex_bin=$(python3 -c 'import os,shutil; print(os.path.realpath(shutil.which("codex")))')
+  [[ "$codex_bin" == */node_modules/@openai/* ]] && codex_bin="${codex_bin%%/node_modules/@openai/*}/node_modules/@openai"
   local fs alt queue=("$wt/tree/.git/objects") seen=" "
   # an explicit deny on the codex home as well: codex skips the sandbox for a command an allow rule matches unless the
   # profile holds an explicit Deny (an implicit one, a path simply not granted, does not count)
-  fs="\":minimal\" = \"read\", $(toml_str "$wt/tmp") = \"write\", $(toml_str "$wt/gitconfig") = \"read\", $(toml_str "$PC") = \"read\", $(toml_str "${CODEX_HOME:-$HOME/.codex}") = \"deny\""
+  fs="\":minimal\" = \"read\", $(toml_str "$wt/tmp") = \"write\", $(toml_str "$wt/gitconfig") = \"read\", $(toml_str "$PC") = \"read\", $(toml_str "$codex_bin") = \"read\", $(toml_str "${CODEX_HOME:-$HOME/.codex}") = \"deny\""
   while [[ ${#queue[@]} -gt 0 ]]; do
     local objs=${queue[0]}; queue=("${queue[@]:1}")
     [[ -f "$objs/info/alternates" ]] || continue
@@ -318,7 +325,8 @@ out-of-order async results, unknown treated as zero), and what changed on the ba
 checkout) since $mb. Read any file you need.
 Report every finding as: severity (blocking|suggestion|nitpick), file:line, a one-line title, why (the concrete failing
 sequence) and the sibling paths you checked. Static review only: read and reason, do not run builds or test suites
-(the reviewer bot does not either, and they would not finish in this sandbox). No code changes. End with ONE last
+(the reviewer bot does not either, and they would not finish in this sandbox). No code changes. Start the report with
+the content of $wt/tmp/check, read with a command, on a line of its own; if no command runs, say so. End with ONE last
 line, exactly this JSON shape:
 {"blocking": <n>, "suggestion": <n>, "nitpick": <n>}
 EOF
@@ -326,9 +334,12 @@ EOF
   CODEX_PID=$!; wait "$CODEX_PID"; rc=$?   # in the background + wait: bash runs a trap at once, not after a foreground child
   while [[ $rc -gt 128 ]] && kill -0 "$CODEX_PID" 2>/dev/null; do wait "$CODEX_PID"; rc=$?; done
   if [[ $rc -ne 0 || ! -s "$out" ]]; then
-    if [[ $rc -eq 124 ]]; then say "codex did not finish within ${PREREVIEW_TIMEOUT:-1500}s (PREREVIEW_TIMEOUT) — not reviewed"; else say "codex failed (exit $rc):"; tail -5 "$log" >&2; fi
+    if [[ $rc -eq 124 ]]; then say "codex did not finish within ${PREREVIEW_TIMEOUT:-1500}s (PREREVIEW_TIMEOUT) — not reviewed:"; else say "codex failed (exit $rc):"; fi
+    tail -5 "$log" >&2
     [[ $rc -ne 124 ]] && grep -q "not supported when using Codex with a ChatGPT account" "$log" && say "this login does not serve $MODEL: \
 update the CLI (npm i -g @openai/codex@latest) and log in with a ChatGPT account that has it (README.md, Setup)"
+    [[ $rc -ne 124 && -z "${CODEX_API_KEY:-}" ]] && ! waitfor codex login status >/dev/null 2>&1 && say "Codex has no login, so \
+unless a model_provider in its config.toml serves $MODEL (then see its error above), set one up: codex login or CODEX_API_KEY (README.md, Setup)"
     rm -f "$out" "$log"; return 2
   fi
   # belt and braces: a key that reached the answer by any other route is redacted before the report is shown or kept
@@ -342,6 +353,8 @@ for v in ("CODEX_API_KEY", "OPENAI_API_KEY"):
 open(p, "w").write(t)
 PY
   cat "$out"; echo
+  grep -qF "$token" "$out" || { say "the report does not show that the model's commands ran, so it may have read nothing: not reviewed \
+(README.md, Setup)"; rm -f "$out" "$log"; return 2; }
   json=$(grep -v '^[[:space:]]*$' "$out" | tail -1)   # the counts must be the LAST line
   python3 - "$VERDICTS/$sha.json" "$json" "$mb" "$base" "$MODEL" "$out" "$base_tip" <<'PY' || { rm -f "$out" "$log"; return 2; }
 import json, os, shutil, sys, tempfile, datetime
@@ -361,7 +374,7 @@ def publish(target, write):  # a temporary file in the same folder, then one ren
         write(fh)
     os.replace(tmp, target)
 publish(path[:-5] + ".md", lambda fh: fh.write(open(report).read()))
-publish(path, lambda fh: json.dump({"verdict": v, "counts": c, "base": mb, "base_tip": base_tip, "base_ref": base, "model": model,
+publish(path, lambda fh: json.dump({"verdict": v, "counts": c, "proven": True, "base": mb, "base_tip": base_tip, "base_ref": base, "model": model,
                                     "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}, fh))
 print(f"pre-review: verdict {v} {c} (report: {path[:-5]}.md)", file=sys.stderr)
 PY
@@ -396,7 +409,7 @@ if [[ "$(basename "$0")" == pre-push ]]; then
       clean) ;;
       suggestions) say "${lsha:0:10}: suggestions only (the bot will comment, not approve); pushing" ;;
       blocking) say "${lsha:0:10}: blocking findings, see $VERDICTS/$lsha.md"; refused=1 ;;
-      stale) say "${lsha:0:10}: reviewed over another range, or before $(base_ref) moved: run the review again \
+      stale) say "${lsha:0:10}: reviewed over another range, before $(base_ref) moved, or by an older version of this script: run the review again \
 (/pre-review, or .claude/skills/pre-review/prereview.sh), then push"; refused=1 ;;
       *) say "${lsha:0:10}: not reviewed: run /pre-review (or .claude/skills/pre-review/prereview.sh) on it, then push \
 (git push --no-verify pushes anyway, on purpose)"; refused=1 ;;
@@ -451,5 +464,5 @@ case "${1:-}" in
     is_dash_wallet "$(git -C "$repo" remote get-url origin)" || { say "origin is not dash-wallet"; exit 2; }
     review "$repo" "$(git -C "$repo" rev-parse HEAD)"
     ;;
-  *) sed -n 2,31p "$0"; exit 2 ;;
+  *) sed -n 2,32p "$0"; exit 2 ;;
 esac

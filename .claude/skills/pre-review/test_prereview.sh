@@ -7,7 +7,7 @@ need() { "$@" || { echo "FAIL: setup: $*" >&2; exit 1; }; }
 P=${1:-"$(cd "$(dirname "$0")" && pwd)/prereview.sh"}; T=$(mktemp -d "${TMPDIR:-/tmp}/prtest.XXXXXX") || exit 1; export XDG_CACHE_HOME="$T/cache"; FAILS=0
 [[ -n "${KEEP:-}" ]] || trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT   # this run's folder only, writable again first (the chmod tests); KEEP=1 leaves it for a look
 # the cases set these themselves: an inherited API key would pass the logged-out case, a base or timeout would move others
-unset OPENAI_API_KEY CODEX_API_KEY PREREVIEW_BASE PREREVIEW_TIMEOUT PREREVIEW_MODEL FAKE_DURING FAKE_MCP_RC FAKE_FEAT_RC FAKE_FEAT_ROWS FAKE_VERSION_RC FAKE_MCP_FIRST FAKE_MCP_RB FAKE_MCP_RB_RC FAKE_LOGIN_RC FAKE_VERSION FAKE_FEAT_STUBBORN FAKE_MCP FAKE_MCP_STUBBORN FAKE_REFRESH FAKE_LAST
+unset OPENAI_API_KEY CODEX_API_KEY PREREVIEW_BASE PREREVIEW_TIMEOUT PREREVIEW_MODEL FAKE_DURING FAKE_MCP_RC FAKE_FEAT_RC FAKE_FEAT_ROWS FAKE_VERSION_RC FAKE_MCP_FIRST FAKE_MCP_RB FAKE_MCP_RB_RC FAKE_LOGIN_RC FAKE_PROVIDER FAKE_NO_COMMANDS FAKE_VERSION FAKE_FEAT_STUBBORN FAKE_MCP FAKE_MCP_STUBBORN FAKE_REFRESH FAKE_LAST
 # the caller's git configuration stays out too: a global core.hooksPath would make the fixture's --install and
 # --uninstall write to, and delete from, the caller's real hooks folder
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
@@ -62,7 +62,10 @@ echo "${CODEX_HOME:-unset}" > "${FAKE_CDIR}.home"; cat "${CODEX_HOME:-/nonexiste
 [[ -e "${CODEX_HOME:-/nonexistent}/config.toml" ]] && echo yes > "${FAKE_CDIR}.cfg" || echo no > "${FAKE_CDIR}.cfg"
 [[ -n "${FAKE_REFRESH:-}" ]] && echo "$FAKE_REFRESH" >> "${CODEX_HOME}/auth.json"
 [[ -n "${FAKE_DURING:-}" ]] && eval "$FAKE_DURING"   # something else happening while the review runs
-printf 'finding text\n%s\n' "$FAKE_LAST" > "$out"
+# no login, no key and no provider of the user's own: codex exec fails, as the real one does
+[[ "${FAKE_LOGIN_RC:-0}" != 0 && -z "${CODEX_API_KEY:-}${FAKE_PROVIDER:-}" ]] && { echo "401 Unauthorized"; exit 1; }
+[[ -n "${FAKE_NO_COMMANDS:-}" ]] || cat "$cdir/../tmp/check" > "$out"
+printf 'finding text\n%s\n' "$FAKE_LAST" >> "$out"
 EOF
 chmod +x "$T/bin/codex"; export PATH="$T/bin:$PATH" FAKE_CDIR="$T/cdir"
 PCSHA=$(sed -n 's/^PC_SHA=\([0-9a-f]*\).*/\1/p' "$P"); mkdir -p "$XDG_CACHE_HOME/pastaclaw/$PCSHA"   # prompts seeded: no network
@@ -146,6 +149,24 @@ FAKE_LOGIN_RC=1 CODEX_API_KEY=k-codex FAKE_LAST='{"blocking": 0, "suggestion": 0
 ok "logged out, CODEX_API_KEY set → reviewed with it" "$?:$(cat "$T/cdir.key")" 0:k-codex
 FAKE_LOGIN_RC=1 OPENAI_API_KEY=k-openai FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
 ok "logged out, OPENAI_API_KEY set → copied into CODEX_API_KEY for codex" "$?:$(cat "$T/cdir.key")" 0:k-openai
+FAKE_LOGIN_RC=1 FAKE_PROVIDER=1 FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
+ok "logged out, no key, but a provider of the user's serves the model → reviewed" "$?:$(V)" 0:clean
+FAKE_LOGIN_RC=1 "$P" > "$T/nologin" 2>&1; ok "logged out, nothing serves the model → exit 2, and says how to log in" "$?:$(grep -c 'set one up: codex login' "$T/nologin")" 2:1
+FAKE_NO_COMMANDS=1 FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
+ok "zero findings from a model whose commands did not run → no verdict (exit 2)" "$?:$(V)" 2:none
+FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
+ok "the model's sandbox may read codex's own executable" "$(grep -c "\"$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/bin/codex")\" = \"read\"" "$T/cdir.args")" 1
+NM="$T/npm/lib/node_modules/@openai"; need mkdir -p "$NM/codex/bin" "$T/npm/bin"; cp "$T/bin/codex" "$NM/codex/bin/codex.js"; ln -s "$NM/codex/bin/codex.js" "$T/npm/bin/codex"
+NATIVE="$NM/codex-linux-x64/vendor/bin"; need mkdir -p "$NATIVE" "$T/native/bin"; cp "$T/bin/codex" "$NATIVE/codex"; ln -s "$NATIVE/codex" "$T/native/bin/codex"
+PATH="$T/npm/bin:$PATH" FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
+ok "  … and npm's @openai folder, which holds the binary, when it is installed there" "$?:$(grep -c "/npm/lib/node_modules/@openai\" = \"read\"" "$T/cdir.args")" 0:1
+PATH="$T/native/bin:$PATH" FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
+ok "  … also when codex on PATH is the native package's binary" "$?:$(grep -c "/npm/lib/node_modules/@openai\" = \"read\"" "$T/cdir.args")" 0:1
+python3 - "$XDG_CACHE_HOME/prereview/$(git -C "$T/app" rev-parse HEAD).json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1])); assert r.pop("proven") is True; json.dump(r, open(sys.argv[1], "w"))
+PY
+ok "a clean record from before the proof was checked → stale, so the gate asks for a new review" "$?:$(V)" 0:stale
 ok "the model's commands get a bare environment with the key excluded (codex policy flags)" "$(grep -c -e 'shell_environment_policy.inherit=core' -e 'CODEX_API_KEY","OPENAI_API_KEY' "$T/cdir.args")" 2
 ok "  … and a permission profile: the tree, the repo's objects (alternates), the prompts, minimal system paths; no git config of the user's" \
   "$(grep -c 'default_permissions=prereview' "$T/cdir.args"):$(grep -c -e ":workspace_roots\" = { \".\" = \"read\" }" -e "\"$T/app/.git/objects\" = \"read\"" -e "pastaclaw/$PCSHA\" = \"read\"" "$T/cdir.args"):$(grep -c -e '~/.gitconfig" = ' -e '~/.config/git' -e '^-s$' "$T/cdir.args")" 1:1:0
@@ -205,7 +226,7 @@ FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1;
 kill -9 $LIVE; wait $LIVE 2>/dev/null
 FAKE_LAST='{"blocking": 1, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1; ok "its holder was killed → the kernel released the lock, reviewed" "$?:$(V)" 1:blocking
 # the lock lives as long as the review: hold it from inside a running review (a slow fake codex), then try another
-printf '#!/usr/bin/env bash\n[[ "$1" == --version ]] && { echo codex-cli 0.163.0; exit 0; }\n[[ "$1" == login ]] && exit 0\n[[ " $* " == *" mcp list "* ]] && { echo "[]"; exit 0; }\n[[ " $* " == *" features list "* ]] && { for n in apps browser_use browser_use_external browser_use_full_cdp_access computer_use in_app_browser hooks; do echo "$n stable false"; done; exit 0; }\n%s\nwhile [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && { echo "{\\"blocking\\": 0, \\"suggestion\\": 0, \\"nitpick\\": 0}" > "$2"; shift; }; shift; done\n' "$STALL" > "$T/bin/codex.slow"
+printf '#!/usr/bin/env bash\n[[ "$1" == --version ]] && { echo codex-cli 0.163.0; exit 0; }\n[[ "$1" == login ]] && exit 0\n[[ " $* " == *" mcp list "* ]] && { echo "[]"; exit 0; }\n[[ " $* " == *" features list "* ]] && { for n in apps browser_use browser_use_external browser_use_full_cdp_access computer_use in_app_browser hooks; do echo "$n stable false"; done; exit 0; }\n%s\nwhile [[ $# -gt 0 ]]; do [[ "$1" == -C ]] && c=$2; [[ "$1" == -o ]] && { cat "$c/../tmp/check" > "$2"; echo "{\\"blocking\\": 0, \\"suggestion\\": 0, \\"nitpick\\": 0}" >> "$2"; shift; }; shift; done\n' "$STALL" > "$T/bin/codex.slow"
 chmod +x "$T/bin/codex.slow"; mkdir -p "$T/slow"; cp "$T/bin/codex.slow" "$T/slow/codex"
 stall_reset; PATH="$T/slow:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready "a review inside codex"
 FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1; ok "a second review while the first is inside codex → exit 2" "$?" 2
@@ -219,9 +240,9 @@ stall_reset; PATH="$T/slow:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready "T
 kill -TERM $SLOW 2>/dev/null; wait $SLOW 2>/dev/null; sleep 1
 ok "TERM to the script's own pid alone → the review stops too (no folder, no verdict)" "$(leftovers):$(V)" 0:none
 FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1; ok "  … and a new review starts at once (the lock is free)" "$?" 0
-# cancelled while a codex probe stalls (login status here): the probe must not keep the lock either
-need mkdir -p "$T/slowlogin"; printf '#!/usr/bin/env bash\n[[ "$1" == login ]] && { %s; exit 0; }\nexec "%s/bin/codex" "$@"\n' "$STALL" "$T" > "$T/slowlogin/codex"; chmod +x "$T/slowlogin/codex"
-stall_reset; PATH="$T/slowlogin:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready "a stalled login probe"; kill -TERM $SLOW 2>/dev/null
+# cancelled while a codex probe stalls (mcp list here): the probe must not keep the lock either
+need mkdir -p "$T/slowmcp"; printf '#!/usr/bin/env bash\n[[ "$1" == mcp ]] && { %s; exit 0; }\nexec "%s/bin/codex" "$@"\n' "$STALL" "$T" > "$T/slowmcp/codex"; chmod +x "$T/slowmcp/codex"
+stall_reset; PATH="$T/slowmcp:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready "a stalled codex probe"; kill -TERM $SLOW 2>/dev/null
 if await_exit $SLOW "TERM during a stalled codex probe"; then   # a timeout is its FAIL; no replacement races the lock
   FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1; ok "TERM during a stalled codex probe → the review stops at once, the lock is free" "$?" 0
 fi
@@ -231,6 +252,9 @@ stall_reset; PATH="$T/slowgit:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready
 if await_exit $SLOW "TERM during a stalled base fetch"; then   # a timeout is its FAIL; no replacement races the lock
   FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1; ok "TERM during a stalled base fetch → the review stops at once, the lock is free" "$?" 0
 fi
+need mkdir -p "$T/timedout"; printf '#!/bin/sh\necho "waiting for network" >&2; exit 124\n' > "$T/timedout/timeout"; chmod +x "$T/timedout/timeout"
+PATH="$T/timedout:$PATH" "$P" > "$T/timedout.out" 2>&1
+ok "a review that times out → exit 2, no verdict, and the end of codex's log" "$?:$(V):$(grep -c 'waiting for network' "$T/timedout.out")" 2:none:1
 # a timeout that cannot kill the process group (or none at all): what codex leaves behind must not hold the lock
 need mkdir -p "$T/faketimeout"; printf '#!/bin/sh\nshift; exec "$@"\n' > "$T/faketimeout/timeout"; chmod +x "$T/faketimeout/timeout"
 stall_reset; PATH="$T/faketimeout:$T/slow:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready "a review under a weak timeout"

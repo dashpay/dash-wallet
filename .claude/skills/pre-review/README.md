@@ -7,8 +7,7 @@ does with the findings.
 
 ## Setup: give Codex access to ChatGPT
 
-The script never reads a key from this repository and never asks for one. Codex keeps its own login, and the
-script only checks that one exists (`codex login status`, or `CODEX_API_KEY` in the environment). Pick one of
+The script never reads a key from this repository and never asks for one. Codex keeps its own login. Pick one of
 the options below.
 
 ```bash
@@ -38,6 +37,13 @@ printenv CODEX_API_KEY | codex login --with-api-key   # store it in Codex's own 
 the key out of your shell profile (a login shell would put it back), this repository, `local.properties`,
 `service.properties`, commits, issues and chats.
 
+**C. A model provider in `~/.codex/config.toml`** (`model_provider`, for example a proxy) that serves the model with
+its own credentials. No login is needed.
+
+"The report does not show that the model's commands ran" on Linux usually means that `codex` on `PATH` is a version
+manager's shim (mise, volta): the sandbox has to read Codex's own files, and the script cannot see where a shim leads.
+Put the folder of the real `codex` first on `PATH`.
+
 **What it is for, and what it does not defend against.** The review is for your own branches before you push
 them: the code under review is code you already build and run on this machine (Gradle runs its build scripts, the
 tests run its classes). It is not a sandbox for reviewing a hostile branch. Codex runs with your Codex login and
@@ -48,7 +54,7 @@ Within that scope the review still keeps the model away from what it does not ne
 commands the model runs get a bare environment with the key names excluded,
 and a Codex permission profile instead of the read-only sandbox (whose reads cover the whole disk): they may read
 the review's own clone of the commit (not a linked worktree: Codex would resolve its project trust through this
-checkout), the repository's object store it borrows, the pinned prompts and the minimal system paths, and write only
+checkout), the repository's object store it borrows, the pinned prompts, Codex's own files and the minimal system paths, and write only
 under a scratch folder of the review's own. Your MCP servers (Codex starts those outside the sandbox) are switched off
 by name for the review and the roster is read back; if one stays enabled, the script does not review. They do not
 see your git configuration either (a PAT in a `url.insteadOf` or an `extraheader` would be readable): git in there

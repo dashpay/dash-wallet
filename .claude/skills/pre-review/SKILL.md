@@ -23,10 +23,10 @@ after a clean review is instant. The push gate (below) checks that cache.
    ```
    Use `run_in_background: true` and wait for it to finish. Do not poll it.
 3. If it exits 2 (not reviewed), the message says why: the Codex CLI is missing, it has no access to ChatGPT,
-   or the login does not serve the model. Tell the user how to set it up (`README.md` → Setup: `codex login`
-   with a ChatGPT plan, or `CODEX_API_KEY`) and stop. Never ask for the key in the chat or write it anywhere. Do not
-   review the range yourself under its name: a Claude review shares Claude's blind spots, which is why this runs
-   on the bot's model.
+   the login does not serve the model, or the model's commands did not run. Tell the user how to set it up (`README.md` → Setup: `codex login`
+   with a ChatGPT plan, `CODEX_API_KEY`, or a provider in Codex's config) and stop. Never ask for the key in the
+   chat or write it anywhere. Do not review the range yourself under its name: a Claude review shares Claude's
+   blind spots, which is why this runs on the bot's model.
 
 ## Act on it
 
