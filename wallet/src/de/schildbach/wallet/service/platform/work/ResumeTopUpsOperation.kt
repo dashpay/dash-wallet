@@ -29,9 +29,10 @@ import java.util.concurrent.TimeUnit
 /**
  * Enqueues the ONE [ResumeTopUpsWorker] drain instance. A single fixed
  * unique-work name + [ExistingWorkPolicy.KEEP] by default — there is nothing to
- * parameterize (the SDK's tracked-lock table is the queue), so concurrent
- * triggers (an ambiguous top-up failure racing the periodic
- * `checkTopUps` sweep) collapse into whichever run is already pending.
+ * parameterize (the SDK's tracked-lock table is the queue), so repeated
+ * periodic `checkTopUps` sweeps collapse into whichever run is already
+ * pending. A top-up that may have left a lock behind appends its run
+ * instead ([enqueue]).
  * Network-constrained (resume talks to Core peers and Platform) with
  * exponential backoff for the retry path.
  */
@@ -43,11 +44,11 @@ class ResumeTopUpsOperation(private val application: Application) {
     }
 
     /**
-     * [policy]: KEEP (default) for the periodic and failure triggers: a pending or running drain
-     * already covers whatever they would. APPEND_OR_REPLACE for a caller that just made a lock the
-     * drain must see: a run that already finished its pass, or waits in retry backoff, would
-     * otherwise swallow this request. The appended run follows it; a failed or cancelled chain is
-     * replaced.
+     * [policy]: KEEP (default) for the periodic sweep, which asks again later whatever a pending
+     * or running drain misses. APPEND_OR_REPLACE for a caller whose own lock the drain must see
+     * (an External Send top-up, or an own top-up with an unconfirmed outcome): a run that already
+     * read its list of locks, or waits in retry backoff, would otherwise swallow this request. The
+     * appended run follows it; a failed or cancelled chain is replaced.
      */
     fun enqueue(policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP) {
         val request = OneTimeWorkRequestBuilder<ResumeTopUpsWorker>()

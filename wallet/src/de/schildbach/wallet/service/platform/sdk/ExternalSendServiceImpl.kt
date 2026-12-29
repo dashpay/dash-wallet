@@ -1266,7 +1266,7 @@ class ExternalSendServiceImpl internal constructor(
     private val onPlatformBalanceChanged: () -> Unit = {},
     /**
      * Enqueue the top-up recovery drain ([de.schildbach.wallet.service.platform.work.ResumeTopUpsOperation],
-     * one unique run, KEEP): prod wires it; no-op default keeps host tests inert. May throw; the
+     * one unique work, appended): prod wires it; no-op default keeps host tests inert. May throw; the
      * caller contains it.
      */
     private val scheduleTopUpRecovery: () -> Unit = {}

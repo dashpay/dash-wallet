@@ -39,8 +39,8 @@ import org.slf4j.LoggerFactory
  * WorkManager's database; the SDK signs via the manager's live mnemonic
  * resolver. One run = one [SdkTopUpRecoveryService.drainPendingTopUps] pass,
  * idempotent by construction (consumed locks vanish from the recovery
- * surface), so [androidx.work.ExistingWorkPolicy.KEEP] + a crash mid-run
- * + a duplicate enqueue are all harmless.
+ * surface), so a crash mid-run and a duplicate enqueue (kept or appended,
+ * see [ResumeTopUpsOperation.enqueue]) are both harmless.
  *
  * [Result.retry] (WorkManager's backoff) when the pass reports another
  * attempt could make progress; success otherwise — including when locks

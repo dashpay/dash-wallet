@@ -311,10 +311,13 @@ class SdkTopUpRecoveryService internal constructor(
      * throws (short of cancellation): every failure lands in the report
      * so the worker can decide success vs retry.
      *
-     * Each resume runs under [drainLock]: never while a top-up decides between resuming an
-     * earlier lock and building a new one ([excludingDrain]). The lock is taken per resume, not
-     * for the whole pass, so a top-up waits behind one resume at most. A lock the top-up
-     * completed meanwhile is answered "already consumed" by the SDK's own record.
+     * The read of the tracked locks and each resume run under [drainLock]: never while a top-up
+     * decides between resuming an earlier lock and building a new one ([excludingDrain]). The
+     * read waits because a top-up may schedule this pass before its lock exists: a list read
+     * before the top-up ended would miss that lock, and nothing would schedule another pass. The
+     * lock is taken for the read and for each resume, not for the whole pass, so a top-up waits
+     * behind one of them at most. A lock the top-up completed meanwhile is answered "already
+     * consumed" by the SDK's own record. Not to be called from an [excludingDrain] block.
      */
     suspend fun drainPendingTopUps(): TopUpDrainReport {
         val walletIdHex = try {
@@ -328,7 +331,7 @@ class SdkTopUpRecoveryService internal constructor(
             return TopUpDrainReport.UNAVAILABLE
         }
         val locks = try {
-            source.trackedRecoveryLocks(walletIdHex).filter { it.isResumableTopUp() }
+            drainLock.withLock { source.trackedRecoveryLocks(walletIdHex) }.filter { it.isResumableTopUp() }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("drain: could not enumerate tracked locks", t)
@@ -421,14 +424,16 @@ class SdkTopUpRecoveryService internal constructor(
     }
 
     /**
-     * Run [block] with no drain resume in progress, and none starting until it returns. A top-up
+     * Run [block] with no drain resume in progress, and none starting until it returns; a drain
+     * reads the tracked locks only before or after [block], never during it. A top-up
      * reads the tracked locks, then resumes one or builds a new lock, in [block]: a drain
      * consuming the earlier lock in between would make it build a second lock for a request the
-     * earlier lock answers. Not reentrant: [block] must not drain.
+     * earlier lock answers. A drain [block] schedules sees the lock [block] left behind, even
+     * when it starts before that lock is built. Not reentrant: [block] must not drain.
      */
     suspend fun <T> excludingDrain(block: suspend () -> T): T = drainLock.withLock { block() }
 
-    /** Held by each drain resume and by [excludingDrain]. */
+    /** Held by a drain's read of the tracked locks, by each of its resumes and by [excludingDrain]. */
     private val drainLock = Mutex()
 
     /**

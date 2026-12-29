@@ -44,6 +44,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
@@ -64,6 +65,7 @@ import org.bitcoinj.wallet.Wallet
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
 
@@ -432,6 +434,45 @@ class TransactionResultViewModelSourceTest {
         // An unreadable SDK store cannot tell: unknown, not pending
         coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } throws IllegalStateException("not up")
         assertEquals(null, runBlocking { vm.topUpCredited(txId) })
+    }
+
+    /** A view model over an SDK top-up with no `topups` row whose lock left the recovery list. */
+    private fun viewModelOfLeftTopUpLock(): TransactionResultViewModel {
+        every { topUpsDao.observe(txId) } returns flowOf(null)
+        coEvery { assetLockKindResolver.kindFor(txId.toString()) } returns AssetLockKind.TOPUP
+        coEvery { sdkTopUpRecoveryService.isTopUpPending(txId.toString()) } returns false
+        return newViewModel(cutOver = true)
+    }
+
+    @Test
+    fun `a refunded top-up lock is never credited, with or without its marker row`() {
+        // #1710 fifth review: "not in the recovery list" read as credited; a refund leaves it too.
+        val vm = viewModelOfLeftTopUpLock()
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns 7
+
+        assertEquals(false, runBlocking { vm.topUpCredited(txId) })
+
+        every { topUpsDao.observe(txId) } returns flowOf(TopUp(txId, "identity"))
+        assertEquals(false, runBlocking { vm.topUpCredited(txId) })
+    }
+
+    @Test
+    fun `a consumed top-up lock is credited, and so is one with no row after a restore`() {
+        val vm = viewModelOfLeftTopUpLock()
+        for (status in listOf(4, 6, null)) {
+            coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } returns status
+            assertEquals("status $status", true, runBlocking { vm.topUpCredited(txId) })
+        }
+    }
+
+    @Test
+    fun `a top-up lock whose status cannot be read is unknown, never credited`() {
+        val vm = viewModelOfLeftTopUpLock()
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } throws IllegalStateException("not up")
+        assertEquals(null, runBlocking { vm.topUpCredited(txId) })
+
+        coEvery { assetLockKindResolver.lockStatusFor(txId.toString()) } throws CancellationException("closed")
+        assertThrows(CancellationException::class.java) { runBlocking { vm.topUpCredited(txId) } }
     }
 
     @Test

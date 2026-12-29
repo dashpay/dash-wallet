@@ -131,12 +131,41 @@ class SdkTopUpRecoveryServiceTest {
         entered.await()
         val drain = async { service.drainPendingTopUps() }
         repeat(5) { yield() }
-        // It may enumerate, but resumes nothing while the section runs.
+        // It resumes nothing while the section runs.
         assertEquals(0, source.recordedResumeCalls)
         release.complete(Unit)
         section.await()
         assertEquals(1, drain.await().resumed)
         assertEquals(1, source.recordedResumeCalls)
+    }
+
+    @Test
+    fun drain_startedBeforeTheTopUpsLockExists_seesAndResumesThatLock() = runBlocking {
+        // #1710 fifth review: an External Send schedules the drain before its lock is built. The
+        // drain read its (empty) list without waiting, finished, and nothing was scheduled again.
+        val locks = mutableListOf<TrackedAssetLock>()
+        val source = FakeSource(boundWalletId = { walletId }, recoveryLocks = { locks.toList() })
+        val service = service(source)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val section = async {
+            service.excludingDrain {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        entered.await()
+        val drain = async { service.drainPendingTopUps() }
+        repeat(5) { yield() }
+        assertEquals("the drain reached the section", 1, source.boundCalls)
+        val built = lock(TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND, recipient = externalId)
+        locks += built
+        release.complete(Unit)
+        section.await()
+        val report = drain.await()
+        assertEquals(1, report.pending)
+        assertEquals(1, report.resumed)
+        assertEquals(listOf(built), source.recordedLocks)
     }
 
     @Test

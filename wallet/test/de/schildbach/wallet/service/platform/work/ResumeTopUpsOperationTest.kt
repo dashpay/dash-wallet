@@ -28,9 +28,9 @@ import io.mockk.verify
 import org.junit.Test
 
 /**
- * The drain worker's unique-work policy: KEEP for the periodic and failure triggers, whatever a
- * caller asks for otherwise (#1710 fourth review: External Send appends, so a run that already
- * passed its lock, or waits in retry backoff, cannot swallow it).
+ * The drain worker's unique-work policy: KEEP for the periodic sweep, whatever a caller asks for
+ * otherwise (#1710 fourth review: External Send, and an own top-up with an unconfirmed outcome,
+ * append, so a run that already passed their lock, or waits in retry backoff, cannot swallow it).
  */
 class ResumeTopUpsOperationTest {
 
