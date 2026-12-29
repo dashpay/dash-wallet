@@ -19,6 +19,7 @@ package org.dash.wallet.common.util
 
 import android.app.Activity
 import android.app.ActivityManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import androidx.appcompat.app.AppCompatActivity
@@ -38,10 +39,16 @@ fun Activity.openCustomTab(url: String) {
     ).build()
 
     (this as? SecureActivity)?.turnOffAutoLogout()
-    CustomTabActivityHelper.openCustomTab(this, customTabsIntent, Uri.parse(fixedUrl)) { _, _ ->
-        val intent = Intent(Intent.ACTION_VIEW)
-        intent.data = Uri.parse(fixedUrl)
-        startActivity(intent)
+    try {
+        CustomTabActivityHelper.openCustomTab(this, customTabsIntent, Uri.parse(fixedUrl)) { _, _ ->
+            val intent = Intent(Intent.ACTION_VIEW)
+            intent.data = Uri.parse(fixedUrl)
+            startActivity(intent)
+        }
+    } catch (e: ActivityNotFoundException) {
+        // nothing opened, so no return to the wallet will turn it on again
+        (this as? SecureActivity)?.turnOnAutoLogout()
+        throw e
     }
 }
 

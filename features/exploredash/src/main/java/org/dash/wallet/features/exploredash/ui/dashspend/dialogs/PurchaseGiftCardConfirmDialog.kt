@@ -433,7 +433,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                     getString(R.string.button_close),
                                     when (ex.serviceName) {
                                         ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
-                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_support)
+                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_cardsrelay)
                                         else -> getString(R.string.gift_card_contact_piggycards)
                                     }
                                 ).show(requireActivity()) { result ->
@@ -494,7 +494,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                                     getString(R.string.button_close),
                                     when (ex.serviceName) {
                                         ServiceName.CTXSpend -> getString(R.string.gift_card_contact_ctx)
-                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_support)
+                                        ServiceName.CardsRelay -> getString(R.string.gift_card_contact_cardsrelay)
                                         else -> getString(R.string.gift_card_contact_piggycards)
                                     }
                                 ).show(requireActivity()) { result ->
@@ -661,7 +661,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
                     getString(R.string.gift_card_purchase_failed),
                     message,
                     getString(R.string.button_close),
-                    getString(R.string.gift_card_contact_support)
+                    getString(R.string.gift_card_contact_cardsrelay)
                 ).show(requireActivity()) { result ->
                     if (result == true) {
                         val intent = viewModel.createEmailIntent(subject, sendToService = true, ex)

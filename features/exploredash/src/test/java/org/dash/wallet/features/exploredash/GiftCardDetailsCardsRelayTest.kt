@@ -18,10 +18,13 @@
 package org.dash.wallet.features.exploredash
 
 import android.database.sqlite.SQLiteConstraintException
+import android.database.sqlite.SQLiteFullException
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -66,6 +69,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -124,7 +128,7 @@ class GiftCardDetailsCardsRelayTest {
         }
         return GiftCardDetailsViewModel(
             mock(),
-            mock(),
+            CoroutineScope(Dispatchers.Unconfined),
             giftCardDao,
             metadataProvider,
             mock(),
@@ -299,6 +303,24 @@ class GiftCardDetailsCardsRelayTest {
         )
         assertTrue(showsError(underpaid, 60))
         assertFalse(showsTimeoutError(underpaid, 60))
+    }
+
+    @Test
+    fun onlyACardsRelayOrder_hasAHelpPage() {
+        val viewModel = viewModel(mock())
+        val card = GiftCard.fromHex(txId, note = "f5178c6b-d45c-4a79")
+        val order = GiftCardUIState(giftCards = listOf(card), serviceName = ServiceName.CardsRelay)
+        val page = "https://cardsrelay.com/order-help?orderId="
+
+        assertEquals(page + "f5178c6b-d45c-4a79", viewModel.orderHelpUrl(order))
+        // an id can't add anything to the address
+        assertEquals(
+            page + "a%26email%3Db",
+            viewModel.orderHelpUrl(order.copy(giftCards = listOf(card.copyCard(note = "a&email=b"))))
+        )
+        assertEquals(null, viewModel.orderHelpUrl(order.copy(serviceName = ServiceName.CTXSpend)))
+        assertEquals(null, viewModel.orderHelpUrl(order.copy(giftCards = listOf(card.copyCard(note = null)))))
+        assertEquals(null, viewModel.orderHelpUrl(order.copy(giftCards = emptyList())))
     }
 
     @Test
@@ -510,13 +532,20 @@ class GiftCardDetailsCardsRelayTest {
         assertTrue(viewModel.uiState.value.pollingStopped)
     }
 
-    /** A payment restored with its provider only: no card row until the view model saves one. */
+    /**
+     * A payment restored with its provider only: no card row until the view model saves one. Unless the card
+     * was [restoredBefore] the sheet opened.
+     */
     private fun viewModelWithNoCard(
         cardsRelayRepository: CardsRelayRepository,
         provider: String = ServiceName.CardsRelay,
-        restoredMeanwhile: GiftCard? = null
+        restoredMeanwhile: GiftCard? = null,
+        restoredBefore: List<GiftCard> = emptyList(),
+        failedSaves: Int = 0,
+        uncaught: MutableList<Throwable> = mutableListOf()
     ): GiftCardDetailsViewModel {
-        val rows = MutableStateFlow<List<GiftCard>>(emptyList())
+        var saves = 0
+        val rows = MutableStateFlow(restoredBefore)
         giftCardDao = mock {
             on { observeCardForTransaction(any()) } doReturn rows
             onBlocking { getCardForTransaction(any()) } doAnswer { rows.value }
@@ -533,13 +562,17 @@ class GiftCardDetailsCardsRelayTest {
             on { observeTransactionMetadata(any<TxId>()) } doReturn emptyFlow()
             onBlocking { getTransactionMetadata(any<TxId>()) } doReturn metadata
             onBlocking { updateGiftCardMetadata(any()) } doAnswer {
+                if (++saves <= failedSaves) throw SQLiteFullException()
                 rows.value = rows.value.map { row -> row.updatedWith(it.getArgument(0)) }
             }
         }
         analytics = mock()
         return GiftCardDetailsViewModel(
             mock(),
-            CoroutineScope(Dispatchers.Unconfined),
+            // like the app's scope: what a job doesn't catch ends the app
+            CoroutineScope(
+                SupervisorJob() + Dispatchers.Unconfined + CoroutineExceptionHandler { _, e -> uncaught.add(e) }
+            ),
             giftCardDao,
             metadataProvider,
             analytics,
@@ -580,6 +613,55 @@ class GiftCardDetailsCardsRelayTest {
         assertFalse(viewModel.uiState.value.noSavedCard)
         // it was bought before the restore: not a purchase now
         verify(analytics, never()).logEvent(eq(AnalyticsConstants.DashSpend.SUCCESSFUL_PURCHASE), any())
+    }
+
+    @Test
+    fun cardRestoredWithoutItsOrderId_getsIt_andTheHelpPage() {
+        val restored = GiftCard.fromHex(txId, "Merchant", 10.0)
+        val waiting = listOf(GiftCardInfo(id = orderId, status = GiftCardStatus.PAID))
+        // still on its way, delivered, and closed without a card
+        for (order in listOf(waiting, delivered, rejected("REFUNDED"))) {
+            val cardsRelay = signedIn {
+                onBlocking { getGiftCardByTxId(txId) } doReturn order
+                onBlocking { getGiftCard(orderId) } doReturn order
+            }
+            val viewModel = viewModelWithNoCard(cardsRelay, restoredBefore = listOf(restored))
+            viewModel.init(txId)
+
+            val state = viewModel.awaitState { it.status == order.first().status && it.giftCard?.note != null }
+
+            assertEquals(orderId, state.giftCard?.note)
+            // what the card had stays
+            assertEquals("Merchant", state.giftCard?.merchantName)
+            assertEquals(10.0, state.giftCard!!.price, 0.0)
+            assertEquals(
+                "https://cardsrelay.com/order-help?orderId=$orderId",
+                viewModel.orderHelpUrl(state.copy(serviceName = ServiceName.CardsRelay))
+            )
+            viewModel.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun anOrderIdThatCannotBeSaved_isTriedAgain_andDoesNotEndTheApp() {
+        val waiting = listOf(GiftCardInfo(id = orderId, status = GiftCardStatus.PAID))
+        val cardsRelay = signedIn {
+            onBlocking { getGiftCardByTxId(txId) } doReturn waiting
+            onBlocking { getGiftCard(orderId) } doReturn waiting
+        }
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val viewModel = viewModelWithNoCard(
+            cardsRelay,
+            restoredBefore = listOf(GiftCard.fromHex(txId, "Merchant", 10.0)),
+            failedSaves = 1,
+            uncaught = uncaught
+        )
+        viewModel.init(txId)
+
+        val state = viewModel.awaitState { it.status == GiftCardStatus.PAID && it.giftCard?.note != null }
+        assertEquals(orderId, state.giftCard?.note)
+        verifyBlocking(metadataProvider, atLeast(2)) { updateGiftCardMetadata(any()) }
+        assertEquals(emptyList<Throwable>(), uncaught)
     }
 
     @Test

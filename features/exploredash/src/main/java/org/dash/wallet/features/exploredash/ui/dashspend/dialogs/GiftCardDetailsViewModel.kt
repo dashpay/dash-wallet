@@ -653,6 +653,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             log.warn("the CardsRelay cards of {} are not saved yet: asking again", txid)
                             return@withContext
                         }
+                        saveOrderIdIfMissing(txid, giftCard.id)
                     }
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
@@ -1047,6 +1048,31 @@ class GiftCardDetailsViewModel @Inject constructor(
     }
 
     /**
+     * Saves the [orderId] of an order found by its transaction to the cards restored without one: the order
+     * number and the help page need it, and the order is asked for by it from then on. A failure is only
+     * logged: the order's answer still shows, and the next one tries again.
+     */
+    private suspend fun saveOrderIdIfMissing(txid: String, orderId: String) {
+        if (orderId.isBlank()) return
+        val cards = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).filter { it.note.isNullOrBlank() }
+        if (cards.isEmpty()) return
+        applicationScope.launch {
+            try {
+                cards.forEach { card ->
+                    metadataProvider.updateGiftCardMetadata(
+                        GiftCard.fromHex(txId = txid, index = card.index, note = orderId)
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // here, as nothing else catches it: this scope would end the app
+                log.warn("the order id of {} could not be saved", txid, e)
+            }
+        }.join()
+    }
+
+    /**
      * Whether the CardsRelay session [question] was asked in has ended (signed out, another sign-in, a wallet
      * reset), so its answer, or its failure, says nothing about the account signed in now. So does one whose
      * session can't be read: the next poll asks again.
@@ -1223,6 +1249,16 @@ class GiftCardDetailsViewModel @Inject constructor(
             log.error("Failed to load and decode the barcode image: {}", ex.javaClass.simpleName)
             null
         }
+    }
+
+    /**
+     * CardsRelay's help page for the order of [state], or null when there is none: another provider, or a card
+     * without its order id.
+     */
+    fun orderHelpUrl(state: GiftCardUIState): String? {
+        val orderId = state.giftCard?.note
+        if (state.serviceName != ServiceName.CardsRelay || orderId.isNullOrBlank()) return null
+        return CardsRelayConstants.orderHelpUrl(orderId)
     }
 
     fun logEvent(event: String) {

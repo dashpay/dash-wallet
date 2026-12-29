@@ -17,6 +17,8 @@
 
 package org.dash.wallet.features.exploredash.utils
 
+import java.net.URLEncoder
+
 /**
  * CardsRelay client API v1. Mainnet uses the production server ([BASE_URL]); testnet and devnets
  * use staging ([DEV_BASE_URL]), which takes testnet DASH. `CardsRelayRemoteDataSource` picks one
@@ -30,7 +32,10 @@ object CardsRelayConstants {
     const val CLIENT_ID = "dcg_android"
 
     const val TERMS_URL = "https://cardsrelay.com/terms"
-    const val REPORT_EMAIL = "support@dash.org"
+    const val REPORT_EMAIL = "dash@support.cardsrelay.com"
+
+    /** Where a buyer checks an order and asks for help with it; it asks for the account's email. */
+    private const val ORDER_HELP_URL = "https://cardsrelay.com/order-help"
 
     /**
      * One card per order at launch (MO-1186). The API takes up to 3 units of one denomination, but
@@ -54,4 +59,6 @@ object CardsRelayConstants {
 
     /** Rejected orders whose state still moves on (to paid or to REFUNDED): keep polling them. */
     val REFUND_TO_COME = setOf(REASON_REFUND_PENDING, REASON_QUOTE_EXPIRED, REASON_CANCELLED, REASON_UNDERPAID)
+
+    fun orderHelpUrl(orderId: String): String = "$ORDER_HELP_URL?orderId=${URLEncoder.encode(orderId, "UTF-8")}"
 }

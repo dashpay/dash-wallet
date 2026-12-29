@@ -1169,7 +1169,8 @@ class DashSpendViewModel @Inject constructor(
         }
     }
 
-    private fun getSupportEmail(sendToService: Boolean, serviceName: String) = when {
+    @VisibleForTesting
+    internal fun getSupportEmail(sendToService: Boolean, serviceName: String) = when {
         sendToService && serviceName == ServiceName.CTXSpend -> arrayOf(
             CTXSpendConstants.REPORT_EMAIL,
             "support@dash.org"
@@ -1178,7 +1179,10 @@ class DashSpendViewModel @Inject constructor(
             PiggyCardsConstants.REPORT_EMAIL,
             "support@dash.org"
         )
-        sendToService && serviceName == ServiceName.CardsRelay -> arrayOf(CardsRelayConstants.REPORT_EMAIL)
+        sendToService && serviceName == ServiceName.CardsRelay -> arrayOf(
+            CardsRelayConstants.REPORT_EMAIL,
+            "support@dash.org"
+        )
         else -> arrayOf("support@dash.org")
     }
 
