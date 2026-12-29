@@ -95,6 +95,41 @@ class SdkTxDetailFeedTest {
     }
 
     @Test
+    fun `a detail with withheld recipients stays pending, is polled, and settles when the row lands`() = runTest {
+        var reads = 0
+        var stored: SdkTxDetail = detail().copy(recipientsPendingMirror = true)
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch {
+            sdkTxDetailFeed(
+                load = { reads++; stored },
+                refreshSignals = emptyFlow(),
+                firstPoll = 1.seconds,
+                maxPoll = 4.seconds
+            ).collect { shown += it }
+        }
+        runCurrent()
+        assertEquals(1, reads)
+        advanceTimeBy(1_001) // 1 s
+        assertEquals(2, reads)
+        advanceTimeBy(2_000) // then 2 s
+        assertEquals(3, reads)
+        advanceTimeBy(4_000) // then 4 s, the cap
+        assertEquals(4, reads)
+        advanceTimeBy(4_000) // stays at the cap
+        assertEquals(5, reads)
+        assertEquals(listOf(stored), shown)
+
+        // The TXO row lands: the next poll shows the recipients and the timer stops.
+        stored = detail()
+        advanceTimeBy(4_000)
+        assertEquals(listOf(detail().copy(recipientsPendingMirror = true), detail()), shown)
+        val readsWhenSettled = reads
+        advanceTimeBy(60_000)
+        assertEquals(readsWhenSettled + 1, reads) // the one reconcile read, then no timer
+        job.cancel()
+    }
+
+    @Test
     fun `a change that lands before the signals are collected is read once more`() = runTest {
         // A signal sent while the feed was starting is lost (the signals do not replay): the
         // first detail found is read once more after the first poll.

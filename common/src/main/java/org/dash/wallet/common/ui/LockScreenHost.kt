@@ -24,6 +24,12 @@ import androidx.fragment.app.FragmentManager
 interface LockScreenHost {
     /** True while the lock screen covers the activity's content. */
     val lockScreenDisplayed: Boolean
+
+    /**
+     * Changes each time the wallet locks, in this activity or another one. A PIN asked for before a
+     * change doesn't count after it: in split screen [lockScreenDisplayed] stays false here.
+     */
+    val lockCount: Long
 }
 
 /**
