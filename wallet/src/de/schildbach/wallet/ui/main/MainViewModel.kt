@@ -51,6 +51,7 @@ import de.schildbach.wallet.service.platform.sdk.MIXED_FUNDS_PROMPT_HARD_SUPPRES
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
+import de.schildbach.wallet.service.platform.sdk.observeSettledIdentityShieldedBalance
 import de.schildbach.wallet.service.L1SyncStatusService
 import de.schildbach.wallet.service.L1SyncUiStatus
 import de.schildbach.wallet.transactions.TxFilterCategory
@@ -654,7 +655,9 @@ class MainViewModel @Inject constructor(
      * brought up at startup by [PlatformSyncService]; null — the header shows
      * the shielded part as pending — until it is READY (see
      * [homeShieldedBalance]), and while a read is failing. It includes the
-     * Identity Shielded balance (MO-1242) when the user has one.
+     * Identity Shielded balance (MO-1242) when the user has one, so after a shielded spend it is
+     * pending until that balance has been read again
+     * ([observeSettledIdentityShieldedBalance]).
      */
     private fun observeHomeShieldedBalance(): Flow<Dash?> = homeShieldedBalanceFlow(
         // WITHOUT the IOException rescue: only a flag READ as disabled or
@@ -666,7 +669,8 @@ class MainViewModel @Inject constructor(
         live = { shieldedBalanceService.observeShieldedBalance() },
         status = { shieldedBalanceService.shieldedSyncStatus },
         reconciling = { shieldedBalanceService.shieldedSpendReconciling },
-        identity = { shieldedBalanceService.observeIdentityShieldedBalance() },
+        // Read again after a spend: the amount read before it is never added.
+        identity = { shieldedBalanceService.observeSettledIdentityShieldedBalance() },
         onError = { e, attempt -> log.error("home shielded balance flow error (attempt {})", attempt, e) }
     )
 

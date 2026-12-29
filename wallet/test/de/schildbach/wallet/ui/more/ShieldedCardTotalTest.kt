@@ -21,18 +21,26 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
+import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
+import de.schildbach.wallet.service.platform.sdk.observeSettledIdentityShieldedBalance
 import de.schildbach.wallet.ui.main.homeShieldedBalance
 import de.schildbach.wallet.util.viewModels.MainCoroutineRule
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.withTimeout
@@ -250,6 +258,73 @@ class ShieldedCardTotalTest {
         assertEquals(2, starts)
         assertEquals(setOf(ShieldedCardDisplay.SYNCING), rendered.toSet())
         owner.registry.currentState = Lifecycle.State.DESTROYED
+    }
+
+    /** The card over a service whose identity reads answer when [reads] emits; each total it gives. */
+    private fun overService(
+        status: MutableStateFlow<ShieldedSyncStatus>,
+        reconciling: MutableStateFlow<Boolean>,
+        reads: MutableSharedFlow<IdentityShieldedBalance>,
+        test: suspend (List<ShieldedCardTotal>) -> Unit
+    ) = runBlocking {
+        val service = mockk<ShieldedBalanceService> {
+            every { shieldedSyncStatus } returns status
+            every { shieldedSpendReconciling } returns reconciling
+            every { observeIdentityShieldedBalance() } answers { reads.onStart { emit(unknown) } }
+        }
+        val values = mutableListOf<ShieldedCardTotal>()
+        val job = launch(Dispatchers.Unconfined) {
+            shieldedCardTotalFlow(
+                live = MutableStateFlow(live),
+                status = status,
+                reconciling = reconciling,
+                held = MutableStateFlow(false),
+                identity = cardIdentityShieldedBalance(
+                    current = service.observeIdentityShieldedBalance(),
+                    settled = service.observeSettledIdentityShieldedBalance()
+                ),
+                onError = { _, _ -> }
+            ).collect { values += it }
+        }
+        test(values)
+        job.cancel()
+    }
+
+    @Test
+    fun `after a spend from Identity Shielded the old amount is never added again`() {
+        val reconciling = MutableStateFlow(false)
+        val reads = MutableSharedFlow<IdentityShieldedBalance>()
+        overService(MutableStateFlow(ShieldedSyncStatus.READY), reconciling, reads) { values ->
+            reads.emit(known)
+            assertEquals(ShieldedCardTotal.WithIdentity(Dash.parse("3")), values.last())
+            reconciling.value = true
+            assertEquals(pending, values.last())
+            reconciling.value = false // settled, and the new read is busy
+            assertEquals(pending, values.last())
+            reads.emit(IdentityShieldedBalance.Known(Dash.parse("0.2")))
+            val sums = listOf("3", "2.7").map { ShieldedCardTotal.WithIdentity(Dash.parse(it)) }
+            assertEquals(listOf(pending, sums[0], pending, sums[1]), values)
+        }
+    }
+
+    @Test
+    fun `a wallet without an identity keeps its own rule while syncing and through a spend`() {
+        val status = MutableStateFlow(ShieldedSyncStatus.SYNCING)
+        val reconciling = MutableStateFlow(false)
+        val reads = MutableSharedFlow<IdentityShieldedBalance>()
+        overService(status, reconciling, reads) { values ->
+            reads.emit(none)
+            status.value = ShieldedSyncStatus.READY
+            reconciling.value = true
+            reconciling.value = false
+            assertEquals(listOf(pending, ShieldedCardTotal.ShieldedOnly), values)
+
+            // An identity appears: no longer known to be none, until its balance is read.
+            reads.emit(unknown)
+            assertEquals(pending, values.last())
+            reads.emit(known)
+            assertEquals(ShieldedCardTotal.WithIdentity(Dash.parse("3")), values.last())
+        }
     }
 
     private class TestOwner : LifecycleOwner {

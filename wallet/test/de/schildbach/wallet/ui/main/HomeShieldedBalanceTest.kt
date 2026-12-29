@@ -18,9 +18,17 @@
 package de.schildbach.wallet.ui.main
 
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
+import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
+import de.schildbach.wallet.service.platform.sdk.observeSettledIdentityShieldedBalance
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -148,6 +156,40 @@ class HomeShieldedBalanceTest {
             retryDelayMs = { 0L }
         ).take(1).toList()
         assertEquals(listOf(Dash.ZERO), result)
+    }
+
+    @Test
+    fun `after a spend from Identity Shielded the old amount is never added again`() = runBlocking {
+        val status = MutableStateFlow(ShieldedSyncStatus.READY)
+        val reconciling = MutableStateFlow(false)
+        val reads = MutableSharedFlow<IdentityShieldedBalance>()
+        val service = mockk<ShieldedBalanceService> {
+            every { shieldedSyncStatus } returns status
+            every { shieldedSpendReconciling } returns reconciling
+            every { observeIdentityShieldedBalance() } answers {
+                reads.onStart { emit(IdentityShieldedBalance.Unknown) }
+            }
+        }
+        val values = mutableListOf<Dash?>()
+        val job = launch(Dispatchers.Unconfined) {
+            homeShieldedBalanceFlow(
+                enabledFlag = flowOf(true),
+                live = { MutableStateFlow(live) },
+                status = { status },
+                reconciling = { reconciling },
+                identity = { service.observeSettledIdentityShieldedBalance() },
+                onError = { _, _ -> }
+            ).collect { values += it }
+        }
+        reads.emit(IdentityShieldedBalance.Known(Dash.parse("0.5")))
+        assertEquals(Dash.parse("3"), values.last())
+        reconciling.value = true
+        assertNull(values.last())
+        reconciling.value = false // settled, and the new read is busy
+        assertNull(values.last())
+        reads.emit(IdentityShieldedBalance.Known(Dash.parse("0.2")))
+        assertEquals(listOf(null, Dash.parse("3"), null, Dash.parse("2.7")), values)
+        job.cancel()
     }
 
     // ── homeShieldedBalanceFlow: fail closed on read errors ──────────────

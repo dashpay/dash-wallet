@@ -62,6 +62,7 @@ import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
+import de.schildbach.wallet.service.platform.sdk.observeSettledIdentityShieldedBalance
 import de.schildbach.wallet.ui.dashpay.CreateIdentityViewModel
 import de.schildbach.wallet.ui.dashpay.EditProfileViewModel
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -71,11 +72,15 @@ import de.schildbach.wallet.ui.main.MainViewModel
 import de.schildbach.wallet.ui.main.homeShieldedBalance
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.FragmentMoreBinding
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
@@ -531,7 +536,10 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
                 status = shieldedBalanceService.shieldedSyncStatus,
                 reconciling = shieldedBalanceService.shieldedSpendReconciling,
                 held = shieldedBalanceService.shieldedBalanceHeld,
-                identity = shieldedBalanceService.observeIdentityShieldedBalance(),
+                identity = cardIdentityShieldedBalance(
+                    current = shieldedBalanceService.observeIdentityShieldedBalance(),
+                    settled = shieldedBalanceService.observeSettledIdentityShieldedBalance()
+                ),
                 onError = { e, attempt ->
                     log.error("shielded card total flow error (attempt {}): {}", attempt, e.javaClass.simpleName)
                 }
@@ -884,6 +892,29 @@ internal fun shieldedCardTotal(
     held -> ShieldedCardTotal.WithIdentity(null)
     else -> ShieldedCardTotal.WithIdentity(homeShieldedBalance(status, live, spendReconciling, identity))
 }
+
+/**
+ * The Identity Shielded balance as the "Shielded" card uses it. An amount comes only from [settled]
+ * ([observeSettledIdentityShieldedBalance]), so one read before a spend is never added after it.
+ * That there is none comes from [current], the balance as the service has it now: [settled] is
+ * unknown while a spend reconciles or the first pass runs, when a wallet without an Identity
+ * Shielded balance keeps its held or cached figure.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun cardIdentityShieldedBalance(
+    current: Flow<IdentityShieldedBalance>,
+    settled: Flow<IdentityShieldedBalance>
+): Flow<IdentityShieldedBalance> = current
+    .map { it == IdentityShieldedBalance.None }
+    .distinctUntilChanged()
+    .flatMapLatest { none ->
+        if (none) {
+            flowOf(IdentityShieldedBalance.None)
+        } else {
+            // A "none" that [current] no longer says is not known either.
+            settled.map { if (it == IdentityShieldedBalance.None) IdentityShieldedBalance.Unknown else it }
+        }
+    }
 
 /**
  * [shieldedCardTotal] over the live sources. A failing read, the identity's included, is unknown

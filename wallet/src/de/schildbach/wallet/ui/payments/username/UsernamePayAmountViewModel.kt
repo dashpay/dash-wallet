@@ -36,7 +36,7 @@ import de.schildbach.wallet.service.platform.sdk.ShieldedTipSendResult
 import de.schildbach.wallet.service.platform.sdk.ContactTipReview
 import de.schildbach.wallet.service.platform.sdk.boundedSdkPlatformQuery
 import de.schildbach.wallet.service.platform.sdk.dashToCredits
-import de.schildbach.wallet.service.platform.sdk.shieldedBalanceSettled
+import de.schildbach.wallet.service.platform.sdk.observeSettledIdentityShieldedBalance
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceViewModel
 import de.schildbach.wallet.ui.payments.contact.reviewMatchesRecipient
 import de.schildbach.wallet.ui.shielded.fiatTextToDashOrNull
@@ -57,11 +57,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -113,22 +111,8 @@ class UsernamePayAmountRepository @Inject constructor(
     // Known only while the pool is READY and not stale after a spend; never throws.
     override fun observeShieldedBalance(): Flow<Dash?> = externalSendService.observeBalance(SendBalance.SHIELDED)
 
-    // Observed anew each time the balance settles: the account is read again after a spend, so
-    // the amount read before it is never offered.
-    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
-        combine(
-            shieldedBalanceService.shieldedSyncStatus,
-            shieldedBalanceService.shieldedSpendReconciling,
-            ::shieldedBalanceSettled
-        ).distinctUntilChanged()
-            .flatMapLatest { settled ->
-                if (settled) {
-                    shieldedBalanceService.observeIdentityShieldedBalance()
-                } else {
-                    flowOf(IdentityShieldedBalance.Unknown)
-                }
-            }
+        shieldedBalanceService.observeSettledIdentityShieldedBalance()
             // A failed read is unknown while it is retried, never "no identity account".
             .retryReadErrors(IdentityShieldedBalance.Unknown) { e, attempt ->
                 log.warn("identity shielded balance read failed (attempt {}): {}", attempt, e.javaClass.simpleName)
