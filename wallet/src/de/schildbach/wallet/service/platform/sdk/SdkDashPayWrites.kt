@@ -898,7 +898,7 @@ class SdkDashPayWrites internal constructor(
                         if (started) {
                             "provisioning it in the background"
                         } else {
-                            "provisioning already in flight or exhausted"
+                            "provisioning already in flight or not started"
                         }
                 }
             }
