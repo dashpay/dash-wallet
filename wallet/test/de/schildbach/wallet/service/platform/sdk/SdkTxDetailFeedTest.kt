@@ -25,6 +25,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.time.Duration.Companion.seconds
 
@@ -56,6 +57,157 @@ class SdkTxDetailFeedTest {
 
         assertEquals(listOf(detail()), shown)
         job.cancel()
+    }
+
+    @Test
+    fun `a failed lock-recipient read keeps the recipient shown and reads again`() = runTest {
+        // #1710 re-review: a failed read is unknown, not "no recipient recorded".
+        val withRecipient = detail().copy(
+            assetLockKind = AssetLockKind.TOPUP_EXTERNAL,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        val unread = withRecipient.copy(identityRecipient = null, lockRecipientUnread = true)
+        var stored = withRecipient
+        var reads = 0
+        val shown = mutableListOf<SdkTxDetail>()
+        val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        val job2 = launch {
+            sdkTxDetailFeed(
+                load = { reads++; stored },
+                refreshSignals = signals,
+                firstPoll = 1.seconds,
+                maxPoll = 4.seconds
+            ).collect { shown += it }
+        }
+        runCurrent()
+        advanceTimeBy(1_001)
+        stored = unread
+        signals.emit(Unit)
+        runCurrent()
+        // The recipient stays on show.
+        assertEquals("EeEuq3fullidentityidfs17jG", shown.last().identityRecipient)
+        // And the failed read is retried on the backoff, without a signal, until it succeeds.
+        val afterFailure = reads
+        stored = withRecipient
+        advanceTimeBy(1_001)
+        assertTrue(reads > afterFailure)
+        assertEquals(withRecipient, shown.last())
+        job2.cancel()
+    }
+
+    @Test
+    fun `an unread refresh keeps the shown identity across identity-send kinds and an unknown kind`() = runTest {
+        // #1710 third review: a read can move an identity send between someone else's and
+        // undecided, or fail to tell the kind at all; the identity stays on show either way. A
+        // transaction read as definitely not a lock drops it.
+        val shownDetail = detail().copy(
+            assetLockKind = AssetLockKind.TOPUP_EXTERNAL,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        for ((loaded, keeps) in listOf(
+            shownDetail.copy(assetLockKind = AssetLockKind.TOPUP_UNDECIDED, identityRecipient = null, lockRecipientUnread = true) to true,
+            shownDetail.copy(assetLockKind = null, identityRecipient = null, assetLockKindUnread = true) to true,
+            shownDetail.copy(assetLockKind = AssetLockKind.SHIELD_EXTERNAL, identityRecipient = null, lockRecipientUnread = true) to false,
+            shownDetail.copy(assetLockKind = null, identityRecipient = null) to false
+        )) {
+            var stored = shownDetail
+            val shown = mutableListOf<SdkTxDetail>()
+            val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+            val job = launch {
+                sdkTxDetailFeed(load = { stored }, refreshSignals = signals, firstPoll = 1.seconds, maxPoll = 4.seconds)
+                    .collect { shown += it }
+            }
+            runCurrent()
+            advanceTimeBy(1_001)
+            stored = loaded
+            signals.emit(Unit)
+            runCurrent()
+            val last = shown.last()
+            if (keeps) {
+                assertEquals("$loaded", "EeEuq3fullidentityidfs17jG", last.identityRecipient)
+                // An unknown kind keeps the shown one; a fallback kind is the read's.
+                assertEquals(loaded.assetLockKind ?: shownDetail.assetLockKind, last.assetLockKind)
+            } else {
+                assertEquals("$loaded", null, last.identityRecipient)
+            }
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun `an unread kind keeps the shown kind and its lock, a read kind wins`() = runTest {
+        // #1710 fourth review (coderabbit 5079176165): an undecidable kind falls back to the
+        // undecided kind; it must not replace a shown external send, nor drop its lock info.
+        val shieldLock = ShieldLockDetail(recipientAddress = "tdash1recipientaddress", amountDuffs = 60_000L, maxStatusRaw = 2)
+        val shownShield = detail().copy(assetLockKind = AssetLockKind.SHIELD_EXTERNAL, shieldLock = shieldLock)
+        val shownIdentity = detail().copy(
+            assetLockKind = AssetLockKind.TOPUP_EXTERNAL,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        val cases = listOf(
+            // unread kind, fallback undecided: the shown kind and lock stay
+            Triple(shownShield, shownShield.copy(assetLockKind = AssetLockKind.SHIELD_UNDECIDED, shieldLock = null, assetLockKindUnread = true), shownShield),
+            Triple(
+                shownIdentity,
+                shownIdentity.copy(assetLockKind = AssetLockKind.TOPUP_UNDECIDED, identityRecipient = null, assetLockKindUnread = true),
+                shownIdentity
+            ),
+            // a successful classification wins, its recipient read failing keeps only the identity
+            Triple(
+                shownShield,
+                shownShield.copy(assetLockKind = AssetLockKind.SHIELD_UNDECIDED),
+                shownShield.copy(assetLockKind = AssetLockKind.SHIELD_UNDECIDED)
+            )
+        )
+        for ((shownDetail, loaded, expected) in cases) {
+            var stored = shownDetail
+            val shown = mutableListOf<SdkTxDetail>()
+            val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+            val job = launch {
+                sdkTxDetailFeed(load = { stored }, refreshSignals = signals, firstPoll = 1.seconds, maxPoll = 4.seconds)
+                    .collect { shown += it }
+            }
+            runCurrent()
+            advanceTimeBy(1_001)
+            stored = loaded
+            signals.emit(Unit)
+            runCurrent()
+            val last = shown.last()
+            assertEquals("$loaded", expected.assetLockKind, last.assetLockKind)
+            assertEquals("$loaded", expected.shieldLock, last.shieldLock)
+            assertEquals("$loaded", expected.identityRecipient, last.identityRecipient)
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun `the detail already shown seeds the feed, so an unread first read keeps its recipient`() = runTest {
+        // #1710 fourth review (coderabbit 5079176156): the sheet publishes a detail before the
+        // feed starts; the feed's first read failing the recipient must not blank it.
+        val published = detail().copy(
+            assetLockKind = AssetLockKind.TOPUP_EXTERNAL,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        val unread = published.copy(identityRecipient = null, lockRecipientUnread = true)
+        val shown = mutableListOf<SdkTxDetail>()
+        val job = launch {
+            sdkTxDetailFeed(load = { unread }, refreshSignals = emptyFlow(), firstPoll = 1.seconds, maxPoll = 4.seconds, shown = published)
+                .collect { shown += it }
+        }
+        runCurrent()
+        assertEquals("EeEuq3fullidentityidfs17jG", shown.single().identityRecipient)
+        job.cancel()
+
+        // A first read equal to what is shown is not emitted again.
+        val again = mutableListOf<SdkTxDetail>()
+        val job2 = launch {
+            sdkTxDetailFeed(load = { published }, refreshSignals = emptyFlow(), firstPoll = 1.seconds, maxPoll = 4.seconds, shown = published)
+                .collect { again += it }
+        }
+        runCurrent()
+        advanceTimeBy(1_001)
+        assertTrue(again.isEmpty())
+        job2.cancel()
     }
 
     @Test

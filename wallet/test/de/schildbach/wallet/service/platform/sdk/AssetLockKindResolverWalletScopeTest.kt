@@ -66,6 +66,7 @@ class AssetLockKindResolverWalletScopeTest {
     private val hex = Sha256Hash.twiceOf(lockBytes).toString()
 
     private val queries = ArrayList<SupportSQLiteQuery>()
+    private var creditAccountType = 2
     private val readable = mockk<SupportSQLiteDatabase> {
         every { query(any<SupportSQLiteQuery>()) } answers {
             val q = firstArg<SupportSQLiteQuery>()
@@ -73,8 +74,8 @@ class AssetLockKindResolverWalletScopeTest {
             if (q.sql.startsWith("SELECT transactionData")) {
                 cursorOf(listOf(lockBytes)) { c, row -> every { c.getBlob(0) } returns row }
             } else {
-                // The identity-registration account (AccountTypeTagFFI 2).
-                cursorOf(listOf(2)) { c, row -> every { c.getInt(0) } returns row }
+                // The identity-registration account (AccountTypeTagFFI 2) by default.
+                cursorOf(listOf(creditAccountType)) { c, row -> every { c.getInt(0) } returns row }
             }
         }
     }
@@ -118,6 +119,40 @@ class AssetLockKindResolverWalletScopeTest {
         }
         accountQuery.bindTo(program)
         assertArrayEquals(walletIdFromHex(walletIdHex), binds[1] as ByteArray)
+    }
+
+    @Test
+    fun aFailedFundingTypeRead_letsTheCreditFallbackClassify_butATopUpCreditIsUndecided() = runTest {
+        // #1710 re-review: the credit-account fallback still runs when the funding type cannot be
+        // read, but a top-up credit cannot say whom it pays (an unbound top-up of someone else's
+        // identity credits the wallet's own top-up account too): undecided, never "Topup Fee".
+        every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
+        every { db.assetLockDao() } returns mockk<AssetLockDao> {
+            coEvery { fundingTypeForTxid(any()) } throws java.io.IOException("sdk db")
+        }
+        val resolver = resolver()
+        assertEquals(AssetLockKind.UPGRADE, resolver.kindForOrThrow(hex))
+
+        for (topUpAccount in listOf(3, 4)) {
+            creditAccountType = topUpAccount
+            try {
+                resolver.kindForOrThrow(hex)
+                org.junit.Assert.fail("a top-up credit with an unknown funding type must stay undecided")
+            } catch (e: AssetLockKindUnavailableException) {
+                assertEquals(AssetLockKind.TOPUP_UNDECIDED, e.fallbackKind)
+            }
+        }
+        // Nothing classifies it: undecided, and never cached as "not an asset lock".
+        creditAccountType = 99
+        try {
+            resolver.kindForOrThrow(hex)
+            org.junit.Assert.fail("unclassified with an unknown funding type must stay undecided")
+        } catch (e: AssetLockKindUnavailableException) {
+            assertEquals(null, e.fallbackKind)
+        }
+        every { db.assetLockDao() } returns mockk<AssetLockDao> { coEvery { fundingTypeForTxid(any()) } returns null }
+        creditAccountType = 2
+        assertEquals(AssetLockKind.UPGRADE, resolver.kindForOrThrow(hex))
     }
 
     @Test

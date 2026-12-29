@@ -45,6 +45,7 @@ import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.common.util.retryReadErrors
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashfoundation.dashsdk.credits.FundingInput
+import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -203,6 +204,43 @@ class ExternalSendServiceImplTest {
             return coreTopUpResult()
         }
 
+        // Core → external identity
+        var externalLocks: () -> List<TrackedAssetLock> = { emptyList() }
+        var externalTopUp: () -> Long = { 1L }
+
+        /** Whether the fake SDK reports the lock built (`onAssetLockBuilt`) before [externalTopUp]. */
+        var externalReportsBuilt = false
+        var resumeRecorded: (TrackedAssetLock) -> Unit = {}
+        val resumedLocks = mutableListOf<TrackedAssetLock>()
+        var lastLockQueryId: ByteArray? = null
+
+        override suspend fun unresolvedExternalTopUpLocks(walletIdHex: String, identityId: ByteArray): List<TrackedAssetLock> {
+            lastLockQueryId = identityId
+            if (excludingRecovery) callsExcludingRecovery += "unresolvedExternalTopUpLocks"
+            return externalLocks()
+        }
+
+        override suspend fun coreTopUpExternalIdentity(
+            walletIdHex: String,
+            identityId: ByteArray,
+            amountDuffs: Long,
+            onAssetLockBuilt: () -> Unit
+        ): Long {
+            calls += "coreTopUpExternalIdentity"
+            if (excludingRecovery) callsExcludingRecovery += "coreTopUpExternalIdentity"
+            lastToId = identityId
+            lastDuffs = amountDuffs
+            if (externalReportsBuilt) onAssetLockBuilt()
+            return externalTopUp()
+        }
+
+        override suspend fun resumeTopUpToRecordedRecipient(walletIdHex: String, lock: TrackedAssetLock) {
+            calls += "resumeTopUpToRecordedRecipient"
+            if (excludingRecovery) callsExcludingRecovery += "resumeTopUpToRecordedRecipient"
+            resumedLocks += lock
+            resumeRecorded(lock)
+        }
+
         override suspend fun platformTransfer(walletIdHex: String, to: PlatformAddressBytes, amountCredits: Long) {
             calls += "platformTransfer"
             lastPlatformTo = to
@@ -305,6 +343,25 @@ class ExternalSendServiceImplTest {
         override fun coreFundingGateOpen(): Boolean = gateOpen()
         override suspend fun <T> withFreshCoreFunding(build: suspend () -> T): T? =
             if (freshFundingAllowed) build() else null
+
+        /** Whether a call runs inside [excludingTopUpRecovery]; the calls made there, in order. */
+        var excludingRecovery = false
+        val callsExcludingRecovery = mutableListOf<String>()
+        var excludingRecoveryEntries = 0
+
+        /** Runs while the send waits for the drain lock: a drain pass finishing meanwhile. */
+        var whileWaitingForRecovery: () -> Unit = {}
+
+        override suspend fun <T> excludingTopUpRecovery(block: suspend () -> T): T {
+            whileWaitingForRecovery()
+            excludingRecoveryEntries++
+            excludingRecovery = true
+            try {
+                return block()
+            } finally {
+                excludingRecovery = false
+            }
+        }
 
         var heldSelfPayment: () -> Set<String> = { emptySet() }
         override fun heldSelfPaymentAddressHashes(): Set<String> = heldSelfPayment()
@@ -568,6 +625,486 @@ class ExternalSendServiceImplTest {
         assertEquals(
             ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
             service(source).send(SendBalance.CORE, ownIdentity, amount, false)
+        )
+        assertEquals(listOf("coreTopUpIdentity"), source.calls)
+    }
+
+    // ── Core → someone else's identity ───────────────────────────────
+
+    private fun externalLock(
+        firstByte: Byte,
+        recipient: ByteArray = otherId,
+        status: TrackedAssetLock.Status = TrackedAssetLock.Status.BROADCAST
+    ) = TrackedAssetLock(
+        outpointTxid = ByteArray(32) { if (it == 0) firstByte else 0 },
+        outpointVout = 0,
+        fundingType = TrackedAssetLock.FundingType.IDENTITY_TOP_UP_NOT_BOUND,
+        status = status,
+        registrationIndex = 0,
+        instantLockPresent = false,
+        chainLockHeight = 0,
+        identityRecipient = recipient
+    )
+
+    @Test
+    fun coreToSomeoneElsesIdentity_usesTheExternalTopUp_inDuffs_neverTheManagedOne() = runBlocking {
+        val source = source()
+        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.CORE, otherIdentity, amount, false))
+        assertEquals(listOf("coreTopUpExternalIdentity"), source.calls)
+        assertArrayEquals(otherId, source.lastToId)
+        assertArrayEquals(otherId, source.lastLockQueryId)
+        assertEquals(100_000L, source.lastDuffs)
+    }
+
+    @Test
+    fun coreToIdentity_theSdkWalletDoesNotManage_usesTheExternalTopUp() = runBlocking {
+        // No identity at all, or the user's identity record without the SDK wallet managing it.
+        for ((src, to) in listOf(
+            source(ownIdentity = null, managed = emptyList()) to otherIdentity,
+            source(managed = emptyList()) to ownIdentity
+        )) {
+            assertEquals("$to", ExternalSendResult.Sent(null), service(src).send(SendBalance.CORE, to, amount, false))
+            assertEquals("$to", listOf("coreTopUpExternalIdentity"), src.calls)
+        }
+    }
+
+    @Test
+    fun coreToIdentity_managedSetUnreadable_isNotSent_withNoCall() = runBlocking {
+        val source = source().apply { managedRead = { throw IllegalStateException("wallet not loaded") } }
+        for (to in listOf(ownIdentity, otherIdentity)) {
+            assertEquals(
+                "$to",
+                ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                service(source).send(SendBalance.CORE, to, amount, false)
+            )
+        }
+        assertTrue(source.calls.isEmpty())
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_platformHasNoSuchIdentity_isNotSent() = runBlocking {
+        val source = source().apply {
+            externalTopUp = { throw DashSdkError.NotFound("Identity not found: $otherIdBase58", null) }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.GENERIC),
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertEquals(listOf("coreTopUpExternalIdentity"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aPreBroadcastFailureAfterTheLockWasBuilt_mayHaveGoneThrough() = runBlocking {
+        // The refusal reads as pre-broadcast, but a lock recording this identity now exists.
+        var built = false
+        val source = source().apply {
+            externalLocks = { if (built) listOf(externalLock(4)) else emptyList() }
+            externalTopUp = {
+                built = true
+                throw DashSdkError.InvalidState("proof", null)
+            }
+        }
+        assertEquals(
+            ExternalSendResult.MayHaveGoneThrough,
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aPreBroadcastFailureAfterTheSdkReportedTheLockBuilt_mayHaveGoneThrough() =
+        runBlocking {
+            // platform#5933: the build callback ran, so a lock may be tracked even though the
+            // lock list, read again, shows none.
+            val source = source().apply {
+                externalReportsBuilt = true
+                externalTopUp = { throw DashSdkError.InvalidState("proof", null) }
+            }
+            assertEquals(
+                ExternalSendResult.MayHaveGoneThrough,
+                service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+            )
+        }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aLockAbandonedOrRejectedBeforeSend_isNotSent_evenAfterItWasBuilt() = runBlocking {
+        // platform#5933: code 93 (the row could not be stored) and a definitive Core rejection
+        // both remove the lock and release its inputs: nothing was sent.
+        for (failure in listOf<Exception>(
+            DashSdkError.PlatformWallet.AssetLockAbandonedBeforeSend("row not stored"),
+            DashSdkError.PlatformWallet.TransactionBroadcastRejected("rejected by core")
+        )) {
+            val source = source().apply {
+                externalReportsBuilt = true
+                externalTopUp = { throw failure }
+            }
+            val result = service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+            assertTrue("$failure: $result", result is ExternalSendResult.NotSent)
+        }
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_lockListUnreadableAfterAFailure_mayHaveGoneThrough() = runBlocking {
+        var reads = 0
+        val source = source().apply {
+            // The reads before and after waiting for a drain pass succeed; the re-read after the failure does not.
+            externalLocks = { if (reads++ < 2) emptyList() else throw IllegalStateException("closed") }
+            externalTopUp = { throw DashSdkError.NotFound("Identity not found", null) }
+        }
+        assertEquals(
+            ExternalSendResult.MayHaveGoneThrough,
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_unconfirmedOutcome_mayHaveGoneThrough() = runBlocking {
+        val source = source().apply {
+            externalTopUp = { throw DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed("unconfirmed") }
+        }
+        assertEquals(
+            ExternalSendResult.MayHaveGoneThrough,
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_anInterruptedEarlierLock_isResumed_neverRebuilt() = runBlocking {
+        val earlier = externalLock(5)
+        val source = source().apply { externalLocks = { listOf(earlier) } }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertEquals(listOf("resumeTopUpToRecordedRecipient"), source.calls)
+        assertEquals(listOf(earlier), source.resumedLocks)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_resumeOfTheEarlierLockFails_neverBuildsANewOne() = runBlocking {
+        val source = source().apply {
+            externalLocks = { listOf(externalLock(5)) }
+            resumeRecorded = { throw DashSdkError.NetworkError("timeout") }
+        }
+        // The earlier lock's top-up may have executed: never Not sent, and never a fresh lock.
+        assertEquals(
+            ExternalSendResult.MayHaveGoneThrough,
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertEquals(listOf("resumeTopUpToRecordedRecipient"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aKnownStaleConsumedLock_isSkipped_andThisTopUpBuilt() = runBlocking {
+        // "Recovered from chain" (5) before the resume and when the send began: Platform already
+        // rejected it as consumed once (or a restore rebuilt it). Skipped, or no later send
+        // could ever top up this identity.
+        val stale = externalLock(5, status = TrackedAssetLock.Status.RECOVERED_FROM_CHAIN)
+        val source = source().apply {
+            externalLocks = { listOf(stale) }
+            resumeRecorded = { throw DashSdkError.PlatformWallet.AssetLockAlreadyConsumed("consumed") }
+        }
+        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.CORE, otherIdentity, amount, false))
+        assertEquals(listOf("resumeTopUpToRecordedRecipient", "coreTopUpExternalIdentity"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aListedLockFirstFoundConsumed_answersTheRequest_andBuildsNothing() = runBlocking {
+        // #1710 third review (blocker): still listed after the wait, not yet "recovered from
+        // chain", and rejected as consumed: a submission whose result was lost completed it.
+        // This is the first anyone learns it; the earlier top-up answers this request.
+        val source = source().apply {
+            externalLocks = { listOf(externalLock(5)) }
+            resumeRecorded = { throw DashSdkError.PlatformWallet.AssetLockAlreadyConsumed("consumed") }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertEquals(listOf("resumeTopUpToRecordedRecipient"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aDrainLearningTheLockConsumedWhileTheSendWaits_answersTheRequest() = runBlocking {
+        // A drain got the consumed rejection (and the SDK recorded the lock "recovered from
+        // chain") while this send waited: open, not 5, when the send began. Not known stale.
+        var lock = externalLock(5)
+        val source = source().apply {
+            externalLocks = { listOf(lock) }
+            resumeRecorded = { throw DashSdkError.PlatformWallet.AssetLockAlreadyConsumed("consumed") }
+            whileWaitingForRecovery = { lock = externalLock(5, status = TrackedAssetLock.Status.RECOVERED_FROM_CHAIN) }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertEquals(listOf("resumeTopUpToRecordedRecipient"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_skipsOnlyKnownStaleLocks_thenAnswersWithTheFirstOneFoundConsumed() = runBlocking {
+        val stale = externalLock(5, status = TrackedAssetLock.Status.RECOVERED_FROM_CHAIN)
+        val fresh = externalLock(6)
+        val source = source().apply {
+            externalLocks = { listOf(stale, fresh) }
+            resumeRecorded = { throw DashSdkError.PlatformWallet.AssetLockAlreadyConsumed("consumed") }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertEquals(listOf(stale, fresh), source.resumedLocks)
+        assertFalse("coreTopUpExternalIdentity" in source.calls)
+    }
+
+    @Test
+    fun coreToOwnIdentity_anUnconfirmedTopUp_schedulesRecovery_aConfirmedOneDoesNot() = runBlocking {
+        // #1710 fourth review (sweep): the managed route's "may have gone through" left its lock
+        // to the periodic check; it schedules the recovery drain as the external route does.
+        var scheduled = 0
+        fun serviceScheduling(src: FakeSource) = ExternalSendServiceImpl(
+            src,
+            AddressNetwork.DASH_TESTNET,
+            FakeStore(),
+            ioDispatcher = Dispatchers.Unconfined,
+            fundingSelection = FundingSelectionLock(),
+            scheduleTopUpRecovery = { scheduled++ }
+        )
+        val unconfirmed = source().apply {
+            coreTopUpResult = { SdkWriteResult.Ambiguous(IllegalStateException("unconfirmed")) }
+        }
+        assertEquals(ExternalSendResult.MayHaveGoneThrough, serviceScheduling(unconfirmed).send(SendBalance.CORE, ownIdentity, amount, false))
+        assertEquals(1, scheduled)
+        serviceScheduling(source()).send(SendBalance.CORE, ownIdentity, amount, false)
+        assertEquals(1, scheduled)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_schedulesRecovery_onceBeforeTheResumeOrBuild_andNeverWhenNothingIsAttempted() =
+        runBlocking {
+            // coderabbit 5076551653: a send that may have gone through (or a process death
+            // mid-call) is completed by the drain worker, scheduled before the call. The worker
+            // waits for this send's exclusion before draining.
+            var scheduled = 0
+            fun serviceScheduling(src: FakeSource) = ExternalSendServiceImpl(
+                src,
+                AddressNetwork.DASH_TESTNET,
+                FakeStore(),
+                ioDispatcher = Dispatchers.Unconfined,
+                fundingSelection = FundingSelectionLock(),
+                scheduleTopUpRecovery = {
+                    assertTrue("scheduled inside the exclusion", src.excludingRecovery)
+                    scheduled++
+                }
+            )
+            val unconfirmed = source().apply {
+                externalTopUp = { throw DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed("unconfirmed") }
+            }
+            assertEquals(
+                ExternalSendResult.MayHaveGoneThrough,
+                serviceScheduling(unconfirmed).send(SendBalance.CORE, otherIdentity, amount, false)
+            )
+            assertEquals(1, scheduled)
+            // Resume and build in one send: still once.
+            val both = source().apply {
+                externalLocks = { listOf(externalLock(5, status = TrackedAssetLock.Status.RECOVERED_FROM_CHAIN)) }
+                resumeRecorded = { throw DashSdkError.PlatformWallet.AssetLockAlreadyConsumed("consumed") }
+            }
+            assertEquals(ExternalSendResult.Sent(null), serviceScheduling(both).send(SendBalance.CORE, otherIdentity, amount, false))
+            assertEquals(2, scheduled)
+            // Nothing attempted (below the minimum): nothing scheduled.
+            serviceScheduling(source()).send(SendBalance.CORE, otherIdentity, Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS - 1), false)
+            assertEquals(2, scheduled)
+            // A failing enqueue changes nothing.
+            val failing = source()
+            val result = ExternalSendServiceImpl(
+                failing,
+                AddressNetwork.DASH_TESTNET,
+                FakeStore(),
+                ioDispatcher = Dispatchers.Unconfined,
+                fundingSelection = FundingSelectionLock(),
+                scheduleTopUpRecovery = { throw IllegalStateException("WorkManager not initialized") }
+            ).send(SendBalance.CORE, otherIdentity, amount, false)
+            assertEquals(ExternalSendResult.Sent(null), result)
+        }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_theLookupAndTheResumeOrBuild_runWithNoRecoveryDrain() = runBlocking {
+        // #1710 review: a drain consuming the lock the lookup found, before this send resumed
+        // it, left the send building a second lock. Lookup, resume and build share one exclusion.
+        val resumes = source().apply {
+            externalLocks = { listOf(externalLock(5, status = TrackedAssetLock.Status.RECOVERED_FROM_CHAIN)) }
+            resumeRecorded = { throw DashSdkError.PlatformWallet.AssetLockAlreadyConsumed("consumed") }
+        }
+        assertEquals(ExternalSendResult.Sent(null), service(resumes).send(SendBalance.CORE, otherIdentity, amount, false))
+        assertEquals(1, resumes.excludingRecoveryEntries)
+        assertEquals(
+            listOf("unresolvedExternalTopUpLocks", "resumeTopUpToRecordedRecipient", "coreTopUpExternalIdentity"),
+            resumes.callsExcludingRecovery
+        )
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aDrainCompletingTheEarlierLockWhileTheSendWaits_buildsNothing() = runBlocking {
+        // #1710 re-review: the send waited on the drain lock while that drain consumed the
+        // earlier lock; the lookup inside then found nothing. That lock answers this request.
+        var open = listOf(externalLock(5))
+        val source = source().apply {
+            externalLocks = { open }
+            lockStatus = { 4 }
+            whileWaitingForRecovery = { open = emptyList() }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
+            service(source).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertTrue(source.calls.isEmpty())
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_anEarlierLockLeavingUnconsumedWhileTheSendWaits_isNeverCompleted() =
+        runBlocking {
+            // Gone from the open list but not consumed: never reported as a completed payment, and
+            // nothing is built. Refunded, or still open but no longer offered: Not sent. No row,
+            // another status, unreadable: may have gone through (#1710 third review), so the next
+            // send never reads "nothing sent" and builds a second lock.
+            val cases = listOf<Pair<() -> Int?, ExternalSendResult>>(
+                { 7 } to ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                { 5 } to ExternalSendResult.NotSent(NotSentReason.GENERIC),
+                { null } to ExternalSendResult.MayHaveGoneThrough,
+                { 9 } to ExternalSendResult.MayHaveGoneThrough,
+                { throw IllegalStateException("closed") } to ExternalSendResult.MayHaveGoneThrough
+            )
+            for ((status, expected) in cases) {
+                var open = listOf(externalLock(5))
+                val source = source().apply {
+                    externalLocks = { open }
+                    lockStatus = status
+                    whileWaitingForRecovery = { open = emptyList() }
+                }
+                assertEquals(expected, service(source).send(SendBalance.CORE, otherIdentity, amount, false))
+                assertTrue(source.calls.isEmpty())
+            }
+        }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_nothingOpenBeforeOrAfterTheWait_buildsNormally() = runBlocking {
+        val source = source().apply { whileWaitingForRecovery = {} }
+        assertEquals(ExternalSendResult.Sent(null), service(source).send(SendBalance.CORE, otherIdentity, amount, false))
+        assertEquals(listOf("coreTopUpExternalIdentity"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aFailedReadBeforeTheWait_isNotSent_withoutWaiting() = runBlocking {
+        val source = source().apply { externalLocks = { throw IllegalStateException("closed") } }
+        assertTrue(service(source).send(SendBalance.CORE, otherIdentity, amount, false) is ExternalSendResult.NotSent)
+        assertEquals(0, source.excludingRecoveryEntries)
+        assertTrue(source.calls.isEmpty())
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_aLinkageErrorAfterTheLockWasBuilt_mayHaveGoneThrough() = runBlocking {
+        // #1710 review: classified like any other failure, by the build callback and the re-read.
+        var built = false
+        val reread = source().apply {
+            externalLocks = { if (built) listOf(externalLock(4)) else emptyList() }
+            externalTopUp = {
+                built = true
+                throw UnsatisfiedLinkError("native method missing")
+            }
+        }
+        assertEquals(
+            ExternalSendResult.MayHaveGoneThrough,
+            service(reread).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        val callback = source().apply {
+            externalReportsBuilt = true
+            externalTopUp = { throw UnsatisfiedLinkError("native method missing") }
+        }
+        assertEquals(
+            ExternalSendResult.MayHaveGoneThrough,
+            service(callback).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        // Neither signal: nothing was built.
+        val none = source().apply { externalTopUp = { throw UnsatisfiedLinkError("native method missing") } }
+        assertTrue(service(none).send(SendBalance.CORE, otherIdentity, amount, false) is ExternalSendResult.NotSent)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_lockListUnreadable_isNotSent_withNoCall() = runBlocking {
+        val source = source().apply { externalLocks = { throw IllegalStateException("closed") } }
+        assertTrue(service(source).send(SendBalance.CORE, otherIdentity, amount, false) is ExternalSendResult.NotSent)
+        assertTrue(source.calls.isEmpty())
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_fundingGateClosed_orPendingPaymentExposed_isNotSent() = runBlocking {
+        val closed = source().apply { gateOpen = { false } }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.NOT_SYNCED),
+            service(closed).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertTrue(closed.calls.isEmpty())
+        val blocked = source().apply { freshFundingAllowed = false }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.PAYMENT_STILL_CONFIRMING),
+            service(blocked).send(SendBalance.CORE, otherIdentity, amount, false)
+        )
+        assertTrue(blocked.calls.isEmpty())
+    }
+
+    // ── Core → Identity below Platform's top-up minimum (MO-1121) ─────
+
+    @Test
+    fun coreToSomeoneElsesIdentity_belowTheTopUpMinimum_isNotSent_withNoBuild() = runBlocking {
+        val source = source()
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM),
+            service(source).send(SendBalance.CORE, otherIdentity, Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS - 1), false)
+        )
+        assertTrue(source.calls.isEmpty())
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_atTheTopUpMinimum_isBuilt() = runBlocking {
+        val source = source()
+        assertEquals(
+            ExternalSendResult.Sent(null),
+            service(source).send(SendBalance.CORE, otherIdentity, Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS), false)
+        )
+        assertEquals(listOf("coreTopUpExternalIdentity"), source.calls)
+        assertEquals(CORE_MIN_IDENTITY_TOP_UP_DUFFS, source.lastDuffs)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_belowTheTopUpMinimum_stillResumesAnEarlierLock() = runBlocking {
+        val earlier = externalLock(5)
+        val source = source().apply { externalLocks = { listOf(earlier) } }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.EARLIER_TOP_UP_COMPLETED),
+            service(source).send(SendBalance.CORE, otherIdentity, Dash(1_000L), false)
+        )
+        assertEquals(listOf("resumeTopUpToRecordedRecipient"), source.calls)
+    }
+
+    @Test
+    fun coreToSomeoneElsesIdentity_belowTheMinimum_afterAConsumedEarlierLock_isNotSent_withNoBuild() = runBlocking {
+        val source = source().apply {
+            externalLocks = { listOf(externalLock(5, status = TrackedAssetLock.Status.RECOVERED_FROM_CHAIN)) }
+            resumeRecorded = { throw DashSdkError.PlatformWallet.AssetLockAlreadyConsumed("consumed") }
+        }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM),
+            service(source).send(SendBalance.CORE, otherIdentity, Dash(1_000L), false)
+        )
+        assertEquals(listOf("resumeTopUpToRecordedRecipient"), source.calls)
+    }
+
+    @Test
+    fun coreToOwnIdentity_theTopUpRefusesBelowTheMinimum_isNotSent() = runBlocking {
+        val source = source().apply { coreTopUpResult = { SdkWriteResult.NotBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON) } }
+        assertEquals(
+            ExternalSendResult.NotSent(NotSentReason.BELOW_TOP_UP_MINIMUM),
+            service(source).send(SendBalance.CORE, ownIdentity, Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS - 1), false)
         )
         assertEquals(listOf("coreTopUpIdentity"), source.calls)
     }
@@ -1464,9 +2001,7 @@ class ExternalSendServiceImplTest {
         val pairs = listOf(
             // The SDK funds P2PKH Platform addresses only.
             SendBalance.CORE to platformP2sh,
-            SendBalance.IDENTITY to ownIdentity,
-            // Someone else's identity from Core: the resume gate cannot protect it.
-            SendBalance.CORE to otherIdentity
+            SendBalance.IDENTITY to ownIdentity
         )
         for ((from, to) in pairs) {
             val source = source()
@@ -1660,6 +2195,48 @@ class ExternalSendServiceImplTest {
         assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(ownIdBase58))
         // A read only: nothing is sent.
         assertEquals(List(CoreTopUpRoute.entries.size + 1) { "coreTopUpRoute" }, source.calls)
+    }
+
+    /**
+     * D-71S4-04: Core → an identity the wallet does not manage reads its route from the external
+     * top-up's resume gate, so the amount page holds a new lock to the minimum before confirm and
+     * PIN, as it does for the own identity.
+     */
+    @Test
+    fun coreTopUpRoute_ofAnIdentityTheWalletDoesNotManage_isTheExternalTopUpsOwn() = runBlocking {
+        val source = source()
+        val service = service(source)
+        // The managed top-up cannot tell an identity it does not manage.
+        source.topUpRoute = { CoreTopUpRoute.UNKNOWN }
+
+        assertEquals(CoreTopUpRoute.NEW_LOCK, service.coreTopUpRoute(otherIdBase58))
+        assertTrue(otherId.contentEquals(source.lastLockQueryId))
+        assertEquals(Dash(CORE_MIN_IDENTITY_TOP_UP_DUFFS), coreTopUpMinimumAmount(SendBalance.CORE, SendBalance.IDENTITY, CoreTopUpRoute.NEW_LOCK))
+
+        // An unresolved lock recording the identity is resumed at any amount.
+        source.externalLocks = { listOf(externalLock(1)) }
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, service.coreTopUpRoute(otherIdBase58))
+
+        // The own identity whose route is unknown stays unknown: never the external gate.
+        source.lastLockQueryId = null
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(ownIdBase58))
+        assertNull(source.lastLockQueryId)
+
+        // #1710 review: an identity the SDK only watches is not in the managed set the send uses,
+        // so it reads the external gate even when the managed top-up's lookup would answer.
+        source.topUpRoute = { CoreTopUpRoute.NEW_LOCK }
+        source.externalLocks = { listOf(externalLock(1)) }
+        assertEquals(CoreTopUpRoute.RESUMES_LOCK, service.coreTopUpRoute(otherIdBase58))
+        source.topUpRoute = { CoreTopUpRoute.UNKNOWN }
+
+        // Unreadable lock list or managed set: unknown, never a minimum.
+        source.externalLocks = { throw java.io.IOException("sdk") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(otherIdBase58))
+        source.externalLocks = { emptyList() }
+        source.managedRead = { throw java.io.IOException("sdk") }
+        assertEquals(CoreTopUpRoute.UNKNOWN, service.coreTopUpRoute(otherIdBase58))
+        // A read only: nothing is sent.
+        assertTrue(source.calls.all { it == "coreTopUpRoute" })
     }
 
     @Test
@@ -2809,7 +3386,8 @@ class ExternalSendServiceImplTest {
         val source = DashSdkExternalSendSource(
             io.mockk.mockk(relaxed = true), io.mockk.mockk(relaxed = true), io.mockk.mockk(relaxed = true),
             io.mockk.mockk(relaxed = true), shielded, io.mockk.mockk(relaxed = true), io.mockk.mockk(relaxed = true),
-            config, io.mockk.mockk(relaxed = true), io.mockk.mockk(relaxed = true), io.mockk.mockk(relaxed = true)
+            config, io.mockk.mockk(relaxed = true), io.mockk.mockk(relaxed = true), io.mockk.mockk(relaxed = true),
+            io.mockk.mockk(relaxed = true)
         )
 
         assertNull(source.observeShieldedBalance().first())

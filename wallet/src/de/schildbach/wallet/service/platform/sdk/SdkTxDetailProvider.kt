@@ -108,7 +108,26 @@ data class SdkTxDetail(
      * payment output. False (not withheld, or withheld for a reason a
      * reload cannot fix) by default.
      */
-    val recipientsPendingMirror: Boolean = false
+    val recipientsPendingMirror: Boolean = false,
+    /**
+     * The identity (base58, in full) a Core → Identity top-up of an identity not provably the
+     * wallet's own pays ([AssetLockKind.isIdentitySend]): the sheet's To. Null for every other
+     * transaction, or when the lock could not be read.
+     */
+    val identityRecipient: String? = null,
+    /**
+     * True when the lock's recipient ([shieldLock] / [identityRecipient]) of a payment that shows
+     * one could not be read this time: unknown, not "none recorded". Transient: the feed keeps the
+     * recipient it already shows and reads again on its backoff ([sdkTxDetailFeed]).
+     */
+    val lockRecipientUnread: Boolean = false,
+    /**
+     * True when the asset-lock kind could not be decided this time
+     * ([AssetLockKindUnavailableException]; [assetLockKind] is then its fallback, or null):
+     * unknown, not "not a lock". Transient: the feed keeps the kind and recipient it already
+     * shows and reads again on its backoff ([sdkTxDetailFeed]).
+     */
+    val assetLockKindUnread: Boolean = false
 ) {
     /** True when the wallet's balance decreased (sent / internal move). */
     val isSent: Boolean get() = netAmountDuffs < 0 || direction == L1TxUiDirection.OUTGOING ||
@@ -149,6 +168,14 @@ internal fun SdkTxDetail.shieldSendSheet(): ShieldSendSheet? {
         toAddress = shieldLock?.recipientAddress
     )
 }
+
+/**
+ * The identity a sent Core → Identity top-up of an identity not provably the wallet's own
+ * ([AssetLockKind.isIdentitySend]) pays, shown as the sheet's To (dashwallet-ios #1519
+ * `TxDetailModel`), or null for every other transaction or an unreadable lock. Pure.
+ */
+internal fun SdkTxDetail.identitySendRecipient(): String? =
+    identityRecipient?.takeIf { isSent && assetLockKind?.isIdentitySend == true }
 
 /**
  * A minimal, default (no user-set category / no memo) [TransactionMetadata]
@@ -230,7 +257,13 @@ internal fun buildSdkTxDetail(
     // provably-ours address. Either way, no foreign output is ever shown as ours.
     ownershipUnknown: Boolean = false,
     // The Core → Shielded lock of a [AssetLockKind.isShieldSend] payment, see [SdkTxDetail.shieldLock].
-    shieldLock: ShieldLockDetail? = null
+    shieldLock: ShieldLockDetail? = null,
+    // The identity a [AssetLockKind.isIdentitySend] top-up pays, see [SdkTxDetail.identityRecipient].
+    identityRecipient: String? = null,
+    // The lock's recipient could not be read, see [SdkTxDetail.lockRecipientUnread].
+    lockRecipientUnread: Boolean = false,
+    // The asset-lock kind could not be decided, see [SdkTxDetail.assetLockKindUnread].
+    assetLockKindUnread: Boolean = false
 ): SdkTxDetail {
     val outputs = decoded?.outputs.orEmpty()
 
@@ -307,7 +340,10 @@ internal fun buildSdkTxDetail(
         decodeFailed = decoded == null,
         assetLockKind = assetLockKind,
         shieldLock = shieldLock?.takeIf { assetLockKind?.isShieldSend == true },
-        recipientsPendingMirror = recipientsPendingMirror
+        recipientsPendingMirror = recipientsPendingMirror,
+        identityRecipient = identityRecipient?.takeIf { assetLockKind?.isIdentitySend == true },
+        lockRecipientUnread = lockRecipientUnread,
+        assetLockKindUnread = assetLockKindUnread
     )
 }
 
@@ -766,9 +802,19 @@ class SdkTxDetailProvider internal constructor(
         // Classify a wallet-authored internal move as a Platform-funding asset
         // lock (upgrade / top-up / invite) so the sheet renders "sent to" + the
         // "…Fee" title instead of "moved internally to". Null for a plain move.
-        val assetLockKind = assetLockKindResolver.kindFor(txIdDisplayHex.lowercase())
+        // An undecidable kind is unknown, not "not a lock": its fallback (as [kindFor] gives it),
+        // and the detail is read again ([SdkTxDetail.assetLockKindUnread]).
+        var assetLockKindUnread = false
+        var lockRecipientUnread = false
+        val assetLockKind = try {
+            assetLockKindResolver.kindForOrThrow(txIdDisplayHex.lowercase())
+        } catch (e: AssetLockKindUnavailableException) {
+            assetLockKindUnread = true
+            e.fallbackKind
+        }
         // A Core → Shielded payment shows its lock amount and recipient. Fail-soft: an
-        // unreadable lock leaves the sheet on the transaction's own amount and outputs.
+        // unreadable lock leaves the sheet on the transaction's own amount and outputs, or the
+        // feed on the recipient it already shows ([SdkTxDetail.lockRecipientUnread]).
         val shieldLock = if (assetLockKind?.isShieldSend == true) {
             try {
                 assetLockKindResolver.shieldLockDetailFor(txIdDisplayHex.lowercase())
@@ -777,6 +823,23 @@ class SdkTxDetailProvider internal constructor(
             } catch (t: Throwable) {
                 LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
                     .warn("shield lock read failed ({}); the sheet shows the transaction", t.javaClass.simpleName)
+                lockRecipientUnread = true
+                null
+            }
+        } else {
+            null
+        }
+        // A Core → Identity top-up of someone else's (or an undecided) identity shows that
+        // identity as To. Fail-soft like the shield lock above.
+        val identityRecipient = if (assetLockKind?.isIdentitySend == true) {
+            try {
+                assetLockKindResolver.identityTopUpRecipientFor(txIdDisplayHex.lowercase())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                LoggerFactory.getLogger(SdkTxDetailProvider::class.java)
+                    .warn("top-up recipient read failed ({}); the sheet shows the transaction", t.javaClass.simpleName)
+                lockRecipientUnread = true
                 null
             }
         } else {
@@ -792,7 +855,10 @@ class SdkTxDetailProvider internal constructor(
             inputTxoForeign = inputIsForeign,
             assetLockKind = assetLockKind,
             ownershipUnknown = ownershipUnknown,
-            shieldLock = shieldLock
+            shieldLock = shieldLock,
+            identityRecipient = identityRecipient,
+            lockRecipientUnread = lockRecipientUnread,
+            assetLockKindUnread = assetLockKindUnread
         )
     }
 

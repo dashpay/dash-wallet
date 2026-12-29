@@ -487,7 +487,8 @@ file's naming, comment density, and idiom").
 
 - 11 `@HiltWorker`s; base classes `service/work/BaseWorker.kt` (progress 0→100, `errorResult(message)`, a 100 ms
   delay workaround) and `BaseForegroundWorker`. Operation classes wrap enqueueing
-  (`service/platform/work/ResumeTopUpsOperation.kt`: one unique work name + `ExistingWorkPolicy.KEEP`, network
+  (`service/platform/work/ResumeTopUpsOperation.kt`: one unique work name, `ExistingWorkPolicy.KEEP` for the
+  periodic sweep and `APPEND_OR_REPLACE` after a top-up that may have left a lock, network
   constraint, exponential backoff).
 - Workers: `PerformTopUpWorker`, `ResumeTopUpsWorker`, `RestoreIdentityWorker` (1,112 lines),
   `PublishTransactionMetadataWorker`, `ShieldedInviteOverageWorker` (`service/platform/work/`);

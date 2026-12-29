@@ -44,32 +44,63 @@ internal val SDK_TX_DETAIL_MAX_POLL: Duration = 15.seconds
  * found is also read once more after [firstPoll], in case a change landed before the signals'
  * collector subscribed. A detail whose outgoing recipients are withheld only because an own
  * output's TXO row has not landed ([SdkTxDetail.recipientsPendingMirror]) is still pending: it is
- * emitted, but polled on the same backoff until a read shows the recipients.
+ * emitted, but polled on the same backoff until a read shows the recipients. So is a detail whose
+ * asset-lock kind ([SdkTxDetail.assetLockKindUnread]) or lock recipient
+ * ([SdkTxDetail.lockRecipientUnread]) could not be read: an unread kind keeps the kind already
+ * shown, and an unread kind or recipient keeps the recipient already shown, meanwhile.
  *
- * Emits only details [load] found, and only when one differs from the last emitted: a later
- * null (a failed read, a removed row) keeps what is shown. Never completes on its own; collect
- * it in the scope of the sheet, off the main thread ([load] reads the SDK store).
+ * [shown] is the detail the sheet already shows when the feed starts (published from another
+ * read), or null: it is what an unread first read keeps, and the first read is emitted only when
+ * it differs from it. Emits only details [load] found, and only when one differs from the last
+ * emitted: a later null (a failed read, a removed row) keeps what is shown. Never completes on its
+ * own; collect it in the scope of the sheet, off the main thread ([load] reads the SDK store).
  */
 fun sdkTxDetailFeed(
     load: suspend () -> SdkTxDetail?,
     refreshSignals: Flow<Unit>,
     firstPoll: Duration = SDK_TX_DETAIL_FIRST_POLL,
-    maxPoll: Duration = SDK_TX_DETAIL_MAX_POLL
+    maxPoll: Duration = SDK_TX_DETAIL_MAX_POLL,
+    shown: SdkTxDetail? = null
 ): Flow<SdkTxDetail> = channelFlow {
     val wake = Channel<Unit>(Channel.CONFLATED)
     launch { refreshSignals.collect { wake.trySend(Unit) } }
-    var last: SdkTxDetail? = null
+    var last: SdkTxDetail? = shown
     var poll = firstPoll
     // The signals' collector may subscribe after a change already landed: the first detail
     // found is read once more after [firstPoll], whatever the signals say.
     var reconciled = false
     while (true) {
-        val detail = load()
+        val loaded = load()
+        // What could not be read this time keeps what is already shown: the shown kind for an
+        // unread kind (never the read's fallback over it; a kind that was read wins), a shield
+        // lock of the same kind, and the identity of an identity send (someone else's or
+        // undecided: a read can move it between the two).
+        val previous = last
+        val detail = if (loaded != null && previous != null &&
+            (loaded.assetLockKindUnread || loaded.lockRecipientUnread)
+        ) {
+            val kind = if (loaded.assetLockKindUnread) {
+                previous.assetLockKind ?: loaded.assetLockKind
+            } else {
+                loaded.assetLockKind
+            }
+            loaded.copy(
+                assetLockKind = kind,
+                shieldLock = loaded.shieldLock ?: previous.shieldLock?.takeIf { previous.assetLockKind == kind },
+                identityRecipient = loaded.identityRecipient ?: previous.identityRecipient?.takeIf {
+                    previous.assetLockKind?.isIdentitySend == true && kind?.isIdentitySend == true
+                }
+            )
+        } else {
+            loaded
+        }
         if (detail != null && detail != last) {
             last = detail
             send(detail)
         }
-        if (detail == null || detail.recipientsPendingMirror) {
+        if (detail == null || detail.recipientsPendingMirror || detail.lockRecipientUnread ||
+            detail.assetLockKindUnread
+        ) {
             withTimeoutOrNull(poll) { wake.receive() }
             poll = minOf(poll * 2, maxPoll)
         } else if (!reconciled) {

@@ -300,6 +300,41 @@ class SdkTxDetailTest {
         }
     }
 
+    // ── Core → Identity top-up of someone else's identity (detail sheet) ─────
+
+    @Test
+    fun `a top-up of someone else's identity shows the identity as To`() {
+        for (kind in listOf(AssetLockKind.TOPUP_EXTERNAL, AssetLockKind.TOPUP_UNDECIDED)) {
+            val detail = buildSdkTxDetail(
+                record = record(netAmountDuffs = -1_000_241, feeDuffs = 241, directionCode = 2),
+                decoded = decoded,
+                myOutputAddresses = emptySet(),
+                inputTxoAddresses = listOf(null),
+                inputTxoValues = listOf(null),
+                assetLockKind = kind,
+                identityRecipient = "EeEuq3fullidentityidfs17jG"
+            )
+            assertTrue(detail.isSent)
+            assertFalse(detail.isInternal)
+            assertEquals("EeEuq3fullidentityidfs17jG", detail.identitySendRecipient())
+            assertNull("not a shielded send", detail.shieldSendSheet())
+            // A send's default tax category, like any outgoing payment.
+            assertEquals(org.dash.wallet.common.transactions.TransactionCategory.Sent, detail.toDefaultMetadata().type)
+        }
+        // The own top-up keeps its sheet and drops a recipient it was handed.
+        val own = buildSdkTxDetail(
+            record = record(netAmountDuffs = -1_000_241, feeDuffs = 241, directionCode = 2),
+            decoded = decoded,
+            myOutputAddresses = emptySet(),
+            inputTxoAddresses = listOf(null),
+            inputTxoValues = listOf(null),
+            assetLockKind = AssetLockKind.TOPUP,
+            identityRecipient = "EeEuq3fullidentityidfs17jG"
+        )
+        assertNull(own.identityRecipient)
+        assertNull(own.identitySendRecipient())
+    }
+
     // ── Outgoing send ─────────────────────────────────────────────────
 
     @Test
@@ -631,6 +666,52 @@ class SdkTxDetailTest {
 
         val bigVout = txoOutpoint(wire, 0x0102_0304)
         assertArrayEquals(byteArrayOf(4, 3, 2, 1), bigVout.copyOfRange(32, 36))
+    }
+
+    // ── An undecidable asset-lock kind (#1710 third review) ───────────
+
+    @Test
+    fun `an undecidable asset-lock kind is its fallback and is read again, a definite answer is not`() {
+        val entity = mockk<TransactionEntity> {
+            every { txid } returns decoded.txid
+            every { transactionData } returns rawTxBytes
+            accountingOf(this).net = -70_247L
+            accountingOf(this).fee = 247L
+            every { context } returns 1
+            accountingOf(this).direction = 1
+            every { firstSeen } returns 1_770_000_000L
+            every { blockTimestamp } returns 0
+        }
+        val db = mockk<DashDatabase> {
+            every { transactionDao() } returns mockk<TransactionDao> { coEvery { getByTxid(any()) } returns entity }
+            every { txoDao() } returns mockk()
+        }
+        val sdkService = mockk<DashSdkService> {
+            coEvery { ensureStarted() } returns Unit
+            every { databaseOrNull() } returns db
+        }
+        val displayCacheDao = mockk<de.schildbach.wallet.database.dao.TxDisplayCacheDao> {
+            coEvery { getEntriesByIds(any()) } returns emptyList()
+        }
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } throws UnsatisfiedLinkError("no native library")
+            for ((answer, expected) in listOf<Pair<() -> AssetLockKind?, Pair<AssetLockKind?, Boolean>>>(
+                { throw AssetLockKindUnavailableException(AssetLockKind.TOPUP_UNDECIDED) } to (AssetLockKind.TOPUP_UNDECIDED to true),
+                { throw AssetLockKindUnavailableException(null) } to (null to true),
+                { null } to (null to false)
+            )) {
+                val resolver = mockk<AssetLockKindResolver>(relaxed = true) {
+                    coEvery { kindForOrThrow(any()) } answers { answer() }
+                }
+                val detail = runBlocking { testProvider(sdkService, displayCacheDao, resolver).load(decoded.txidDisplayHex) }
+                assertNotNull(detail)
+                assertEquals(expected.first, detail!!.assetLockKind)
+                assertEquals(expected.second, detail.assetLockKindUnread)
+            }
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
     }
 
     // ── Native-lib failure hardening ──────────────────────────────────

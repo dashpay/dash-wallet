@@ -31,7 +31,8 @@ import de.schildbach.wallet.service.DisplayCacheRefreshBus
 import de.schildbach.wallet.service.BlockchainService
 import de.schildbach.wallet.service.BlockchainServiceImpl
 import de.schildbach.wallet.service.platform.IdentityRepository
-import de.schildbach.wallet.service.platform.sdk.AssetLockKind
+import de.schildbach.wallet.service.platform.sdk.ASSET_LOCK_STATUS_REFUNDED
+import de.schildbach.wallet.service.platform.sdk.showsPlatformCreditsState
 import de.schildbach.wallet.service.platform.sdk.AssetLockKindResolver
 import de.schildbach.wallet.service.platform.sdk.CutoverUiDataService
 import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
@@ -479,7 +480,7 @@ class TransactionResultViewModel @Inject constructor(
                 _sdkTxDetail.value = detail
                 _shownTxId.value = txId
                 monitorTransactionMetadata(txId)
-                followTopUpCredited(txId, emptyFlow()) { _sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP }
+                followTopUpCredited(txId, emptyFlow()) { _sdkTxDetail.value?.assetLockKind?.showsPlatformCreditsState == true }
             }
         }
     }
@@ -556,7 +557,10 @@ class TransactionResultViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             sdkTxDetailFeed(
                 load = { loadSdkDetailOrNull(txId) },
-                refreshSignals = refreshes
+                refreshSignals = refreshes,
+                // A detail already published (the source choice reads it first) is what an
+                // unread first read keeps.
+                shown = _sdkTxDetail.value
             ).collect { detail -> publishSdkDetail(txId, detail) }
         }
         // A top-up's credits land after its lock: re-read on every refresh, not only when the
@@ -564,7 +568,7 @@ class TransactionResultViewModel @Inject constructor(
         // classification changes (a top-up classified only on a later read).
         val classified = _sdkTxDetail.filterNotNull().map { it.assetLockKind }.distinctUntilChanged().map { }
         followTopUpCredited(txId, merge(classified, refreshes)) {
-            _sdkTxDetail.value?.assetLockKind == AssetLockKind.TOPUP
+            _sdkTxDetail.value?.assetLockKind?.showsPlatformCreditsState == true
         }
         viewModelScope.launch(Dispatchers.IO) {
             row.map { it?.exchangeRateOrNull() }.collect { _sdkRowRate.value = it }
@@ -769,19 +773,33 @@ class TransactionResultViewModel @Inject constructor(
 
     /**
      * Credited state for an SDK-era top-up (which has no `topups`-table
-     * row): true = credited, false = still pending (its lock awaits the
-     * credit transfer in the SDK's recovery queue), null = not an SDK
-     * top-up or state unknowable (SDK down). Read-only and no-boot.
+     * row): true = credited, false = not credited (its lock awaits the
+     * credit transfer in the SDK's recovery queue, or was refunded to the
+     * wallet), null = not an SDK top-up or state unknowable (SDK down, or
+     * the lock's stored status unreadable). Read-only and no-boot.
      *
-     * "True" here means "no pending lock found" — after a phrase restore
+     * Refunded is false, not null: both sheets show the same text for the
+     * two, but false replaces a "credited" shown earlier and is not asked again.
+     *
+     * "True" here means "no pending lock found, and none refunded" — after a phrase restore
      * the tracked-lock table is empty, so an unclaimed top-up ALSO reads
      * as credited until chain rediscovery lands. Trust it for labels,
      * nothing stronger.
      */
     suspend fun sdkTopUpCredited(txId: Sha256Hash): Boolean? {
         val txHex = txId.toString()
-        if (assetLockKindResolver.kindFor(txHex) != AssetLockKind.TOPUP) return null
+        if (assetLockKindResolver.kindFor(txHex)?.showsPlatformCreditsState != true) return null
         val pending = sdkTopUpRecoveryService.isTopUpPending(txHex) ?: return null
-        return !pending
+        if (pending) return false
+        // The recovery list drops a refunded lock as it drops a consumed one; only its status tells.
+        val lockStatus = try {
+            assetLockKindResolver.lockStatusFor(txHex)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("could not read the SDK asset lock of top-up {}", txId, e)
+            return null
+        }
+        return lockStatus != ASSET_LOCK_STATUS_REFUNDED
     }
 }

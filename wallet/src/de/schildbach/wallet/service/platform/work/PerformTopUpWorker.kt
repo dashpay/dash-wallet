@@ -20,6 +20,7 @@ import android.app.Application
 import android.content.Context
 import androidx.hilt.work.HiltWorker
 import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dagger.assisted.Assisted
@@ -258,7 +259,10 @@ class PerformTopUpWorker @AssistedInject constructor(
             is SdkWriteResult.Ambiguous -> {
                 // The lock, if broadcast, is Rust-tracked — the recovery
                 // worker completes it; never re-run the purchase itself.
-                ResumeTopUpsOperation(applicationContext as Application).enqueue()
+                // Appended: a drain already running may have read its list before
+                // this lock was built, and must not swallow the request.
+                ResumeTopUpsOperation(applicationContext as Application)
+                    .enqueue(ExistingWorkPolicy.APPEND_OR_REPLACE)
                 log.error("top-up outcome unconfirmed; recovery worker enqueued", result.cause)
                 Result.failure(
                     workDataOf(
