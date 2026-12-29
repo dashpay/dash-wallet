@@ -53,6 +53,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -330,6 +331,31 @@ class DashPayUserPlatformProfileTest {
         val state = vm.await { it.shieldedAddressRead != ShieldedAddressRead.NOT_READ }
         assertEquals(ShieldedAddressRead.PUBLISHED, state.shieldedAddressRead)
         assertEquals("Rob", state.profile.displayName)
+    }
+
+    @Test
+    fun aPictureReplacedAtTheSameUrl_isEmitted_thoughOnlyItsHashDiffers() = runBlocking {
+        fun onlyHash(hash: ByteArray) = json(
+            "displayName" to cached.displayName,
+            "publicMessage" to cached.publicMessage,
+            "avatarUrl" to cached.avatarUrl,
+            "avatarHash" to hash
+        )
+        val vm = open()
+        platform.complete(onlyHash(newHash))
+        withTimeout(10_000) { while (vm.openingReadIsRunning()) delay(5) }
+        val first = vm.uiState.value
+        assertEquals("equal, as equals ignores the hash", cached, first.profile)
+        assertArrayEquals(newHash, first.profile.avatarHash)
+
+        // Replaced again while the sheet is open: a second read differs in nothing else. An equal
+        // state would not be stored at all, so the old hash would stay.
+        val newerHash = ByteArray(32) { 8 }
+        coEvery { sdkProfileQueries.currentProfile(any()) } returns onlyHash(newerHash)
+        payChoices.value = true
+        val second = vm.await { it.shieldedAddressRead != ShieldedAddressRead.NOT_READ }
+        assertArrayEquals(newerHash, second.profile.avatarHash)
+        assertNotEquals("Compose sees a change", first, second.copy(shieldedAddressRead = first.shieldedAddressRead))
     }
 
     private fun DashPayUserBottomSheetViewModel.openingReadIsRunning(): Boolean =

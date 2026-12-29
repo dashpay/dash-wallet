@@ -463,7 +463,8 @@ private fun UserInfoCard(
                 ProfileAvatar(
                     avatarUrl = profile.avatarUrl,
                     username = profile.username,
-                    modifier = Modifier.size(60.dp)
+                    modifier = Modifier.size(60.dp),
+                    avatarHash = profile.avatarHash
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

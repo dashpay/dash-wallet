@@ -41,6 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendService
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.safeErrorSummary
+import de.schildbach.wallet.ui.compose_views.avatarHashKey
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.shieldedPrecheck
@@ -100,8 +101,18 @@ data class DashPayUserBottomSheetUIState(
      * [notifications] ([withPlatformProfile]); kept in this state so that every later refresh of
      * [userData] applies it again in the same atomic update. Display only, never stored.
      */
-    val platformProfile: DashPayProfile? = null
-)
+    val platformProfile: DashPayProfile? = null,
+    /**
+     * The content of the avatar hash in [userData], set with it ([withUserData]).
+     * [DashPayProfile.equals] ignores the hash, so without this a picture replaced at the same URL
+     * would make an equal state, which the flow and Compose drop.
+     */
+    val avatarHashKey: String? = null
+) {
+    /** This state showing [userData]; the only way to change it, so [avatarHashKey] follows. */
+    fun withUserData(userData: UsernameSearchResult?): DashPayUserBottomSheetUIState =
+        copy(userData = userData, avatarHashKey = avatarHashKey(userData?.dashPayProfile?.avatarHash))
+}
 
 /** What the profile sheet's read of a user's profile found about a shielded address (MO-1245). */
 enum class ShieldedAddressRead {
@@ -270,7 +281,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
         initialized = true
         pinnedUserId = userData.dashPayProfile.userId
 
-        _uiState.update { it.copy(userData = userData) }
+        _uiState.update { it.withUserData(userData) }
         observeContactNotifications(userData.dashPayProfile)
         observeHasIdentity()
         // Started before the pay read, which joins it.
@@ -342,7 +353,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             return
         }
         _uiState.update { state ->
-            state.copy(platformProfile = profile, userData = state.userData?.withPlatformProfile(profile))
+            state.copy(platformProfile = profile).withUserData(state.userData?.withPlatformProfile(profile))
         }
     }
 
@@ -486,8 +497,8 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     private fun refreshPinned(
         state: DashPayUserBottomSheetUIState,
         fresh: UsernameSearchResult
-    ): DashPayUserBottomSheetUIState = state.copy(
-        userData = pinnedRefresh(pinnedUserId, state.userData, fresh, ::mergePreservingProfileFields)
+    ): DashPayUserBottomSheetUIState = state.withUserData(
+        pinnedRefresh(pinnedUserId, state.userData, fresh, ::mergePreservingProfileFields)
             ?.withPlatformProfile(state.platformProfile)
     )
 
