@@ -95,20 +95,17 @@ class ShieldedHistoryNamesAndDatesTest {
     }
 
     @Test
-    fun aNamedPaymentsType_isTheBalanceItWasPaidFrom_notTheAddress() {
+    fun aNamedPaymentsType_isShielded_whateverPaidIt_andNotTheAddress() {
         val address = "tdash1zexample0orchard0address0of0alice0abcd"
-        val balances = mapOf(
-            0 to R.string.transaction_route_shielded,
-            ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE to R.string.username_pay_source_identity_shielded
-        )
-        balances.forEach { (account, name) ->
+        listOf(0, ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE).forEach { account ->
             val entry = sent("01".repeat(32)).copy(accountIndex = account)
             fun detail(entry: ShieldedActivityEntry, recipient: ShieldedTipRecipient?) = checkNotNull(
                 platformActivityDetailOf(entry, CounterpartyOwnership.UNKNOWN, address, tipRecipient = recipient)
             )
 
             val named = detail(entry, alice)
-            assertEquals("res:$name", platformActivityTypeText(named, resolve))
+            assertEquals("res:${R.string.transaction_route_shielded}", platformActivityTypeText(named, resolve))
+            assertNull("a Sent does not record what paid it", named.fromBalanceRes)
             assertEquals("the full address keeps its own row", address, named.toAddress)
             // Without a record, the shortened address as before; a memo wins in both.
             assertEquals(shortenForRow(address), platformActivityTypeText(detail(entry, null), resolve))

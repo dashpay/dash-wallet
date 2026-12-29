@@ -1299,8 +1299,6 @@ internal fun planShieldedHistoryRows(
  * @param shieldedTransfer a payment within the pool ([isShieldedTransfer]): a Received (2), a
  *   Sent (3) or a ShieldedSpend (7) to an Orchard address. The sheet's top icon is then the
  *   shield, not the direction arrow (the History row keeps [iconType]).
- * @param identityShielded the entry is of an Identity Shielded account ([isIdentityShieldedAccount]);
- *   a payment to a username names that balance in Type (a Sent has no [fromBalanceRes]).
  */
 data class PlatformActivityDetail(
     @StringRes val titleRes: Int,
@@ -1321,8 +1319,7 @@ data class PlatformActivityDetail(
     val identityId: String? = null,
     val restoredSpend: Boolean = false,
     val toRecipient: ShieldedTipRecipient? = null,
-    val shieldedTransfer: Boolean = false,
-    val identityShielded: Boolean = false
+    val shieldedTransfer: Boolean = false
 ) {
     /** Value-free: a detail carries amounts, addresses, ids and a memo, which must never reach a log. */
     override fun toString(): String = "PlatformActivityDetail(titleRes=$titleRes, statusRes=$statusRes)"
@@ -1341,9 +1338,10 @@ fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
  * shortened destination, else the shielded balance's name. This is the Home row's route pill,
  * except that:
  * - an Identity Shielded receipt's memo shows only here (its To row names the balance);
- * - a payment with a recorded recipient ([PlatformActivityDetail.toRecipient]) shows the name of
- *   the balance it was paid from ([PlatformActivityDetail.identityShielded]), where the pill shows
- *   the shortened address: the sheet has the full address in its own row;
+ * - a payment with a recorded recipient ([PlatformActivityDetail.toRecipient]) reads "Shielded",
+ *   the kind of payment, where the pill shows the shortened address: the sheet has the full
+ *   address in its own row. It never names the balance that paid, which a Sent does not record
+ *   ([SENT_TO_SHIELDED_ADDRESS]);
  * - a Sent of Identity Shielded with neither a recipient nor an address reads "Shielded" here,
  *   as its detail has no [PlatformActivityDetail.fromBalanceRes], and "Identity Shielded" there.
  * Pure.
@@ -1351,7 +1349,7 @@ fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
 fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int) -> String): String =
     detail.memo?.takeIf { it.isNotBlank() }
         ?: detail.routeRes?.let(resolveString)
-        ?: detail.toRecipient?.let { resolveString(shieldedRouteRes(detail.identityShielded)) }
+        ?: detail.toRecipient?.let { resolveString(R.string.transaction_route_shielded) }
         ?: detail.toAddress?.let(::shortenForRow)
         ?: resolveString(shieldedRouteRes(detail.fromBalanceRes == R.string.username_pay_source_identity_shielded))
 
@@ -1393,8 +1391,7 @@ fun platformActivityDetailOf(
             ?.let { Base58.encode(it) },
         restoredSpend = entry.kindTag == ShieldedActivityKindTag.SHIELDED_SPEND,
         toRecipient = tipRecipient?.takeIf { ownTransfer == null && isNameableTipSend(entry) },
-        shieldedTransfer = isShieldedTransfer(entry),
-        identityShielded = isIdentityShieldedAccount(entry.accountIndex)
+        shieldedTransfer = isShieldedTransfer(entry)
     )
 }
 
