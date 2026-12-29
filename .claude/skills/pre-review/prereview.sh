@@ -75,7 +75,8 @@ refresh_base() {
 }
 
 # verdict <repo> <sha> → clean | suggestions | blocking | stale (reviewed, but not over merge_base(base, sha)..sha
-# against the base's current tip: another base, or the base moved) | none
+# against the base's current tip: another base, or the base moved; or recorded without proof that the model's commands
+# ran, which records made before that check lack) | none
 read -r -d '' VERDICT_PY <<'PY'
 import json, os, subprocess, sys
 repo, sha = sys.argv[1:3]
@@ -92,7 +93,7 @@ _, tip = git("rev-parse", "--verify", "-q", base + "^{commit}")
 # the review must have been of exactly need..sha AND against the base as it is now. An older base is not enough even
 # when it is an ancestor of need: a branch that undoes a change the base made after it shows the undo in need..sha
 # only. And a base that moved on without changing the merge base was never checked against this branch.
-ok = bool(need) and bool(tip) and (rec.get("base") or "") == need and (rec.get("base_tip") or "") == tip
+ok = bool(need) and bool(tip) and (rec.get("base") or "") == need and (rec.get("base_tip") or "") == tip and rec.get("proven") is True
 print((rec.get("verdict") or "none") if ok else "stale")
 PY
 verdict() { python3 -c "$VERDICT_PY" "$@"; }
@@ -178,7 +179,7 @@ review_locked() {
   mb=$(git -C "$repo" merge-base "$base" "$sha") || { say "no merge base of $sha and $base"; return 2; }
   mkdir -p "$VERDICTS"
   if [[ "$mb" == "$sha" ]]; then   # the commit is on the base: nothing of ours in the range (the record keeps that base)
-    { printf '{"verdict": "clean", "counts": {}, "base": "%s", "base_tip": "%s", "base_ref": "%s", "model": "none: no commits over the base"}' \
+    { printf '{"verdict": "clean", "counts": {}, "base": "%s", "base_tip": "%s", "base_ref": "%s", "model": "none: no commits over the base", "proven": true}' \
       "$mb" "$(git -C "$repo" rev-parse --verify -q "$base^{commit}")" "$base" > "$VERDICTS/.$sha.json.$$" && mv "$VERDICTS/.$sha.json.$$" "$VERDICTS/$sha.json"; } \
       2>/dev/null || { rm -f "$VERDICTS/.$sha.json.$$" 2>/dev/null; say "cannot write $VERDICTS/$sha.json: not reviewed"; return 2; }
     say "${sha:0:10} has no commits over $base, nothing to review"; passed "$repo" "$sha"; return
@@ -276,9 +277,9 @@ $PC/project.md (dash-wallet rules), and for money, keys, identities, persistence
   # runs codex's own binary, which the profile below has to let it read) a model has reported zero findings unread
   local token; token=$(python3 -c 'import secrets; print(secrets.token_hex(16))') && printf '%s\n' "$token" > "$wt/tmp/check" \
     || { say "cannot write $wt/tmp/check"; return 2; }
-  # codex itself: npm's @openai folder (the binary is in a package of its own there), else just the executable
+  # codex itself: npm's @openai folder (the launcher and the binary are packages of their own there), else the executable
   local codex_bin; codex_bin=$(python3 -c 'import os,shutil; print(os.path.realpath(shutil.which("codex")))')
-  [[ "$codex_bin" == */node_modules/@openai/codex/* ]] && codex_bin="${codex_bin%%/node_modules/@openai/codex/*}/node_modules/@openai"
+  [[ "$codex_bin" == */node_modules/@openai/* ]] && codex_bin="${codex_bin%%/node_modules/@openai/*}/node_modules/@openai"
   local fs alt queue=("$wt/tree/.git/objects") seen=" "
   # an explicit deny on the codex home as well: codex skips the sandbox for a command an allow rule matches unless the
   # profile holds an explicit Deny (an implicit one, a path simply not granted, does not count)
@@ -337,8 +338,8 @@ EOF
     tail -5 "$log" >&2
     [[ $rc -ne 124 ]] && grep -q "not supported when using Codex with a ChatGPT account" "$log" && say "this login does not serve $MODEL: \
 update the CLI (npm i -g @openai/codex@latest) and log in with a ChatGPT account that has it (README.md, Setup)"
-    [[ $rc -ne 124 && -z "${CODEX_API_KEY:-}" ]] && ! waitfor codex login status >/dev/null 2>&1 && say "Codex has no login: \
-codex login (a ChatGPT plan), CODEX_API_KEY (an API key) or a model_provider in its config.toml (README.md, Setup)"
+    [[ $rc -ne 124 && -z "${CODEX_API_KEY:-}" ]] && ! waitfor codex login status >/dev/null 2>&1 && say "Codex has no login, so \
+unless a model_provider in its config.toml serves $MODEL (then see its error above), set one up: codex login or CODEX_API_KEY (README.md, Setup)"
     rm -f "$out" "$log"; return 2
   fi
   # belt and braces: a key that reached the answer by any other route is redacted before the report is shown or kept
@@ -373,7 +374,7 @@ def publish(target, write):  # a temporary file in the same folder, then one ren
         write(fh)
     os.replace(tmp, target)
 publish(path[:-5] + ".md", lambda fh: fh.write(open(report).read()))
-publish(path, lambda fh: json.dump({"verdict": v, "counts": c, "base": mb, "base_tip": base_tip, "base_ref": base, "model": model,
+publish(path, lambda fh: json.dump({"verdict": v, "counts": c, "proven": True, "base": mb, "base_tip": base_tip, "base_ref": base, "model": model,
                                     "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}, fh))
 print(f"pre-review: verdict {v} {c} (report: {path[:-5]}.md)", file=sys.stderr)
 PY
@@ -408,7 +409,7 @@ if [[ "$(basename "$0")" == pre-push ]]; then
       clean) ;;
       suggestions) say "${lsha:0:10}: suggestions only (the bot will comment, not approve); pushing" ;;
       blocking) say "${lsha:0:10}: blocking findings, see $VERDICTS/$lsha.md"; refused=1 ;;
-      stale) say "${lsha:0:10}: reviewed over another range, or before $(base_ref) moved: run the review again \
+      stale) say "${lsha:0:10}: reviewed over another range, before $(base_ref) moved, or by an older version of this script: run the review again \
 (/pre-review, or .claude/skills/pre-review/prereview.sh), then push"; refused=1 ;;
       *) say "${lsha:0:10}: not reviewed: run /pre-review (or .claude/skills/pre-review/prereview.sh) on it, then push \
 (git push --no-verify pushes anyway, on purpose)"; refused=1 ;;

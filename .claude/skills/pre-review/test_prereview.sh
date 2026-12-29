@@ -151,14 +151,22 @@ FAKE_LOGIN_RC=1 OPENAI_API_KEY=k-openai FAKE_LAST='{"blocking": 0, "suggestion":
 ok "logged out, OPENAI_API_KEY set → copied into CODEX_API_KEY for codex" "$?:$(cat "$T/cdir.key")" 0:k-openai
 FAKE_LOGIN_RC=1 FAKE_PROVIDER=1 FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
 ok "logged out, no key, but a provider of the user's serves the model → reviewed" "$?:$(V)" 0:clean
-FAKE_LOGIN_RC=1 "$P" > "$T/nologin" 2>&1; ok "logged out, nothing serves the model → exit 2, and says how to log in" "$?:$(grep -c 'no login: codex login' "$T/nologin")" 2:1
+FAKE_LOGIN_RC=1 "$P" > "$T/nologin" 2>&1; ok "logged out, nothing serves the model → exit 2, and says how to log in" "$?:$(grep -c 'set one up: codex login' "$T/nologin")" 2:1
 FAKE_NO_COMMANDS=1 FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
 ok "zero findings from a model whose commands did not run → no verdict (exit 2)" "$?:$(V)" 2:none
 FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
 ok "the model's sandbox may read codex's own executable" "$(grep -c "\"$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$T/bin/codex")\" = \"read\"" "$T/cdir.args")" 1
 NM="$T/npm/lib/node_modules/@openai"; need mkdir -p "$NM/codex/bin" "$T/npm/bin"; cp "$T/bin/codex" "$NM/codex/bin/codex.js"; ln -s "$NM/codex/bin/codex.js" "$T/npm/bin/codex"
+NATIVE="$NM/codex-linux-x64/vendor/bin"; need mkdir -p "$NATIVE" "$T/native/bin"; cp "$T/bin/codex" "$NATIVE/codex"; ln -s "$NATIVE/codex" "$T/native/bin/codex"
 PATH="$T/npm/bin:$PATH" FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
 ok "  … and npm's @openai folder, which holds the binary, when it is installed there" "$?:$(grep -c "/npm/lib/node_modules/@openai\" = \"read\"" "$T/cdir.args")" 0:1
+PATH="$T/native/bin:$PATH" FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1
+ok "  … also when codex on PATH is the native package's binary" "$?:$(grep -c "/npm/lib/node_modules/@openai\" = \"read\"" "$T/cdir.args")" 0:1
+python3 - "$XDG_CACHE_HOME/prereview/$(git -C "$T/app" rev-parse HEAD).json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1])); assert r.pop("proven") is True; json.dump(r, open(sys.argv[1], "w"))
+PY
+ok "a clean record from before the proof was checked → stale, so the gate asks for a new review" "$?:$(V)" 0:stale
 ok "the model's commands get a bare environment with the key excluded (codex policy flags)" "$(grep -c -e 'shell_environment_policy.inherit=core' -e 'CODEX_API_KEY","OPENAI_API_KEY' "$T/cdir.args")" 2
 ok "  … and a permission profile: the tree, the repo's objects (alternates), the prompts, minimal system paths; no git config of the user's" \
   "$(grep -c 'default_permissions=prereview' "$T/cdir.args"):$(grep -c -e ":workspace_roots\" = { \".\" = \"read\" }" -e "\"$T/app/.git/objects\" = \"read\"" -e "pastaclaw/$PCSHA\" = \"read\"" "$T/cdir.args"):$(grep -c -e '~/.gitconfig" = ' -e '~/.config/git' -e '^-s$' "$T/cdir.args")" 1:1:0
@@ -244,6 +252,9 @@ stall_reset; PATH="$T/slowgit:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready
 if await_exit $SLOW "TERM during a stalled base fetch"; then   # a timeout is its FAIL; no replacement races the lock
   FAKE_LAST='{"blocking": 0, "suggestion": 0, "nitpick": 0}' "$P" >/dev/null 2>&1; ok "TERM during a stalled base fetch → the review stops at once, the lock is free" "$?" 0
 fi
+need mkdir -p "$T/timedout"; printf '#!/bin/sh\necho "waiting for network" >&2; exit 124\n' > "$T/timedout/timeout"; chmod +x "$T/timedout/timeout"
+PATH="$T/timedout:$PATH" "$P" > "$T/timedout.out" 2>&1
+ok "a review that times out → exit 2, no verdict, and the end of codex's log" "$?:$(V):$(grep -c 'waiting for network' "$T/timedout.out")" 2:none:1
 # a timeout that cannot kill the process group (or none at all): what codex leaves behind must not hold the lock
 need mkdir -p "$T/faketimeout"; printf '#!/bin/sh\nshift; exec "$@"\n' > "$T/faketimeout/timeout"; chmod +x "$T/faketimeout/timeout"
 stall_reset; PATH="$T/faketimeout:$T/slow:$PATH" "$P" >/dev/null 2>&1 & SLOW=$!; await_ready "a review under a weak timeout"
