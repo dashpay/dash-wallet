@@ -65,6 +65,7 @@ data class UsernameRow(val result: UsernameSearchResult) {
     val username: String get() = result.username
     val displayName: String get() = result.dashPayProfile.displayName
     val avatarUrl: String get() = result.dashPayProfile.avatarUrl
+    val avatarHash: ByteArray? get() = result.dashPayProfile.avatarHash
 }
 
 /** The network part of a search: usernames on Platform that are not contacts. */

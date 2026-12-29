@@ -62,7 +62,7 @@ import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
-import de.schildbach.wallet.service.platform.sdk.observeSettledIdentityShieldedBalance
+import de.schildbach.wallet.service.platform.sdk.observeShieldedBalanceSettled
 import de.schildbach.wallet.ui.dashpay.CreateIdentityViewModel
 import de.schildbach.wallet.ui.dashpay.EditProfileViewModel
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -78,11 +78,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.money.Dash
@@ -536,10 +537,7 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
                 status = shieldedBalanceService.shieldedSyncStatus,
                 reconciling = shieldedBalanceService.shieldedSpendReconciling,
                 held = shieldedBalanceService.shieldedBalanceHeld,
-                identity = cardIdentityShieldedBalance(
-                    current = shieldedBalanceService.observeIdentityShieldedBalance(),
-                    settled = shieldedBalanceService.observeSettledIdentityShieldedBalance()
-                ),
+                identity = cardIdentityShieldedBalance(shieldedBalanceService),
                 onError = { e, attempt ->
                     log.error("shielded card total flow error (attempt {}): {}", attempt, e.javaClass.simpleName)
                 }
@@ -894,27 +892,28 @@ internal fun shieldedCardTotal(
 }
 
 /**
- * The Identity Shielded balance as the "Shielded" card uses it. An amount comes only from [settled]
- * ([observeSettledIdentityShieldedBalance]), so one read before a spend is never added after it.
- * That there is none comes from [current], the balance as the service has it now: [settled] is
- * unknown while a spend reconciles or the first pass runs, when a wallet without an Identity
- * Shielded balance keeps its held or cached figure.
+ * The Identity Shielded balance as the "Shielded" card uses it, from one observation at a time. An
+ * amount shows only while the balance is settled ([observeShieldedBalanceSettled]) and was since
+ * this observation began; each change of that begins a new one, so an amount read before a spend is
+ * never added after it. "None" holds in both states and through a change: a wallet without an
+ * Identity Shielded balance keeps its held or cached figure over a spend and the first pass.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-internal fun cardIdentityShieldedBalance(
-    current: Flow<IdentityShieldedBalance>,
-    settled: Flow<IdentityShieldedBalance>
-): Flow<IdentityShieldedBalance> = current
-    .map { it == IdentityShieldedBalance.None }
-    .distinctUntilChanged()
-    .flatMapLatest { none ->
-        if (none) {
-            flowOf(IdentityShieldedBalance.None)
-        } else {
-            // A "none" that [current] no longer says is not known either.
-            settled.map { if (it == IdentityShieldedBalance.None) IdentityShieldedBalance.Unknown else it }
-        }
-    }
+internal fun cardIdentityShieldedBalance(service: ShieldedBalanceService): Flow<IdentityShieldedBalance> = flow {
+    val settled = service.observeShieldedBalanceSettled()
+    do {
+        var observeAgain = false
+        val settledAtStart = settled.first()
+        emitAll(
+            service.observeIdentityShieldedBalance().combine(settled, ::Pair).transformWhile { (balance, settledNow) ->
+                val none = balance == IdentityShieldedBalance.None
+                observeAgain = !none && settledNow != settledAtStart
+                emit(if (none || settledNow && settledAtStart) balance else IdentityShieldedBalance.Unknown)
+                !observeAgain
+            }
+        )
+    } while (observeAgain)
+}.distinctUntilChanged()
 
 /**
  * [shieldedCardTotal] over the live sources. A failing read, the identity's included, is unknown

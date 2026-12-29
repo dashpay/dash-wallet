@@ -294,7 +294,12 @@ private fun Section(title: String, rows: List<UsernameRow>, onRowClick: (Usernam
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                ProfileAvatar(avatarUrl = row.avatarUrl, username = row.username, modifier = Modifier.size(40.dp))
+                ProfileAvatar(
+                    avatarUrl = row.avatarUrl,
+                    username = row.username,
+                    modifier = Modifier.size(40.dp),
+                    avatarHash = row.avatarHash
+                )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = row.username,

@@ -127,18 +127,17 @@ class ProfilePictureHelper {
             return newUriBuilder.build()
         }
 
+        /**
+         * The crop in the picture's URL, or null (the whole picture) when there is none or it is
+         * not four finite numbers. The URL can come from another user's profile: never throws.
+         */
         fun extractZoomedRect(profilePicUri: Uri?): RectF? {
-            val zoomedRectParam = profilePicUri?.getQueryParameter(ZOOM_PARAM_KEY)
-            zoomedRectParam?.also {
-                val zoomedRectStr = it.split(",")
-                if (zoomedRectStr.size == 4) {
-                    return RectF(
-                            zoomedRectStr[0].toFloat(), zoomedRectStr[1].toFloat(),
-                            zoomedRectStr[2].toFloat(), zoomedRectStr[3].toFloat()
-                    )
-                }
-            }
-            return null
+            // An opaque URI ("mailto:x") has no query, and throws when asked for one.
+            if (profilePicUri == null || profilePicUri.isOpaque) return null
+            val zoomedRect = profilePicUri.getQueryParameter(ZOOM_PARAM_KEY)?.split(",") ?: return null
+            val sides = zoomedRect.mapNotNull { side -> side.toFloatOrNull()?.takeIf { it.isFinite() } }
+            if (zoomedRect.size != 4 || sides.size != 4) return null
+            return RectF(sides[0], sides[1], sides[2], sides[3])
         }
 
         fun removePicZoomParameter(url: String): Uri {
@@ -151,6 +150,8 @@ class ProfilePictureHelper {
 
         @Suppress("SameParameterValue")
         private fun removeParameter(uri: Uri, key: String): Uri {
+            // An opaque URI has no parameters, and throws when asked for them.
+            if (uri.isOpaque) return uri
             val newUriBuilder = uri.buildUpon().clearQuery()
             for (param in uri.queryParameterNames) {
                 newUriBuilder.appendQueryParameter(param,

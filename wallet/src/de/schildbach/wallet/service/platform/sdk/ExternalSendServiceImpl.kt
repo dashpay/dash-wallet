@@ -561,6 +561,10 @@ internal fun sendableShieldedBalance(balance: Dash, status: ShieldedSyncStatus, 
 internal fun shieldedBalanceSettled(status: ShieldedSyncStatus, reconciling: Boolean): Boolean =
     status == ShieldedSyncStatus.READY && !reconciling
 
+/** [shieldedBalanceSettled], now and at each change. */
+internal fun ShieldedBalanceService.observeShieldedBalanceSettled(): Flow<Boolean> =
+    combine(shieldedSyncStatus, shieldedSpendReconciling, ::shieldedBalanceSettled).distinctUntilChanged()
+
 /**
  * [ShieldedBalanceService.observeIdentityShieldedBalance], only while [shieldedBalanceSettled] and
  * unknown otherwise. Observed anew each time the balance settles: the service keeps its last value
@@ -568,11 +572,9 @@ internal fun shieldedBalanceSettled(status: ShieldedSyncStatus, reconciling: Boo
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun ShieldedBalanceService.observeSettledIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
-    combine(shieldedSyncStatus, shieldedSpendReconciling, ::shieldedBalanceSettled)
-        .distinctUntilChanged()
-        .flatMapLatest { settled ->
-            if (settled) observeIdentityShieldedBalance() else flowOf(IdentityShieldedBalance.Unknown)
-        }
+    observeShieldedBalanceSettled().flatMapLatest { settled ->
+        if (settled) observeIdentityShieldedBalance() else flowOf(IdentityShieldedBalance.Unknown)
+    }
 
 /**
  * Whether an External Send outcome may have changed one of THIS wallet's Platform-address
