@@ -1322,7 +1322,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 mock<AnalyticsService>()
-            )
+            ).also(::track) // clearing the store cancels the work but doesn't wait for it to end
             val store = ViewModelStore()
             val factory = object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
