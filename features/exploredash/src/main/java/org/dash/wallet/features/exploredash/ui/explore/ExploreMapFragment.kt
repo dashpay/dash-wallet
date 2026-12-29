@@ -284,14 +284,14 @@ class ExploreMapFragment : SupportMapFragment() {
                 currentMapItems = listOf()
             } else {
                 val bounds = inBounds ?: map.projection.visibleRegion.latLngBounds
-                val sortedMax = results.sortedBy {
+                val sortedMax = nearestWithLocation(results, ExploreViewModel.MAX_MARKERS) { latitude, longitude ->
                     userLocationState.distanceBetween(
                         bounds.center.latitude,
                         bounds.center.longitude,
-                        it.latitude ?: 0.0,
-                        it.longitude ?: 0.0
+                        latitude,
+                        longitude
                     )
-                }.take(ExploreViewModel.MAX_MARKERS)
+                }
                 setMarkers(sortedMax)
                 checkCameraFocus(sortedMax)
             }

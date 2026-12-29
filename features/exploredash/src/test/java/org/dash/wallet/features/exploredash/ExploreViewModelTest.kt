@@ -18,6 +18,8 @@
 package org.dash.wallet.features.exploredash
 
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -659,6 +661,66 @@ class ExploreViewModelTest {
         }
     }
 
+    /** The value is set by a worker on a real thread, so it is waited for, not expected after a fixed time. */
+    private suspend fun <T> LiveData<T>.awaitValue(done: (T?) -> Boolean): T? = withTimeout(10_000) {
+        while (!done(value)) {
+            kotlinx.coroutines.delay(10)
+        }
+        value
+    }
+
+    @Test
+    fun aStoreWithoutCoordinates_hasNoDistance_andComesLast() = runBlocking {
+        val unknown = Merchant().apply {
+            merchantId = "merchant1"
+            type = MerchantType.PHYSICAL
+            latitude = null
+            longitude = null
+        }
+        val known = Merchant().apply {
+            merchantId = "merchant1"
+            type = MerchantType.PHYSICAL
+            latitude = 30.1
+            longitude = -97.0
+        }
+        val dataSource = mockDataSource {
+            onBlocking {
+                observeMerchantLocations(any(), any(), any(), any(), any(), any(), any(), any())
+            } doReturn flowOf(listOf(unknown, known))
+        }
+        val locationMock = mock<UserLocationStateInt> {
+            on { observeUpdates() } doReturn flowOf(UserLocation(30.0, -97.0, 10.0))
+            on { distanceBetween(any(), any(), any(), any()) } doReturn 11_000.0
+            onBlocking { getCountryCodeFromLocation() } doReturn "US"
+        }
+        val dataSyncStatus = mock<DataSyncStatusService> {
+            on { getSyncProgressFlow() } doReturn flow { emit(Resource.loading(50.0)) }
+            on { hasObservedLastError() } doReturn flow { emit(false) }
+        }
+        val viewModel = ExploreViewModel(
+            dataSource,
+            locationMock,
+            dataSyncStatus,
+            networkState,
+            mockPreferences,
+            mock<AnalyticsService>()
+        ).also(::track)
+        viewModel.init(ExploreTopic.Merchants)
+        // the screen observes it: without an observer it has no value
+        val observer = Observer<UserLocation?> { }
+        viewModel.currentUserLocation.observeForever(observer)
+        viewModel.setFilterMode(FilterMode.All)
+        viewModel.monitorUserLocation()
+        viewModel.currentUserLocation.awaitValue { it != null }
+
+        viewModel.openAllMerchantLocations("merchant1", "DashSpend")
+
+        val locations = viewModel.allMerchantLocations.awaitValue { !it.isNullOrEmpty() }.orEmpty()
+        viewModel.currentUserLocation.removeObserver(observer)
+        assertEquals(listOf(30.1, null), locations.map { it.latitude })
+        assertEquals(listOf(11_000.0, Double.NaN), locations.map { it.distance })
+    }
+
     @Test
     fun openAllMerchantLocations_nearbyWithoutMapBounds_usesUserLocationNotOrigin() {
         // Regression test for the review finding on the noBounds fallback: in Nearby mode
@@ -1260,7 +1322,7 @@ class ExploreViewModelTest {
                 networkState,
                 mockPreferences,
                 mock<AnalyticsService>()
-            )
+            ).also(::track) // clearing the store cancels the work but doesn't wait for it to end
             val store = ViewModelStore()
             val factory = object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
