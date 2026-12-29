@@ -62,7 +62,6 @@ import de.schildbach.wallet.ui.LockScreenActivity
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedBalanceService
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
-import de.schildbach.wallet.service.platform.sdk.observeOwnRegisteredIdentityId
 import de.schildbach.wallet.ui.dashpay.CreateIdentityViewModel
 import de.schildbach.wallet.ui.dashpay.EditProfileViewModel
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
@@ -483,14 +482,15 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
             // The shielded card must never flash a bare "0" for a funded wallet
             // while the pool re-syncs (observeShieldedBalance emits Dash.ZERO
             // until ready AND during a re-scan), and it must show a balance the
-            // app already knows the moment the screen opens — a "Syncing…"
-            // placeholder appears ONLY when there is genuinely nothing better
-            // to show. Render from the latest of: the live balance, the sync
-            // status, the identity presence, the persisted last-known (cached)
-            // balance, and whether the live balance is readable (see
-            // [mapShieldedCardDisplay]). The live balance is the service's
-            // DISPLAY form, which holds a spend's transient zero. Display-only: the trust/gating
-            // semantics of shieldedSyncStatus elsewhere are unchanged.
+            // app already knows as soon as it is known to be the whole amount — a
+            // "Syncing…" placeholder appears ONLY when there is genuinely nothing better
+            // to show, or while Identity Shielded is unknown (below). Render from
+            // the latest of: the live balance, the sync status, the identity
+            // presence, the persisted last-known (cached) balance, and whether
+            // the live balance is readable (see [mapShieldedCardDisplay]). The
+            // live balance is the service's DISPLAY form, which
+            // holds a spend's transient zero. Display-only: the trust/gating semantics
+            // of shieldedSyncStatus elsewhere are unchanged.
             // Null: the display balance is pending (a restored reconciliation).
             var latestBalance: Dash? = Dash.ZERO
             var latestStatus = shieldedBalanceService.shieldedSyncStatus.value
@@ -498,9 +498,9 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
             // exists so a migrated wallet never flashes "0" before the first
             // identity emission.
             var latestHasShieldedContext = true
-            // Rendered instantly on open so a background re-scan on relaunch
-            // shows the known balance, not a spinner. Null until the runtime
-            // has ever persisted a trustworthy (READY) balance.
+            // Shown while a wallet known to have no Identity Shielded balance
+            // re-scans, instead of a spinner. Null until the runtime has ever
+            // persisted a trustworthy (READY) balance.
             var latestCachedBalance = shieldedBalanceService.lastKnownShieldedBalance()
             // Fail closed: while the live balance can't be read no amount on
             // this card is trustworthy, so it shows "Syncing…" until a retry
@@ -512,8 +512,9 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
             var latestSpendReconciling = shieldedBalanceService.shieldedSpendReconciling.value
 
             // Whether Identity Shielded is part of this card, and the sum when it is
-            // (MO-1242). Null until the first emission: "Syncing…", never a figure
-            // that may be only one part.
+            // (MO-1242). Null until the first emission, and unknown until the
+            // shielded runtime is up: "Syncing…", never a figure that may be only
+            // one part (the cached balance included).
             var latestTotal: ShieldedCardTotal? = null
 
             fun render() = renderShieldedCardAmount(
@@ -528,7 +529,6 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
                 reconciling = shieldedBalanceService.shieldedSpendReconciling,
                 held = shieldedBalanceService.shieldedBalanceHeld,
                 identity = shieldedBalanceService.observeIdentityShieldedBalance(),
-                registeredIdentityId = mainActivityViewModel.blockchainIdentityDataDao.observeOwnRegisteredIdentityId(),
                 onError = { e, attempt ->
                     log.error("shielded card total flow error (attempt {}): {}", attempt, e.javaClass.simpleName)
                 }
@@ -841,8 +841,8 @@ internal fun walletBalanceCardAmountText(
 /**
  * What the More-screen "Shielded" balance card renders (see
  * [mapShieldedCardDisplay]): the live balance, the persisted last-known
- * (cached) balance, the sum with Identity Shielded, the masked placeholder when Autohide Balance is on, or
- * the "Syncing…" placeholder.
+ * (cached) balance, the sum with Identity Shielded, the masked placeholder
+ * when Autohide Balance is on, or the "Syncing…" placeholder.
  */
 internal enum class ShieldedCardDisplay { LIVE_AMOUNT, CACHED_AMOUNT, TOTAL_AMOUNT, HIDDEN, SYNCING }
 
@@ -851,7 +851,10 @@ internal sealed interface ShieldedCardTotal {
     /** There is no Identity Shielded balance: the card shows the Shielded balance by its own rule. */
     data object ShieldedOnly : ShieldedCardTotal
 
-    /** Shielded and Identity Shielded added together; null while either part is not known. */
+    /**
+     * Shielded and Identity Shielded added together; null while either part is not known, also
+     * while it is not known whether there is an identity's balance at all.
+     */
     data class WithIdentity(val sum: Dash?) : ShieldedCardTotal {
         override fun toString(): String = "WithIdentity(known=${sum != null})"
     }
@@ -862,27 +865,21 @@ internal sealed interface ShieldedCardTotal {
  * ([homeShieldedBalance]), so the cards add up to Home's balance. [live] is the raw store balance.
  * While the card's display figure is [held] over a spend's transient zero, the sum is not known.
  *
- * Without an identity the card keeps its own rule. That is [IdentityShieldedBalance.None]; but the
- * service reports Unknown to every wallet until its shielded runtime is up, which a wallet without
- * an identity may never see. So until then (NOT_READY) a stored record that names no registered
- * identity ([hasRegisteredIdentity]) says the same. Once the runtime is up only None does: Unknown
- * then means that an identity's notes are held while its id is not recovered yet.
+ * Only [IdentityShieldedBalance.None] means that there is nothing to add, and the card keeps its own
+ * rule. Unknown, which the service reports to every wallet until its shielded runtime is up, never
+ * does, even when no identity is stored: a rescan clears that record while the identity's notes, and
+ * a cached Shielded-only figure, remain.
  */
 internal fun shieldedCardTotal(
     status: ShieldedSyncStatus,
     live: Dash,
     spendReconciling: Boolean,
     held: Boolean,
-    identity: IdentityShieldedBalance,
-    hasRegisteredIdentity: Boolean
-): ShieldedCardTotal {
-    val noneBeforeUp = identity == IdentityShieldedBalance.Unknown &&
-        status == ShieldedSyncStatus.NOT_READY && !hasRegisteredIdentity
-    return when {
-        identity == IdentityShieldedBalance.None || noneBeforeUp -> ShieldedCardTotal.ShieldedOnly
-        held -> ShieldedCardTotal.WithIdentity(null)
-        else -> ShieldedCardTotal.WithIdentity(homeShieldedBalance(status, live, spendReconciling, identity))
-    }
+    identity: IdentityShieldedBalance
+): ShieldedCardTotal = when {
+    identity == IdentityShieldedBalance.None -> ShieldedCardTotal.ShieldedOnly
+    held -> ShieldedCardTotal.WithIdentity(null)
+    else -> ShieldedCardTotal.WithIdentity(homeShieldedBalance(status, live, spendReconciling, identity))
 }
 
 /**
@@ -895,7 +892,6 @@ internal fun shieldedCardTotalFlow(
     reconciling: Flow<Boolean>,
     held: Flow<Boolean>,
     identity: Flow<IdentityShieldedBalance>,
-    registeredIdentityId: Flow<String?>,
     onError: (Throwable, Long) -> Unit,
     retryDelayMs: (Long) -> Long = ::readRetryDelayMs
 ): Flow<ShieldedCardTotal> = combine(
@@ -903,9 +899,9 @@ internal fun shieldedCardTotalFlow(
     status,
     reconciling,
     held,
-    combine(identity, registeredIdentityId, ::Pair)
-) { balance, syncStatus, spendReconciling, isHeld, (own, identityId) ->
-    shieldedCardTotal(syncStatus, balance, spendReconciling, isHeld, own, identityId != null)
+    identity
+) { balance, syncStatus, spendReconciling, isHeld, own ->
+    shieldedCardTotal(syncStatus, balance, spendReconciling, isHeld, own)
 }
     .retryWhen { e, attempt ->
         onError(e, attempt)
@@ -921,9 +917,10 @@ internal fun shieldedCardTotalFlow(
  * "balance not yet trustworthy") is unchanged.
  *
  * The card must show "Syncing…" ONLY when there is genuinely nothing better
- * to show. In every other case it prefers a real amount — the live balance
- * when trustworthy, otherwise the persisted last-known balance — so a
- * background re-scan on relaunch never hides a balance the app already knows.
+ * to show, or when it is not known whether an amount is all of it. In every
+ * other case it prefers a real amount — the live balance when trustworthy,
+ * otherwise the persisted last-known balance — so a background re-scan on
+ * relaunch never hides a balance the app already knows to be the whole one.
  *
  * - [hideBalance] (Autohide Balance is on, MO-1107) → HIDDEN, checked first:
  *   the user asked for the amount not to be shown, which outranks every
@@ -931,8 +928,9 @@ internal fun shieldedCardTotalFlow(
  *   ([de.schildbach.wallet.ui.main.HeaderBalanceFragment]).
  * - [total] is not [ShieldedCardTotal.ShieldedOnly] (MO-1242) → the sum with
  *   Identity Shielded when it is known, else "Syncing…" (also before the first
- *   answer, null). Never a cached or held figure, nor one part alone. The rules
- *   below are those of a wallet without an identity.
+ *   answer, null, and until the shielded runtime is up). Never a cached or held
+ *   figure, nor one part alone. The rules below are those of a wallet known to
+ *   have no Identity Shielded balance.
  * - [balanceUnreadable] (the live balance flow is failing) → "Syncing…", even
  *   when READY: no amount on the card is trustworthy until a retry reads it.
  * - [displayPending] (the display balance emitted null: a reconciliation
@@ -955,15 +953,12 @@ internal fun shieldedCardTotalFlow(
  *   shielded context) would otherwise fall through to a bare zero. No cache
  *   can exist while reconciling, so this never hides a known balance.
  * - a persisted [cachedBalance] exists → the CACHED amount, no placeholder:
- *   the common relaunch case (durable notes, runtime re-binding in the
- *   background), and any not-yet-READY rebind where a known balance beats a
- *   spinner.
+ *   a pass still running after the runtime came up, where a known balance
+ *   beats a spinner.
  * - NO cache and NO shielded context → the LIVE amount (which is `Dash.ZERO`,
- *   the flow's placeholder — here also the honest balance): on a fresh wallet
- *   with no platform identity bound or being created,
- *   [de.schildbach.wallet.service.platform.sdk.SdkWalletBinder] never binds
- *   the SDK wallet, `ensureShieldedReady` can never succeed, and the status
- *   stays NOT_READY forever — a permanent "Syncing…" would be a lie.
+ *   the flow's placeholder — here also the honest balance): a fresh wallet with
+ *   no platform identity bound or being created, still syncing, has nothing
+ *   shielded.
  * - Otherwise (no cache, a wallet that DOES have a shielded context, bring-up
  *   still pending) → "Syncing…": the first balance fetch on a funded/migrated
  *   wallet before the startup pass has completed — never flash a bare zero.

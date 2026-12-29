@@ -21,6 +21,7 @@ import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.ui.main.homeShieldedBalance
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -47,9 +48,8 @@ class ShieldedCardTotalTest {
         identity: IdentityShieldedBalance,
         status: ShieldedSyncStatus = ShieldedSyncStatus.READY,
         reconciling: Boolean = false,
-        held: Boolean = false,
-        registered: Boolean = identity != none
-    ) = shieldedCardTotal(status, live, reconciling, held, identity, registered)
+        held: Boolean = false
+    ) = shieldedCardTotal(status, live, reconciling, held, identity)
 
     private fun display(
         total: ShieldedCardTotal?,
@@ -106,17 +106,27 @@ class ShieldedCardTotalTest {
     }
 
     @Test
-    fun `before the runtime is up a wallet that stores no identity keeps its own rule`() {
-        // The service answers Unknown to every wallet until then: without this a fresh wallet
-        // would say "Syncing…" forever instead of its zero, and a relaunch would hide the cache.
-        assertEquals(
-            ShieldedCardTotal.ShieldedOnly,
-            total(unknown, ShieldedSyncStatus.NOT_READY, registered = false)
-        )
-        // Up, and still unknown without a stored id: an identity's notes are held, its id not recovered.
-        for (status in listOf(ShieldedSyncStatus.SYNCING, ShieldedSyncStatus.READY)) {
-            assertEquals(pending, total(unknown, status, registered = false))
-        }
+    fun `after a rescan and a restart the cached Shielded figure never shows as the total`() = runBlocking {
+        // The rescan cleared the identity record, but the identity's notes and the cached
+        // Shielded-only figure remain: the service says Unknown until the id is recovered.
+        val status = MutableStateFlow(ShieldedSyncStatus.NOT_READY)
+        val identity = MutableStateFlow<IdentityShieldedBalance>(unknown)
+        val totals = totals(identity, status)
+        suspend fun shown() = display(totals.first(), status.value)
+
+        assertEquals(ShieldedCardDisplay.SYNCING, shown())
+        status.value = ShieldedSyncStatus.SYNCING
+        assertEquals(ShieldedCardDisplay.SYNCING, shown())
+        status.value = ShieldedSyncStatus.READY
+        assertEquals(ShieldedCardDisplay.SYNCING, shown())
+        identity.value = known
+        assertEquals(ShieldedCardTotal.WithIdentity(Dash.parse("3")), totals.first())
+        assertEquals(ShieldedCardDisplay.TOTAL_AMOUNT, shown())
+
+        // Only a wallet reported to have none gets its cached figure back.
+        status.value = ShieldedSyncStatus.SYNCING
+        identity.value = none
+        assertEquals(ShieldedCardDisplay.CACHED_AMOUNT, shown())
     }
 
     @Test
@@ -133,33 +143,32 @@ class ShieldedCardTotalTest {
         }
     }
 
-    private fun totals(identity: Flow<IdentityShieldedBalance>, registeredId: Flow<String?>) = shieldedCardTotalFlow(
+    private fun totals(
+        identity: Flow<IdentityShieldedBalance>,
+        status: Flow<ShieldedSyncStatus> = flowOf(ShieldedSyncStatus.READY)
+    ) = shieldedCardTotalFlow(
         live = flowOf(live),
-        status = flowOf(ShieldedSyncStatus.READY),
+        status = status,
         reconciling = flowOf(false),
         held = flowOf(false),
         identity = identity,
-        registeredIdentityId = registeredId,
         onError = { _, _ -> },
         retryDelayMs = { 0L }
     )
 
     @Test
     fun `a failing identity read is unknown and is retried`() = runBlocking {
-        fun <T> failingOnce(value: T): Flow<T> {
-            var reads = 0
-            return flow {
-                if (reads++ == 0) throw java.io.IOException("unreadable")
-                emit(value)
-            }
+        var reads = 0
+        val failingOnce = flow {
+            if (reads++ == 0) throw java.io.IOException("unreadable")
+            emit(known)
         }
         val expected = listOf(pending, ShieldedCardTotal.WithIdentity(Dash.parse("3")))
-        assertEquals(expected, totals(failingOnce(known), flowOf("id")).take(2).toList())
-        assertEquals(expected, totals(flowOf(known), failingOnce<String?>("id")).take(2).toList())
+        assertEquals(expected, totals(failingOnce).take(2).toList())
     }
 
     @Test
     fun `the flow reports a wallet without an identity`() = runBlocking {
-        assertEquals(ShieldedCardTotal.ShieldedOnly, totals(flowOf(none), flowOf(null)).first())
+        assertEquals(ShieldedCardTotal.ShieldedOnly, totals(flowOf(none)).first())
     }
 }
