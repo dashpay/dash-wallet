@@ -17,9 +17,15 @@
 
 package de.schildbach.wallet.ui.more
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import de.schildbach.wallet.service.platform.sdk.IdentityShieldedBalance
 import de.schildbach.wallet.service.platform.sdk.ShieldedSyncStatus
 import de.schildbach.wallet.ui.main.homeShieldedBalance
+import de.schildbach.wallet.util.viewModels.MainCoroutineRule
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -28,15 +34,24 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.dash.wallet.common.money.Dash
+import org.dash.wallet.common.util.observe
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
 
 /**
  * MO-1242: the More screen's Shielded card shows Shielded and Identity Shielded added together,
  * by Home's rule, and never one part, a cached or a held figure as if it were the total.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class ShieldedCardTotalTest {
+    @get:Rule
+    val mainRule = MainCoroutineRule(UnconfinedTestDispatcher())
+
     private val live = Dash.parse("2.5")
     private val cached = Dash.parse("2")
     private val known = IdentityShieldedBalance.Known(Dash.parse("0.5"))
@@ -54,14 +69,18 @@ class ShieldedCardTotalTest {
     private fun display(
         total: ShieldedCardTotal?,
         status: ShieldedSyncStatus = ShieldedSyncStatus.READY,
-        hide: Boolean = false
+        hide: Boolean = false,
+        unreadable: Boolean = false,
+        reconciling: Boolean = false,
+        displayPending: Boolean = false
     ) = mapShieldedCardDisplay(
         status,
         hasShieldedContext = true,
         cachedBalance = cached,
-        balanceUnreadable = false,
-        spendReconciling = false,
+        balanceUnreadable = unreadable,
+        spendReconciling = reconciling,
         hideBalance = hide,
+        displayPending = displayPending,
         total = total
     )
 
@@ -112,7 +131,11 @@ class ShieldedCardTotalTest {
         val status = MutableStateFlow(ShieldedSyncStatus.NOT_READY)
         val identity = MutableStateFlow<IdentityShieldedBalance>(unknown)
         val totals = totals(identity, status)
-        suspend fun shown() = display(totals.first(), status.value)
+        suspend fun answer() = withTimeout(5_000) { totals.take(2).toList().last() }
+        suspend fun shown(): ShieldedCardDisplay {
+            val latest = withTimeoutOrNull(200) { totals.take(2).toList().last() }
+            return display(latest ?: pending, status.value)
+        }
 
         assertEquals(ShieldedCardDisplay.SYNCING, shown())
         status.value = ShieldedSyncStatus.SYNCING
@@ -120,7 +143,7 @@ class ShieldedCardTotalTest {
         status.value = ShieldedSyncStatus.READY
         assertEquals(ShieldedCardDisplay.SYNCING, shown())
         identity.value = known
-        assertEquals(ShieldedCardTotal.WithIdentity(Dash.parse("3")), totals.first())
+        assertEquals(ShieldedCardTotal.WithIdentity(Dash.parse("3")), answer())
         assertEquals(ShieldedCardDisplay.TOTAL_AMOUNT, shown())
 
         // Only a wallet reported to have none gets its cached figure back.
@@ -169,6 +192,68 @@ class ShieldedCardTotalTest {
 
     @Test
     fun `the flow reports a wallet without an identity`() = runBlocking {
-        assertEquals(ShieldedCardTotal.ShieldedOnly, totals(flowOf(none)).first())
+        assertEquals(listOf(pending, ShieldedCardTotal.ShieldedOnly), totals(flowOf(none)).toList())
+    }
+
+    @Test
+    fun `a retained sum shows only while every current signal allows it`() {
+        val sum = total(known)
+        assertEquals(ShieldedCardDisplay.TOTAL_AMOUNT, display(sum))
+        assertEquals(ShieldedCardDisplay.SYNCING, display(sum, ShieldedSyncStatus.NOT_READY))
+        assertEquals(ShieldedCardDisplay.SYNCING, display(sum, ShieldedSyncStatus.SYNCING))
+        assertEquals(ShieldedCardDisplay.SYNCING, display(sum, reconciling = true))
+        assertEquals(ShieldedCardDisplay.SYNCING, display(sum, displayPending = true))
+        assertEquals(ShieldedCardDisplay.SYNCING, display(sum, unreadable = true))
+    }
+
+    @Test
+    fun `every collection starts unknown, so nothing shown before a stop is kept`() = runBlocking {
+        val identity = MutableStateFlow<IdentityShieldedBalance>(known)
+        val totals = totals(identity)
+        // At most this long: a flow that skips the first emission would wait for a second one.
+        suspend fun firstTwo() = withTimeout(5_000) { totals.take(2).toList() }
+        val sum = ShieldedCardTotal.WithIdentity(Dash.parse("3"))
+        assertEquals(listOf(pending, sum), firstTwo())
+        assertEquals("the next start", listOf(pending, sum), firstTwo())
+
+        // Shielded only before the stop, and an identity appeared meanwhile.
+        identity.value = none
+        assertEquals(ShieldedCardTotal.ShieldedOnly, firstTwo().last())
+        identity.value = unknown
+        assertEquals(pending, totals.first())
+    }
+
+    @Test
+    fun `on a start the total clears before the observers registered after it render`() = runBlocking {
+        // The card's wiring: one observer per flow, each collecting again at every start.
+        val owner = TestOwner()
+        val status = MutableStateFlow(ShieldedSyncStatus.READY)
+        // The identity read answers at the first start and is still running at the next one.
+        var starts = 0
+        val identity = flow<IdentityShieldedBalance> {
+            if (starts++ == 0) emit(known)
+            awaitCancellation()
+        }
+        var latest: ShieldedCardTotal? = null
+        val rendered = mutableListOf<ShieldedCardDisplay>()
+        totals(identity, status).observe(owner) {
+            latest = it
+            rendered += display(latest, status.value)
+        }
+        status.observe(owner) { rendered += display(latest, it) }
+        owner.registry.currentState = Lifecycle.State.STARTED
+        assertEquals(ShieldedCardDisplay.TOTAL_AMOUNT, rendered.last())
+
+        owner.registry.currentState = Lifecycle.State.CREATED
+        rendered.clear()
+        owner.registry.currentState = Lifecycle.State.STARTED
+        assertEquals(2, starts)
+        assertEquals(setOf(ShieldedCardDisplay.SYNCING), rendered.toSet())
+        owner.registry.currentState = Lifecycle.State.DESTROYED
+    }
+
+    private class TestOwner : LifecycleOwner {
+        val registry = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.CREATED }
+        override val lifecycle: Lifecycle get() = registry
     }
 }

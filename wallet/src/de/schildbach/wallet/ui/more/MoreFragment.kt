@@ -76,6 +76,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.Configuration
@@ -514,7 +515,9 @@ class MoreFragment : Fragment(R.layout.fragment_more) {
             // Whether Identity Shielded is part of this card, and the sum when it is
             // (MO-1242). Null until the first emission, and unknown until the
             // shielded runtime is up: "Syncing…", never a figure that may be only
-            // one part (the cached balance included).
+            // one part (the cached balance included). It outlives a stop, unlike its
+            // collection: observed FIRST, so that on every start the flow's own
+            // "unknown" clears it before another observer below renders.
             var latestTotal: ShieldedCardTotal? = null
 
             fun render() = renderShieldedCardAmount(
@@ -884,7 +887,8 @@ internal fun shieldedCardTotal(
 
 /**
  * [shieldedCardTotal] over the live sources. A failing read, the identity's included, is unknown
- * ("Syncing…") and is retried after [retryDelayMs].
+ * ("Syncing…") and is retried after [retryDelayMs]. Every collection starts with unknown: the card
+ * collects again at each start, and must not keep what it showed before the stop.
  */
 internal fun shieldedCardTotalFlow(
     live: Flow<Dash>,
@@ -909,6 +913,7 @@ internal fun shieldedCardTotalFlow(
         delay(retryDelayMs(attempt))
         true
     }
+    .onStart { emit(ShieldedCardTotal.WithIdentity(null)) }
     .distinctUntilChanged()
 
 /**
@@ -929,8 +934,11 @@ internal fun shieldedCardTotalFlow(
  * - [total] is not [ShieldedCardTotal.ShieldedOnly] (MO-1242) → the sum with
  *   Identity Shielded when it is known, else "Syncing…" (also before the first
  *   answer, null, and until the shielded runtime is up). Never a cached or held
- *   figure, nor one part alone. The rules below are those of a wallet known to
- *   have no Identity Shielded balance.
+ *   figure, nor one part alone. A known sum shows only while every current
+ *   signal still allows it (READY, not [spendReconciling], not [displayPending],
+ *   not [balanceUnreadable]): each has its own observer, which can render before
+ *   the total is recomputed. The rules below are those of a wallet known to have
+ *   no Identity Shielded balance.
  * - [balanceUnreadable] (the live balance flow is failing) → "Syncing…", even
  *   when READY: no amount on the card is trustworthy until a retry reads it.
  * - [displayPending] (the display balance emitted null: a reconciliation
@@ -974,9 +982,15 @@ internal fun mapShieldedCardDisplay(
     total: ShieldedCardTotal? = ShieldedCardTotal.ShieldedOnly
 ): ShieldedCardDisplay = when {
     hideBalance -> ShieldedCardDisplay.HIDDEN
-    total is ShieldedCardTotal.WithIdentity && total.sum != null -> ShieldedCardDisplay.TOTAL_AMOUNT
-    total != ShieldedCardTotal.ShieldedOnly -> ShieldedCardDisplay.SYNCING
     balanceUnreadable || displayPending -> ShieldedCardDisplay.SYNCING
+    total != ShieldedCardTotal.ShieldedOnly -> {
+        val known = (total as? ShieldedCardTotal.WithIdentity)?.sum != null
+        if (known && status == ShieldedSyncStatus.READY && !spendReconciling) {
+            ShieldedCardDisplay.TOTAL_AMOUNT
+        } else {
+            ShieldedCardDisplay.SYNCING
+        }
+    }
     status == ShieldedSyncStatus.READY -> ShieldedCardDisplay.LIVE_AMOUNT
     spendReconciling -> ShieldedCardDisplay.SYNCING
     cachedBalance != null -> ShieldedCardDisplay.CACHED_AMOUNT
