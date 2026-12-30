@@ -21,6 +21,8 @@ import android.app.Application
 import android.content.ContextWrapper
 import de.schildbach.wallet.service.platform.sdk.CoreOutput
 import de.schildbach.wallet.service.platform.sdk.OwnWithdrawal
+import de.schildbach.wallet.ui.more.connections.DashConnectConfig
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -50,13 +52,15 @@ class DashPaySignConfigTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
-    private fun store(files: File = temporaryFolder.newFolder()) = DashPaySignConfig(
-        object : ContextWrapper(RuntimeEnvironment.getApplication()) {
-            override fun getApplicationContext() = this
-            override fun getFilesDir() = files
-        },
-        mockk(relaxed = true)
-    )
+    private fun store(files: File = temporaryFolder.newFolder()) =
+        DashPaySignConfig(contextOf(files), mockk(relaxed = true))
+
+    private fun connections() = DashConnectConfig(contextOf(temporaryFolder.newFolder()), mockk(relaxed = true))
+
+    private fun contextOf(files: File) = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+        override fun getApplicationContext() = this
+        override fun getFilesDir() = files
+    }
 
     private fun record(id: Int, state: SignRecordState, at: Long = 1) =
         SignRecord(SCOPE, "%064x".format(id), OWNER, TX_ID, SIGNED_BYTES, SignRecordState.SIGNED, PROCESS, at)
@@ -217,6 +221,37 @@ class DashPaySignConfigTest {
         store.clock = { now }
         store.onWalletWiped()
         assertFalse(store.isAnyAwaited(OTHER_IDENTITY))
+    }
+
+    @Test
+    fun `a request holds its identity's keys back while its result is unknown, for an hour at most`() = runBlocking {
+        val store = store()
+        var isBusy = false
+        val processor = mockk<SignRequestProcessor> { every { this@mockk.isBusy } answers { isBusy } }
+        var now = 10_000_000L
+        val connections = connections()
+        val requests = SignedAppRequests(store, connections) { processor }.also { it.clock = { now } }
+        SignRecordState.entries.filter { it != SignRecordState.SENT }
+            .forEachIndexed { id, state -> store.addIfAbsent(record(id, state, at = now)) }
+        assertFalse(requests.isAnyOnItsWay(OWNER))
+        isBusy = true
+        assertTrue("before anything is stored", requests.isAnyOnItsWay(OWNER))
+        isBusy = false
+        store.addIfAbsent(record(99, SignRecordState.SENT, at = now))
+        assertTrue(requests.isAnyOnItsWay(OWNER))
+        assertFalse(requests.isAnyOnItsWay(OTHER_IDENTITY))
+        now += 60 * 60 * 1000
+        assertFalse(requests.isAnyOnItsWay(OWNER))
+
+        fun grant(state: String) = JSONObject().put("id", state).put("scope", "main::wallet:$OWNER")
+            .put("state", state).put("updatedAt", now)
+        listOf("prepared", "confirmed", "active", "disabled").forEach { connections.saveGrant(grant(it)) }
+        assertFalse(requests.isAnyOnItsWay(OWNER))
+        connections.saveGrant(grant("pending"))
+        assertTrue("an approved connection", requests.isAnyOnItsWay(OWNER))
+        assertFalse(requests.isAnyOnItsWay(OTHER_IDENTITY))
+        now += 60 * 60 * 1000
+        assertFalse(requests.isAnyOnItsWay(OWNER))
     }
 
     @Test

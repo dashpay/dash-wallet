@@ -110,6 +110,9 @@ interface SignRecordStore {
 
     /** When each request whose outcome is still unknown was last sent, for a support report. */
     suspend fun pendingSince(): List<Long>
+
+    /** Whether a request [identityId] signed was sent after [sentAfter] and has no known result. */
+    suspend fun isPending(identityId: String, sentAfter: Long): Boolean
 }
 
 /**
@@ -146,6 +149,11 @@ class DashPaySignConfig @Inject constructor(
 
     override suspend fun pendingSince(): List<Long> =
         decode(getPreservingErrors(RECORDS)).filter { it.state == SignRecordState.SENT }.map { it.updatedAt }
+
+    override suspend fun isPending(identityId: String, sentAfter: Long): Boolean =
+        decode(getPreservingErrors(RECORDS)).any {
+            it.state == SignRecordState.SENT && it.identityId == identityId && it.updatedAt > sentAfter
+        }
 
     override suspend fun activeSigner(scope: SignScope): String? =
         JSONObject(getPreservingErrors(ACTIVE_SIGNERS) ?: "{}").optString(scope.key).takeIf { it.isNotEmpty() }

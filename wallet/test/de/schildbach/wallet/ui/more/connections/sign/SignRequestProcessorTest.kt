@@ -381,10 +381,12 @@ class SignRequestProcessorTest {
         runCurrent()
         screen.cancelAndJoin()
         val running = processor.running(SCOPE, TRANSITION)!!
+        assertTrue(processor.isBusy)
         broadcast.complete(Unit)
         assertEquals(SubmitResult.Confirmed(TX_ID, alreadyDone = false), running.await())
         runCurrent()
         assertNull(processor.running(SCOPE, TRANSITION))
+        assertFalse(processor.isBusy)
     }
 
     @Test

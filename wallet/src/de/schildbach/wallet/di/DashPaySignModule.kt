@@ -21,6 +21,7 @@ import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import de.schildbach.wallet.service.platform.sdk.AppRequests
 import de.schildbach.wallet.service.platform.sdk.MissingKeys
 import de.schildbach.wallet.service.platform.sdk.OwnIdentityWithdrawals
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayKeyProvisioning
@@ -36,6 +37,7 @@ import de.schildbach.wallet.ui.more.connections.sign.SignHistory
 import de.schildbach.wallet.ui.more.connections.sign.SignRecordStore
 import de.schildbach.wallet.ui.more.connections.sign.SignTopUp
 import de.schildbach.wallet.ui.more.connections.sign.SignWallet
+import de.schildbach.wallet.ui.more.connections.sign.SignedAppRequests
 import de.schildbach.wallet.ui.more.connections.sign.WalletSignTopUp
 import org.dash.wallet.common.services.DashConnectLinks
 import javax.inject.Singleton
@@ -59,6 +61,9 @@ abstract class DashPaySignModule {
 
     @Binds
     abstract fun bindAwaitedTopUps(store: DashPaySignConfig): AwaitedTopUps
+
+    @Binds
+    abstract fun bindAppRequests(requests: SignedAppRequests): AppRequests
 
     @Binds
     abstract fun bindSignWallet(wallet: SdkSignWallet): SignWallet

@@ -154,6 +154,12 @@ open class DashConnectConfig @Inject constructor(
     private fun decodeChanges(raw: String?): Map<String, Int> =
         JSONObject(raw ?: "{}").let { changes -> changes.keys().asSequence().associateWith(changes::getInt) }
 
+    /** Whether an approved connection of [identityId] was sent after [sentAfter] and its result is not known. */
+    suspend fun isAnyPending(identityId: String, sentAfter: Long): Boolean = getGrants().any {
+        it.optString("state") == "pending" && it.getString("scope").endsWith(":$identityId") &&
+            it.optLong("updatedAt") > sentAfter
+    }
+
     fun observeGrants(): Flow<List<JSONObject>> = configContext.dataStore.data.map { preferences ->
         decodeGrants(preferences[GRANTS])
     }

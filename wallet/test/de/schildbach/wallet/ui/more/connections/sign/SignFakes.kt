@@ -149,6 +149,10 @@ internal class FakeStore : SignRecordStore {
 
     override fun refusal(scope: SignScope, hash: String): Refusal? = refusals[scope to hash]
 
+    override suspend fun isPending(identityId: String, sentAfter: Long) = records.any {
+        it.state == SignRecordState.SENT && it.identityId == identityId && it.updatedAt > sentAfter
+    }
+
     override suspend fun pendingSince() = records.filter { it.state == SignRecordState.SENT }.map { it.updatedAt }
 
     fun reset() {

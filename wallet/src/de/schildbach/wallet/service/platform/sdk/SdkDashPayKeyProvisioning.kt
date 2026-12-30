@@ -425,17 +425,20 @@ class SdkDashPayKeyProvisioning internal constructor(
      * registered so the wipe can cancel and join it. A fresh (lowered) fence
      * by default keeps the host-JVM tests unaffected.
      */
-    private val secretWriteFence: WalletSecretWriteFence = WalletSecretWriteFence()
+    private val secretWriteFence: WalletSecretWriteFence = WalletSecretWriteFence(),
+    private val appRequests: AppRequests = AppRequests.None
 ) : MissingKeys {
     @Inject
     constructor(
         sdkService: DashSdkService,
         applicationScope: CoroutineScope,
-        secretWriteFence: WalletSecretWriteFence
+        secretWriteFence: WalletSecretWriteFence,
+        appRequests: AppRequests
     ) : this(
         source = DashSdkDashPayKeyProvisionSource(sdkService),
         executorScope = applicationScope,
-        secretWriteFence = secretWriteFence
+        secretWriteFence = secretWriteFence,
+        appRequests = appRequests
     )
 
     /** Test seam: the update transition blocks on network I/O — keep it off main. */
@@ -456,6 +459,9 @@ class SdkDashPayKeyProvisioning internal constructor(
     private val lock = Mutex()
     private val outcomes = HashMap<String, Memo>()
     private val inFlight = HashSet<String>()
+
+    /** An open request asked for keys while another run was going on, which may give way to that very request. */
+    private val waiting = HashSet<String>()
 
     /** How often [forget] was called for an identity. What was read before the last call is not remembered. */
     private val keyChanges = HashMap<String, Int>()
@@ -504,7 +510,7 @@ class SdkDashPayKeyProvisioning internal constructor(
     private val completeKeys = HashSet<String>()
 
     override suspend fun request(identityIdBase58: String) =
-        request(org.bitcoinj.core.Base58.decode(identityIdBase58))
+        request(org.bitcoinj.core.Base58.decode(identityIdBase58), isForOpenRequest = true)
 
     override suspend fun requestAll() {
         val identities = try {
@@ -515,15 +521,16 @@ class SdkDashPayKeyProvisioning internal constructor(
             log.warn("the wallet's identities are not known yet: {}", e.javaClass.simpleName)
             return
         }
-        identities.forEach { request(it) }
+        identities.forEach { request(it, isForOpenRequest = false) }
     }
 
-    private suspend fun request(identityId: ByteArray) {
+    private suspend fun request(identityId: ByteArray, isForOpenRequest: Boolean) {
         launchOnce(
             identityId,
+            isForOpenRequest = isForOpenRequest,
             // An update of the other kind that may have landed blocks this one too: both use the next key id.
             isDone = { it in completeKeys || (outcomes[it] as? Memo.Blocked)?.mayHaveLanded == true },
-            run = { addMissingKeys(identityId) },
+            run = { addMissingKeys(identityId, isForOpenRequest) },
             record = { key, result ->
                 // A failure that sent nothing is tried again on the next sync.
                 if (result !is SdkWriteResult.NotBroadcast) completeKeys += key
@@ -546,8 +553,12 @@ class SdkDashPayKeyProvisioning internal constructor(
      * credits. The same rules as [provision] apply: each new key goes at the next free key id and is
      * derived at that index, and this seed has to reproduce the MASTER key that signs first.
      */
-    internal suspend fun addMissingKeys(identityId: ByteArray): SdkWriteResult<Int> {
+    internal suspend fun addMissingKeys(
+        identityId: ByteArray,
+        isForOpenRequest: Boolean = false
+    ): SdkWriteResult<Int> {
         val idHex = identityKey(identityId)
+        if (hasToGiveWay(identityId, isForOpenRequest)) return notBroadcast(idHex, REASON_APP_REQUEST, null)
         val walletIdHex = source.boundWalletIdOrNull() ?: return notBroadcast(idHex, "no single bound wallet", null)
         source.refreshIdentity(walletIdHex, identityId)
         val snapshot = source.identityKeySnapshot(identityId)
@@ -576,7 +587,7 @@ class SdkDashPayKeyProvisioning internal constructor(
                 )
             }
             val rows = roles.mapIndexed { index, role -> ownKeyRow(role, firstKeyId + index, pairs[index].second) }
-            return storeAndAdd(walletIdHex, identityId, pairs, rows)
+            return storeAndAdd(walletIdHex, identityId, pairs, rows, isForOpenRequest)
         } finally {
             pairs.forEach { it.first.fill(0) }
         }
@@ -607,18 +618,26 @@ class SdkDashPayKeyProvisioning internal constructor(
 
     /**
      * Runs [run] for [identityId] on the application scope, one run of any kind at a time for each identity.
-     * [record] is called under [lock], but not for a success whose keys were changed meanwhile.
+     * [record] is called under [lock], but not for a success whose keys were changed meanwhile, nor for a
+     * run that gave way to an app's request, which is no failure. [isForOpenRequest]: asked for by the open
+     * request, so when another run is going on, the missing keys are looked at again after it.
      */
     private suspend fun launchOnce(
         identityId: ByteArray,
         isDone: (key: String) -> Boolean,
         run: suspend () -> SdkWriteResult<Int>,
-        record: (key: String, SdkWriteResult<Int>) -> Unit
+        record: (key: String, SdkWriteResult<Int>) -> Unit,
+        isForOpenRequest: Boolean = false
     ): Boolean {
         val scope = executorScope ?: return false
         if (secretWriteFence.isRaised) return false
         val key = identityKey(identityId)
-        val (start, changes) = lock.withLock { (!isDone(key) && inFlight.add(key)) to keyChanges[key] }
+        val (start, changes) = lock.withLock {
+            val isWanted = !isDone(key)
+            val isFree = isWanted && inFlight.add(key)
+            if (isWanted && !isFree && isForOpenRequest) waiting += key
+            isFree to keyChanges[key]
+        }
         if (!start) return false
         // LAZY + tracked before start: the run can never execute unfenced.
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -632,19 +651,27 @@ class SdkDashPayKeyProvisioning internal constructor(
                     SdkWriteResult.NotBroadcast("provisioning run failed", t)
                 }
                 lock.withLock {
-                    if (result !is SdkWriteResult.Broadcast || keyChanges[key] == changes) record(key, result)
+                    val isOutdated = result is SdkWriteResult.Broadcast && keyChanges[key] != changes
+                    val gaveWay = result is SdkWriteResult.NotBroadcast && result.reason == REASON_APP_REQUEST
+                    if (!isOutdated && !gaveWay) record(key, result)
                 }
             } finally {
                 // NonCancellable: a cancelled scope must still release the
                 // single-flight slot, or the identity is wedged for the process.
                 withContext(NonCancellable) { lock.withLock { inFlight.remove(key) } }
             }
+            if (lock.withLock { waiting.remove(key) }) request(identityId, isForOpenRequest = true)
         }
         // A job cancelled before it started never runs its finally: release
         // the single-flight slot here too (idempotent).
         job.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
-                scope.launch(NonCancellable) { lock.withLock { inFlight.remove(key) } }
+                scope.launch(NonCancellable) {
+                    lock.withLock {
+                        inFlight.remove(key)
+                        waiting.remove(key)
+                    }
+                }
             }
         }
         secretWriteFence.track(job)
@@ -768,7 +795,8 @@ class SdkDashPayKeyProvisioning internal constructor(
         walletIdHex: String,
         identityId: ByteArray,
         pairs: List<Pair<ByteArray, ByteArray>>,
-        rows: List<IdentityPubkey>
+        rows: List<IdentityPubkey>,
+        isForOpenRequest: Boolean = false
     ): SdkWriteResult<Int> {
         val idHex = identityKey(identityId)
         // MANDATORY KEY PERSIST before the transition — the FFI signer
@@ -796,6 +824,8 @@ class SdkDashPayKeyProvisioning internal constructor(
                 return notBroadcast(idHex, "key persist failed", t)
             }
             if (secretWriteFence.isRaised) return SdkWriteResult.NotBroadcast(REASON_WALLET_WIPE_IN_PROGRESS)
+
+            if (hasToGiveWay(identityId, isForOpenRequest)) return notBroadcast(idHex, REASON_APP_REQUEST, null)
 
             // THE state transition. Signed with a MASTER key Rust-side —
             // DPP accepts nothing else for an identity update.
@@ -834,6 +864,17 @@ class SdkDashPayKeyProvisioning internal constructor(
         }
     }
 
+    /** [isForOpenRequest]: the open request is the one that waits for the keys. Unknown counts as yes. */
+    private suspend fun hasToGiveWay(identityId: ByteArray, isForOpenRequest: Boolean): Boolean = try {
+        appRequests.isAnyOpen && !isForOpenRequest ||
+            appRequests.isAnyOnItsWay(org.bitcoinj.core.Base58.encode(identityId))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("the requests of apps cannot be read: {}", e.javaClass.simpleName)
+        true
+    }
+
     private fun notBroadcast(idHex: String, reason: String, cause: Throwable?): SdkWriteResult.NotBroadcast {
         log.info("identity key update for {}… not attempted ({})", idHex.take(8), reason, cause)
         return SdkWriteResult.NotBroadcast(reason, cause)
@@ -844,6 +885,7 @@ class SdkDashPayKeyProvisioning internal constructor(
 
     companion object {
         private val log = LoggerFactory.getLogger(SdkDashPayKeyProvisioning::class.java)
+        private const val REASON_APP_REQUEST = "an app's request comes first"
 
         /**
          * Retryable (provably pre-broadcast) provisioning attempts allowed per

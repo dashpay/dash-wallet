@@ -329,6 +329,82 @@ class SdkDashPayKeyProvisioningTest {
     }
 
     @Test
+    fun `an update gives way to the requests of apps, which is no failure`() = runTest {
+        var isOpen = true
+        var isOnItsWay: () -> Boolean = { false }
+        val requests = object : AppRequests {
+            override val isAnyOpen get() = isOpen
+            override suspend fun isAnyOnItsWay(identityIdBase58: String) =
+                isOnItsWay().also { assertEquals(id, identityIdBase58) }
+            private val id = org.bitcoinj.core.Base58.encode(identityId)
+        }
+        val source = source(legacyLayout)
+        val keys = SdkDashPayKeyProvisioning(source, backgroundScope, appRequests = requests)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        suspend fun runAll() {
+            keys.requestAll()
+            runCurrent()
+            keys.requestProvisioning(walletIdHex, identityId)
+            runCurrent()
+        }
+        repeat(5) { runAll() }
+        isOpen = false
+        isOnItsWay = { true }
+        repeat(5) { runAll() }
+        isOnItsWay = { throw java.io.IOException("unreadable") }
+        repeat(5) { runAll() }
+        keys.request(org.bitcoinj.core.Base58.encode(identityId))
+        runCurrent()
+        coVerify(exactly = 0) { source.addIdentityKeys(any(), any(), any()) }
+
+        isOnItsWay = { false }
+        assertTrue("not given up", keys.requestProvisioning(walletIdHex, identityId))
+        runCurrent()
+        coVerify(exactly = 1) { source.addIdentityKeys(any(), any(), any()) }
+    }
+
+    @Test
+    fun `the open request that waits for the keys does not stop them`() = runTest {
+        val requests = object : AppRequests by AppRequests.None {
+            override val isAnyOpen = true
+        }
+        val source = source(legacyLayout)
+        val keys = SdkDashPayKeyProvisioning(source, backgroundScope, appRequests = requests)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        keys.request(org.bitcoinj.core.Base58.encode(identityId))
+        runCurrent()
+        coVerify(exactly = 1) { source.addIdentityKeys(any(), any(), any()) }
+    }
+
+    @Test
+    fun `a request that opens during a run stops its update and gets the keys right after it`() = runTest {
+        var isOpen = false
+        val requests = object : AppRequests by AppRequests.None {
+            override val isAnyOpen get() = isOpen
+        }
+        val source = source(legacyLayout)
+        val keys = SdkDashPayKeyProvisioning(source, backgroundScope, appRequests = requests)
+            .also { it.ioDispatcher = StandardTestDispatcher(testScheduler) }
+        var asks = false
+        coEvery { source.storeIdentityPrivateKey(any(), any(), any()) } coAnswers {
+            if (!isOpen) {
+                isOpen = true
+                if (asks) keys.request(org.bitcoinj.core.Base58.encode(identityId))
+            }
+        }
+        keys.requestAll()
+        runCurrent()
+        assertTrue(isOpen)
+        coVerify(exactly = 0) { source.addIdentityKeys(any(), any(), any()) }
+
+        isOpen = false
+        asks = true
+        keys.requestAll()
+        runCurrent()
+        coVerify(exactly = 1) { source.addIdentityKeys(any(), any(), any()) }
+    }
+
+    @Test
     fun `an update that may have landed stops both ways of adding keys`() = runTest {
         val source = source(legacyLayout)
         coEvery { source.addIdentityKeys(any(), any(), any()) } throws IllegalStateException("lost")

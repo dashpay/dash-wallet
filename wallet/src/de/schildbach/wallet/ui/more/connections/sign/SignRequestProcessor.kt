@@ -242,6 +242,9 @@ class SignRequestProcessor @Inject constructor(
 
     private val running = ConcurrentHashMap<String, Deferred<SubmitResult>>()
 
+    /** An approved request is being topped up, signed or sent, also after its sheet was closed. */
+    val isBusy: Boolean get() = running.values.any { it.isActive }
+
     private fun key(scope: SignScope, hash: String) = "${scope.chain}/${scope.walletId}/$hash"
 
     private suspend fun exclusively(

@@ -80,9 +80,29 @@ internal fun ownKeyRow(role: OwnKeyRole, keyId: Int, publicKey: ByteArray) = Ide
 
 /** Adds the keys an identity of this wallet lacks, in the background and without asking. */
 interface MissingKeys {
-    /** Returns at once. Does nothing while a run is going on or when no key is missing. */
+    /**
+     * For a request on the screen that cannot be signed without them. Returns at once. Does nothing when
+     * no key is missing. While another run is going on, this one follows it.
+     */
     suspend fun request(identityIdBase58: String)
 
-    /** [request] for every identity of the wallet. */
+    /** The same for every identity of the wallet, but not while a request of an app is open. */
     suspend fun requestAll()
+}
+
+/**
+ * The `connect` and `sign` requests of apps. An app builds its request on the identity's current nonce and
+ * revision, which an update of the identity's keys takes, so the update gives way to them.
+ */
+interface AppRequests {
+    /** One is on the screen or waits to be opened. */
+    val isAnyOpen: Boolean
+
+    /** An approved one of this identity is still being sent, or its result is not known. */
+    suspend fun isAnyOnItsWay(identityIdBase58: String): Boolean
+
+    object None : AppRequests {
+        override val isAnyOpen = false
+        override suspend fun isAnyOnItsWay(identityIdBase58: String) = false
+    }
 }
