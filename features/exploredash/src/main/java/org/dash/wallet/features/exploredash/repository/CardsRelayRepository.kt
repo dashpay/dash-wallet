@@ -195,7 +195,10 @@ class CardsRelayRepository(
         }
         val response = createOrder(idempotencyKey, request)
         val orderId = response.requireId()
-        walletDataProvider.assignRefundAddressOffMain(idempotencyKey, orderId)
+        if (!walletDataProvider.assignRefundAddressOffMain(idempotencyKey, orderId)) {
+            // before the payment: an order without a saved refund address is left to expire unpaid
+            throw CTXSpendException("refund address of order $orderId not saved", ServiceName.CardsRelay)
+        }
         log.info("CardsRelay order {} created: status {}, expires {}", orderId, response.status, response.expiresAt)
 
         if (response.paymentUrls?.get(DASH_PAYMENT_KEY).isNullOrEmpty()) {
@@ -275,7 +278,8 @@ class CardsRelayRepository(
 
     /**
      * An order that delivered all its cards is owed no refund, so another order may use its refund address.
-     * One whose refund can still come keeps it, also after a reinstall lost the reservation.
+     * Any other keeps it, also after a reinstall lost the reservation. That includes one that names its refund:
+     * the wallet ignores the address once the refund has reached it.
      */
     private suspend fun updateRefundAddress(order: CardsRelayOrderResponse) {
         val orderId = order.id?.takeIf { it.isNotBlank() } ?: return
@@ -284,7 +288,7 @@ class CardsRelayRepository(
             order.refund == null && order.partialRefund == null
         if (delivered) {
             walletDataProvider.releaseRefundAddressOffMain(address, orderId)
-        } else if (order.refund?.txId == null && order.partialRefund?.txId == null) {
+        } else {
             walletDataProvider.holdRefundAddressOffMain(address, orderId)
         }
     }

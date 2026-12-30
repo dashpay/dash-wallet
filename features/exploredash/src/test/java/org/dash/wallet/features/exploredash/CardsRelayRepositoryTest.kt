@@ -120,6 +120,7 @@ class CardsRelayRepositoryTest {
 
     private val walletData = mockk<WalletDataProvider>(relaxed = true) {
         every { reserveRefundAddressString(any()) } returns refundAddress
+        every { assignRefundAddress(any(), any()) } returns true
         // the ones the Receive screen shows: an order must not use them
         every { freshReceiveAddressStringLive() } returns "yPGtdByWxvB7rhNRgBuD4GkqtFZAFCTWMp"
         every { currentReceiveAddressStringLive() } returns "yPGtdByWxvB7rhNRgBuD4GkqtFZAFCTWMp"
@@ -426,10 +427,12 @@ class CardsRelayRepositoryTest {
         // each may still be refunded: the address is kept for the order, also after a reinstall
         verify(exactly = 12) { walletData.holdRefundAddress(refundAddress, delivered.id!!) }
 
-        // refunded already: nothing more is due, and the address is used on the chain
-        api.order = unpaidOrder().copy(status = "rejected", reason = "REFUNDED", refund = CardsRelayRefund("3f2a"))
-        repo.getGiftCard("x")
-        verify(exactly = 12) { walletData.holdRefundAddress(any(), any()) }
+        // an ID that names no transaction proves no refund, and a real one is checked against the chain by the wallet
+        listOf("", "3f2a", "ab".repeat(32)).forEach {
+            api.order = unpaidOrder().copy(status = "rejected", reason = "REFUNDED", refund = CardsRelayRefund(it))
+            repo.getGiftCard("x")
+        }
+        verify(exactly = 15) { walletData.holdRefundAddress(refundAddress, delivered.id!!) }
 
         api.order = delivered
         repo.getGiftCard("x")
@@ -463,6 +466,15 @@ class CardsRelayRepositoryTest {
         assertFalse(addressIsFreedAfter(cardsRelayError(503, """{"code":"UNAVAILABLE","message":"x"}""")))
         assertFalse(addressIsFreedAfter(cardsRelayError(409, """{"code":"IDEMPOTENCY_CONFLICT","message":"x"}""")))
         assertFalse(addressIsFreedAfter(cardsRelayError(403, "<html>blocked</html>")))
+    }
+
+    @Test
+    fun `an order whose refund address was not saved is not offered for payment`() = runTest {
+        every { walletData.assignRefundAddress(any(), any()) } returns false
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+
+        assertNotNull(failureOf { repository(api).orderGiftcard("DASH", "USD", tenDollarCart(), fixedId) })
+        verify(exactly = 0) { walletData.cancelRefundAddress(any()) }
     }
 
     @Test

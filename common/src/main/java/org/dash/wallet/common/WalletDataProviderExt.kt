@@ -62,7 +62,7 @@ suspend fun WalletDataProvider.reserveRefundAddressStringOffMain(reservationId: 
     withContext(Dispatchers.IO) { reserveRefundAddressString(reservationId) }
 
 /** [WalletDataProvider.assignRefundAddress] OFF the calling thread. */
-suspend fun WalletDataProvider.assignRefundAddressOffMain(reservationId: String, orderId: String) =
+suspend fun WalletDataProvider.assignRefundAddressOffMain(reservationId: String, orderId: String): Boolean =
     withContext(Dispatchers.IO) { assignRefundAddress(reservationId, orderId) }
 
 /** [WalletDataProvider.cancelRefundAddress] OFF the calling thread. */

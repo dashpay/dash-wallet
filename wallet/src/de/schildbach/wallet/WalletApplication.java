@@ -3598,10 +3598,9 @@ public class WalletApplication extends MultiDexApplication
     }
 
     @Override
-    public void assignRefundAddress(@NotNull final String reservationId, @NotNull final String orderId) {
-        if (cutoverUiDataService != null) {
-            cutoverUiDataService.assignRefundAddress(reservationId, orderId);
-        }
+    public boolean assignRefundAddress(@NotNull final String reservationId, @NotNull final String orderId) {
+        return cutoverUiDataService == null
+                || cutoverUiDataService.assignRefundAddress(reservationId, orderId);
     }
 
     @Override

@@ -90,7 +90,7 @@ class WalletDataAdapter @Inject constructor(
     override fun reserveRefundAddressString(reservationId: String): String =
         walletData.reserveRefundAddress(reservationId).toBase58()
 
-    override fun assignRefundAddress(reservationId: String, orderId: String) =
+    override fun assignRefundAddress(reservationId: String, orderId: String): Boolean =
         walletData.assignRefundAddress(reservationId, orderId)
 
     override fun cancelRefundAddress(reservationId: String) = walletData.cancelRefundAddress(reservationId)

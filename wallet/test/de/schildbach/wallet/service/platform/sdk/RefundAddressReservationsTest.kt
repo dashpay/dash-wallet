@@ -43,6 +43,13 @@ class RefundAddressReservationsTest {
     }
 
     @Test
+    fun anAddressIsFreeOnlyWhenEveryClaimOnItIsReleased() {
+        val open = listOf(RefundReservation("a1", null, "x", released = true), RefundReservation("a1", null, "y"))
+        assertEquals("a2", RefundAddressPolicy.pick("a0", pool(30), open))
+        assertEquals("a1", RefundAddressPolicy.pick("a0", pool(30), open.map { it.copy(released = true) }))
+    }
+
+    @Test
     fun whenTheWindowIsFull_theOldestReservationIsTakenAgain() {
         val pool = pool(1000)
         var reservations = emptyList<RefundReservation>()
@@ -53,7 +60,10 @@ class RefundAddressReservationsTest {
         }
         // a0 is on the Receive screen; a1..a18 keep a restore with a gap limit of 20 able to find them
         assertEquals((1..18).map { "a$it" } + listOf("a1", "a2"), picked)
-        assertEquals("a3", reservations.first().address)
+        assertEquals("the older claims stay open", 2, reservations.count { it.address == "a1" })
+        // one that no known order has is shared before an order's own
+        val named = reservations.map { if (it.address == "a7") it else it.copy(orderId = "order-${it.address}") }
+        assertEquals("a7", RefundAddressPolicy.pick("a0", pool, named))
         // the last address of the window is left to the Receive screen
         assertEquals("a19", RefundAddressPolicy.advertised("a0", pool, reservations + RefundReservation("a0")))
     }
@@ -70,8 +80,9 @@ class RefundAddressReservationsTest {
     }
 
     @Test
-    fun anAddressMissingFromThePool_isShownButNothingIsPicked() {
-        assertEquals("b0", RefundAddressPolicy.advertised("b0", pool(30), listOf(RefundReservation("b0"))))
+    fun anAddressMissingFromThePool_isNotShownOnceReserved_andNothingIsPicked() {
+        assertEquals("b0", RefundAddressPolicy.advertised("b0", pool(30), emptyList()))
+        assertNull(RefundAddressPolicy.advertised("b0", pool(30), listOf(RefundReservation("b0"))))
         assertNull(RefundAddressPolicy.pick("b0", pool(30), emptyList()))
         assertNull("only the shown address is left", RefundAddressPolicy.pick("a0", pool(1), emptyList()))
     }

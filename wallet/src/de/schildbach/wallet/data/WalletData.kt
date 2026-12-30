@@ -111,7 +111,7 @@ interface WalletData {
      * BLOCKING: off-main callers only.
      */
     fun reserveRefundAddress(reservationId: String): Address = freshReceiveAddressLive()
-    fun assignRefundAddress(reservationId: String, orderId: String) {}
+    fun assignRefundAddress(reservationId: String, orderId: String): Boolean = true
     fun cancelRefundAddress(reservationId: String) {}
     fun holdRefundAddress(address: String, orderId: String) {}
     fun releaseRefundAddress(address: String, orderId: String) {}

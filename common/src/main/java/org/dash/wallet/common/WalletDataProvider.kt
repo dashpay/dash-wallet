@@ -74,15 +74,18 @@ interface WalletDataProvider {
      */
     fun reserveRefundAddressString(reservationId: String): String = freshReceiveAddressStringLive()
 
-    /** [orderId] was created with the address reserved as [reservationId]. */
-    fun assignRefundAddress(reservationId: String, orderId: String) {}
+    /**
+     * [orderId] was created with the address reserved as [reservationId]. False when that could not be saved:
+     * do not pay the order then, as its address could be given to another one after a restart.
+     */
+    fun assignRefundAddress(reservationId: String, orderId: String): Boolean = true
 
     /** The order was refused, so its address may be used again. Not for an order that may exist after all. */
     fun cancelRefundAddress(reservationId: String) {}
 
     /**
      * [orderId], placed with [address], may still be refunded: keep the address for it. Needed after a
-     * reinstall, which loses the reservations; does nothing when the address is reserved already.
+     * reinstall, which loses the reservations; does nothing when the order has it reserved already.
      */
     fun holdRefundAddress(address: String, orderId: String) {}
 

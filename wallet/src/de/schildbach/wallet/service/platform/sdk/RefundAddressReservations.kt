@@ -21,13 +21,16 @@ import android.annotation.SuppressLint
 import android.content.Context
 
 /**
- * An external address given to a gift card order as its refund address.
+ * One order's claim on an external address, given to it as its refund address. Several orders can have a
+ * claim on the same address (one found again after a restore, or a full window): the address is free only
+ * when all of them are [released].
  *
- * @property id names this reservation: the address can be reserved again later, for another order. Null for
- *   one rebuilt from an order found again after a restore.
- * @property orderId the order it belongs to; null until the order exists.
- * @property released no refund can come for its order any more, so another order may use the address.
- *   It stays off the Receive screen either way.
+ * @property id names this reservation until its order exists. Null for one rebuilt from an order found
+ *   again after a restore.
+ * @property orderId the order it belongs to; null until the order exists. It is never guessed: one left
+ *   null keeps its address reserved.
+ * @property released no refund can come for its order any more. The address stays off the Receive screen
+ *   either way.
  */
 internal data class RefundReservation(
     val address: String,
@@ -109,24 +112,24 @@ internal object RefundAddressPolicy {
 
     /**
      * The address to show to a payer: [engineNext], or the next unused one that no order has.
-     * [engineNext] when there is none, or when the pool does not list it: a shared address is still
-     * this wallet's, and receiving must not stop over it.
+     * [engineNext] when every address of the window is reserved: a shared address is still this wallet's,
+     * and receiving must not stop over it. Null when [engineNext] is reserved and the pool does not list it.
      */
     fun advertised(
         engineNext: String,
         pool: List<ReceivePoolAddress>,
         reservations: List<RefundReservation>
-    ): String {
+    ): String? {
         val reserved = reservations.mapTo(HashSet()) { it.address }
         if (engineNext !in reserved) return engineNext
-        val window = window(engineNext, pool, GAP_LIMIT) ?: return engineNext
+        val window = window(engineNext, pool, GAP_LIMIT) ?: return null
         return window.firstOrNull { it.address !in reserved }?.address ?: engineNext
     }
 
     /**
      * The refund address of a new order, never the [advertised] one: first an address whose order is
-     * done, then one no order had, then, when the window is full, the one reserved the longest ago.
-     * Null when the pool does not list [engineNext].
+     * done, then one no order had. When the window is full, orders have to share: the one reserved the
+     * longest ago, first among those that no known order has. Null when the pool does not list [engineNext].
      */
     fun pick(engineNext: String, pool: List<ReceivePoolAddress>, reservations: List<RefundReservation>): String? {
         val advertised = advertised(engineNext, pool, reservations)
@@ -135,20 +138,28 @@ internal object RefundAddressPolicy {
             ?.map { it.address }
             ?.filter { it != advertised }
             ?: return null
-        val byAddress = reservations.associateBy { it.address }
-        return candidates.firstOrNull { byAddress[it]?.released == true }
-            ?: candidates.firstOrNull { it !in byAddress }
-            ?: reservations.firstOrNull { it.address in candidates }?.address
+        val claims = reservations.groupBy { it.address }
+        return candidates.firstOrNull { address -> claims[address]?.all { it.released } == true }
+            ?: candidates.firstOrNull { it !in claims }
+            ?: candidates.minWithOrNull(
+                compareBy<String> { address -> claims.getValue(address).any { !it.released && it.orderId != null } }
+                    .thenBy { address -> reservations.indexOfLast { it.address == address } }
+            )
     }
 
-    /** [reservations] with [reservation] as the newest, and without the ones already paid. */
+    /**
+     * [reservations] with [reservation] as the newest, without the ones already paid and the released ones
+     * of its address. Another order's open claim on the address is kept.
+     */
     fun reserve(
         reservation: RefundReservation,
         pool: List<ReceivePoolAddress>,
         reservations: List<RefundReservation>
     ): List<RefundReservation> {
         val used = pool.filter { it.isUsed }.mapTo(HashSet()) { it.address }
-        return reservations.filter { it.address != reservation.address && it.address !in used } + reservation
+        return reservations.filter {
+            it.address !in used && !(it.released && it.address == reservation.address)
+        } + reservation
     }
 
     /** The unused addresses from [engineNext] up to [size] past the highest used one, in order. */
