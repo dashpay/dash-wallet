@@ -21,6 +21,7 @@ import de.schildbach.wallet.livedata.Status
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import io.mockk.coEvery
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
@@ -449,6 +450,61 @@ class SdkUsernameQueriesTest {
         (notFoundFailures + DashSdkError.InternalError("Identity not found")).forEach { failure ->
             val source = FakeSource(usernamesResult = { throw failure })
             assertNull(failure.message, queries(source).getDomainDocumentsByOwnerOrNull(identityId))
+        }
+    }
+
+    // ── Labels by owner ───────────────────────────────────────────────────
+
+    @Test
+    fun labelsByOwner_answered_returnsTheRegisteredLabels_likeTheDocuments() = runBlocking {
+        val source = FakeSource(
+            usernamesResult = {
+                """[{"label":"Bob-Olio","normalizedLabel":"b0b-0110","fullName":"Bob-Olio.dash",
+                      "ownerId":"$identityId","recordsIdentityId":"$identityId"},
+                     {"label":"alice","ownerId":"$otherIdentityId"},
+                     {"label":"no-owner"}, {"label":7,"ownerId":"$identityId"},
+                     {"normalizedLabel":"n0-1abe1","ownerId":"$identityId"}, "not-an-object"]"""
+            }
+        )
+
+        val labels = queries(source).getLabelsByOwnerOrNull(identityId)
+
+        assertEquals(listOf("Bob-Olio", "alice"), labels)
+        assertEquals(listOf(identityId), source.usernamesIds)
+        assertEquals(100, source.usernamesLimit)
+        assertEquals(
+            queries(source).getDomainDocumentsByOwnerOrNull(identityId)?.map { DomainDocument(it).label },
+            labels
+        )
+    }
+
+    @Test
+    fun labelsByOwner_noNamesOrNoPayload_returnsEmptyList() = runBlocking {
+        listOf("[]", null).forEach { payload ->
+            val source = FakeSource(usernamesResult = { payload })
+            assertEquals(emptyList<String>(), queries(source).getLabelsByOwnerOrNull(identityId))
+        }
+    }
+
+    @Test
+    fun labelsByOwner_notAnswered_returnsNull() = runBlocking {
+        (notFoundFailures + DashSdkError.NetworkError("no quorum")).forEach { failure ->
+            val source = FakeSource(usernamesResult = { throw failure })
+            assertNull(failure.message, queries(source).getLabelsByOwnerOrNull(identityId))
+        }
+        listOf("""{"not":"an array"}""", "garbage{").forEach { payload ->
+            assertNull(payload, queries(FakeSource(usernamesResult = { payload })).getLabelsByOwnerOrNull(identityId))
+        }
+        val off = FakeSource(usernamesResult = { "[]" })
+        assertNull(queries(off, enabled = false).getLabelsByOwnerOrNull(identityId))
+        assertEquals(0, off.calls)
+    }
+
+    @Test
+    fun labelsByOwner_cancellation_isNotAnUnansweredRead() {
+        val source = FakeSource(usernamesResult = { throw CancellationException("cancelled") })
+        assertThrows(CancellationException::class.java) {
+            runBlocking { queries(source).getLabelsByOwnerOrNull(identityId) }
         }
     }
 

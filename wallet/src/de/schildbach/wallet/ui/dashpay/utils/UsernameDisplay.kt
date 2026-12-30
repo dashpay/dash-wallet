@@ -41,9 +41,9 @@ package de.schildbach.wallet.ui.dashpay.utils
  * other candidate (a stale name, a different name, none at all) loses to
  * [normalized], which remains the authoritative on-chain answer.
  *
- * [normalize] is injected so the helper stays pure and host-testable; every
- * production call site passes dashj's `Names::normalizeString`, the same
- * function DPNS itself uses to derive `normalizedLabel`.
+ * [normalize] is injected so the helper stays pure and host-testable; its
+ * production call sites pass dashj's `Names::normalizeString`, which folds
+ * the same way as [normalizeDpnsLabel].
  */
 internal fun preferDisplayLabel(
     display: String?,
@@ -134,6 +134,13 @@ internal fun ownedRecordPrimary(
         null
     }
 }
+
+/**
+ * The form DPNS indexes [label] by (`normalizedLabel`): lowercase, with the look-alikes folded,
+ * o to 0 and i and l to 1.
+ */
+internal fun normalizeDpnsLabel(label: String): String =
+    label.lowercase().replace('o', '0').replace('i', '1').replace('l', '1')
 
 /**
  * The first of the [known] names that the identity holds, as it was registered, or null when it holds

@@ -184,6 +184,18 @@ object SdkDpnsMapping {
         }
     }
 
+    /**
+     * The labels in a `dpns.usernames` payload, for the entries [documentsFromSearchJson] keeps.
+     * Null if the payload is not a JSON array.
+     */
+    fun labelsFromUsernamesJson(json: String): List<String>? {
+        val array = parseOrNull(json)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        return array.mapNotNull { element ->
+            val obj = (element as? JsonObject) ?: return@mapNotNull null
+            obj.stringOrNull("label")?.takeIf { obj.stringOrNull("ownerId") != null }
+        }
+    }
+
     private fun domainDocument(
         label: String,
         normalizedLabel: String,
@@ -366,6 +378,27 @@ class SdkUsernameQueries internal constructor(
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             log.warn("SDK DPNS usernames failed; falling back to dashj for names.getByOwnerId", t)
+            null
+        }
+    }
+
+    /**
+     * The labels of the names [userId] holds, as they were registered. Empty when it has none, or
+     * **null** when Platform did not answer.
+     */
+    suspend fun getLabelsByOwnerOrNull(userId: String): List<String>? {
+        if (!isEnabled()) return null
+        return try {
+            val payload = boundedSdkPlatformQuery("dpns.usernames") {
+                source.usernames(userId, USERNAMES_LIMIT)
+            } ?: return null
+            val json = payload.orElse(null) ?: return emptyList()
+            SdkDpnsMapping.labelsFromUsernamesJson(json).also {
+                if (it == null) log.warn("SDK DPNS usernames returned malformed payload; labels unknown")
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.warn("SDK DPNS usernames failed; labels unknown", t)
             null
         }
     }
