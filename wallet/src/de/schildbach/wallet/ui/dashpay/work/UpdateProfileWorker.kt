@@ -36,6 +36,7 @@ import de.schildbach.wallet.ui.dashpay.utils.preferDisplayLabel
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
 import de.schildbach.wallet.service.work.BaseWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.bitcoinj.crypto.KeyCrypterException
@@ -111,10 +112,10 @@ class UpdateProfileWorker @AssistedInject constructor(
         val uploadService = inputData.getString(KEY_UPLOAD_SERVICE)?:""
         // The RAW avatar image — the Kotlin-SDK profile write recomputes the
         // avatarHash + perceptual fingerprint Rust-side from these bytes
-        // instead of taking the precomputed pair below, so without them an
-        // avatar-bearing profile falls back to dashj. When we just uploaded the
-        // picture to Drive the local file IS those bytes (no round trip needed);
-        // otherwise they are fetched from the avatar URL further down.
+        // instead of taking the precomputed pair below, so without them a
+        // picture is not written (see broadcastUpdatedProfile). When we just
+        // uploaded the picture to Drive the local file IS those bytes (no round
+        // trip needed); otherwise they are fetched from the avatar URL further down.
         var avatarBytes: ByteArray? = null
         if (avatarUrlToUpload.isNotEmpty()) {
             val avatarFile = File(avatarUrlToUpload)
@@ -167,10 +168,10 @@ class UpdateProfileWorker @AssistedInject constructor(
         }
 
         // Nothing was uploaded from a local file, so pull the raw image from the
-        // avatar URL itself — the SAME file the hash above is computed over, so
-        // the SDK's Rust-side digests match the ones the dashj path would carry.
-        // Best-effort: a failure just leaves avatarBytes null and the profile
-        // takes the dashj path.
+        // avatar URL itself, the file the SDK's Rust-side digests are computed
+        // over. A failure leaves avatarBytes null: broadcastUpdatedProfile then
+        // writes the profile only if it is an update that keeps the published
+        // picture, and reports it as not sent otherwise.
         if (avatarBytes == null && avatarUrl.isNotEmpty()) {
             avatarBytes = withContext(Dispatchers.IO) {
                 ProfilePictureHelper.avatarBytesBlocking(applicationContext, avatarUrl.toUri())
@@ -206,6 +207,8 @@ class UpdateProfileWorker @AssistedInject constructor(
             Result.success(workDataOf(
                     KEY_USER_ID to profileRequestResult.userId
             ))
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             analytics.logError(ex, "Failed to create/update profile: broadcast state transition")
             formatExceptionMessage("create/update profile", ex)

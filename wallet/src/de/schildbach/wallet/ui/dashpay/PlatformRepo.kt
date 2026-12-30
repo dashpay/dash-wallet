@@ -506,17 +506,6 @@ class PlatformRepo @Inject constructor(
         timer.logTiming()
     }
 
-    //Step 6: Create DashPay Profile
-    @Deprecated("Don't need this function when creating an identity")
-    suspend fun createDashPayProfile(blockchainIdentity: BlockchainIdentity, keyParameter: KeyParameter) {
-        withContext(Dispatchers.IO) {
-            val username = blockchainIdentity.currentUsername!!
-            blockchainIdentity.registerProfile(username, "", "", null, null, keyParameter)
-        }
-    }
-
-
-
     suspend fun updateDashPayProfile(dashPayProfile: DashPayProfile) {
         dashPayProfileDao.insert(dashPayProfile)
     }
