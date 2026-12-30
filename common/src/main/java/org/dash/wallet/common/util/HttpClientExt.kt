@@ -19,6 +19,7 @@ package org.dash.wallet.common.util
 
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.slf4j.LoggerFactory
 import retrofit2.HttpException
 import java.io.IOException
@@ -60,9 +61,11 @@ fun Response.ensureSuccessful() {
     }
 }
 
+/** As the OkHttp overload above: the exception keeps the status code and error body, not the reason phrase. */
 fun <T> retrofit2.Response<T>.ensureSuccessful() {
     if (!isSuccessful) {
         log.error("got retrofit error {}", code())
-        throw HttpException(this)
+        val body = errorBody() ?: "".toResponseBody()
+        throw HttpException(retrofit2.Response.error<T>(body, raw().newBuilder().message("").build()))
     }
 }
