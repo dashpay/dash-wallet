@@ -361,7 +361,7 @@ class SendCoinsTaskRunnerBIP70Test {
     fun `fetchPaymentRequest handles HTTP errors gracefully`() = runTest {
         // Given: A mock server returning an error
         val response = MockResponse()
-            .setResponseCode(HttpURLConnection.HTTP_INTERNAL_ERROR)
+            .setStatus("HTTP/1.1 500 failed for /request/private-order-token")
             .setBody("Internal Server Error")
         mockWebServer.enqueue(response)
 
@@ -386,6 +386,8 @@ class SendCoinsTaskRunnerBIP70Test {
             sendCoinsTaskRunner.fetchPaymentRequest(basePaymentIntent)
         } catch (e: Exception) {
             exceptionThrown = true
+            // The reason phrase is the server's text and can repeat a private URL.
+            assertEquals("HTTP error: 500", e.message)
         }
         assertTrue("Expected exception for HTTP error", exceptionThrown)
     }

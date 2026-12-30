@@ -169,7 +169,6 @@ public class Bech32 {
         for (int i = 0; i < str.length(); ++i) {
             char c = str.charAt(i);
             if (c < 33 || c > 126)  {
-                System.out.println("address: " + str);
                 throw new AddressFormatException.InvalidCharacter(c, i);
             }
             if (c >= 'a' && c <= 'z') {
@@ -185,7 +184,6 @@ public class Bech32 {
         }
         final int pos = str.lastIndexOf('1');
         if (pos < 1) {
-            System.out.println("address: " + str);
             throw new AddressFormatException.InvalidPrefix("Missing human-readable part");
         }
         final int dataPartLength = str.length() - 1 - pos;
@@ -199,7 +197,6 @@ public class Bech32 {
         String hrp = str.substring(0, pos).toLowerCase(Locale.ROOT);
         Encoding encoding = verifyChecksum(hrp, values);
         if (encoding == null) {
-            System.out.println("address: " + str);
             throw new AddressFormatException.InvalidChecksum();
         }
         return new Bech32Data(encoding, hrp, Arrays.copyOfRange(values, 0, values.length - 6));

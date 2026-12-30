@@ -191,6 +191,16 @@ data class InvitationLinkData(
          */
         fun isValid(link: Uri): Boolean = isValidShielded(link) || isValidL1(link)
 
+        /**
+         * [uri] as it may be logged: scheme and host only. An invite link's
+         * query carries the key that spends its funds (`osk`, or the L1 `pk`),
+         * a short OneLink's path resolves to that link, and logs leave the
+         * device in support reports.
+         */
+        @JvmStatic
+        fun describeForLog(uri: Uri?): String =
+            uri?.let { "${it.scheme}://${it.host.orEmpty()}" } ?: "null"
+
         private fun looksLikeUrl(value: String): Boolean {
             return value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)
         }
@@ -367,4 +377,9 @@ data class InvitationLinkData(
     fun validate(validationState: InvitationValidationState): InvitationLinkData {
         return copy(validationState = validationState, validationTimestamp = System.currentTimeMillis())
     }
+
+    /** Never prints [link]: its query carries the key that spends the invite (see [describeForLog]). */
+    override fun toString(): String =
+        "InvitationLinkData(link=${describeForLog(link)}, shielded=${if (link.isHierarchical) isShielded else "n/a"}, " +
+            "isValid=$isValid, validationState=$validationState, validationTimestamp=$validationTimestamp)"
 }

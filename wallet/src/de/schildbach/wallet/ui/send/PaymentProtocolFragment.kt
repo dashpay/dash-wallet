@@ -38,6 +38,7 @@ import org.bitcoinj.core.Coin
 import org.bitcoinj.core.InsufficientMoneyException
 import org.bitcoinj.core.Transaction
 import org.dash.wallet.common.payments.bip70.PaymentProtocolException
+import org.dash.wallet.common.payments.parsers.PaymentIntentParserException
 import org.dash.wallet.common.money.MonetaryFormat
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.services.AuthenticationManager
@@ -217,7 +218,9 @@ class PaymentProtocolFragment : Fragment(R.layout.fragment_payment_protocol) {
                         // server error
                         binding.errorView.title = R.string.payment_request_unable_to_connect
                         binding.errorView.message = R.string.payment_request_please_try_again
-                        binding.errorView.details = it.message
+                        binding.errorView.details = (it.exception as? PaymentIntentParserException)
+                            ?.localizedMessage?.format(resources)
+                            ?: it.message
                         binding.errorView.setOnConfirmClickListener(R.string.payment_request_try_again) {
                             viewModel.requestPaymentRequest(viewModel.basePaymentIntent)
                         }

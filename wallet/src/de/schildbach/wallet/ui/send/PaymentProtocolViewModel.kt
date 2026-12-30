@@ -264,7 +264,8 @@ class PaymentProtocolViewModel @Inject constructor(
                 } else {
                     _sendRequestLiveData.postValue(Resource.error(ex, ex.message ?: "Failed to fetch payment request"))
                 }
-                log.error("Failed to fetch payment request", ex)
+                // Type only: the exception can repeat the invoice URL (rule 6.2).
+                log.error("Failed to fetch payment request: {}", ex.javaClass.simpleName)
             }
         }
     }

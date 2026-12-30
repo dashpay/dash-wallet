@@ -1091,8 +1091,10 @@ public class WalletApplication extends MultiDexApplication
             AppsFlyerLib appsFlyerLib = AppsFlyerLib.getInstance();
             appsFlyerLib.init(BuildConfig.APPSFLYER_ID, null, this);
             appsFlyerLib.setAppInviteOneLink(BuildConfig.APPSFLYER_TEMPLATE_ID);
-            appsFlyerLib.setDebugLog(BuildConfig.DEBUG);
-            appsFlyerLib.setLogLevel(com.appsflyer.AFLogger.LogLevel.VERBOSE);
+            // The SDK's own logging prints conversion data, deep links (and with
+            // them an invite's key) included, and logcat goes into support reports, so
+            // it stays off in every build.
+            appsFlyerLib.setDebugLog(false);
             String customerId = config.getUniqueId();
             appsFlyerLib.setCustomerUserId(customerId);
             appsFlyerLib.start(this);
@@ -1101,9 +1103,9 @@ public class WalletApplication extends MultiDexApplication
             appsFlyerLib.registerConversionListener(this, new com.appsflyer.AppsFlyerConversionListener() {
                 @Override
                 public void onConversionDataSuccess(Map<String, Object> data) {
-                    log.info("AppsFlyer conversion received: {}", data);
+                    // Keys only: the values carry the deep link, and with it an invite's key.
+                    log.info("AppsFlyer conversion received, keys: {}", data != null ? data.keySet() : null);
                     if (data != null) {
-                        log.info("Available keys: {}", data.keySet());
                         handleDeepLinkData(data);
                     }
                 }
@@ -1115,9 +1117,8 @@ public class WalletApplication extends MultiDexApplication
 
                 @Override
                 public void onAppOpenAttribution(Map<String, String> data) {
-                    log.info("AppsFlyer app open attribution: {}", data);
+                    log.info("AppsFlyer app open attribution, keys: {}", data != null ? data.keySet() : null);
                     if (data != null) {
-                        log.info("Available attribution keys: {}", data.keySet());
                         Map<String, Object> objectData = new HashMap<>(data);
                         handleDeepLinkData(objectData);
                     }
@@ -1131,7 +1132,8 @@ public class WalletApplication extends MultiDexApplication
                 private void handleDeepLinkData(Map<String, Object> data) {
                     String deepLinkValue = extractDeepLink(data);
                     if (deepLinkValue != null) {
-                        log.info("Processing deep link: {}", deepLinkValue);
+                        log.info("Processing deep link: {}",
+                                de.schildbach.wallet.data.InvitationLinkData.describeForLog(Uri.parse(deepLinkValue)));
                         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                                 Intent intent = new Intent(getApplicationContext(), de.schildbach.wallet.ui.InviteHandlerActivity.class);
                                 intent.setData(Uri.parse(deepLinkValue));
@@ -1151,7 +1153,7 @@ public class WalletApplication extends MultiDexApplication
                         if (value instanceof String) {
                             String stringValue = (String) value;
                             if (!stringValue.trim().isEmpty()) {
-                                log.info("Found deep link in key '{}': {}", key, stringValue);
+                                log.info("Found deep link in key '{}'", key);
                                 return stringValue;
                             }
                         }

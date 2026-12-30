@@ -221,4 +221,48 @@ class InvitationLinkDataTest {
         assertEquals("", data.avatarUrl)
         assertEquals("Test Wallet (CoinJoin)", data.displayName)
     }
+
+    // ── Logging never carries the key ─────────────────────────────────
+
+    @Test
+    fun `toString never prints the shielded one-time key`() {
+        val data = InvitationLinkData.createShielded("bob", "Bob", "", ONE_TIME_KEY_HEX, FUNDING_HEIGHT)
+
+        val text = data.toString()
+
+        assertFalse(text, text.contains(ONE_TIME_KEY_HEX))
+        assertFalse(text, text.contains("osk"))
+        assertTrue(text, text.contains("shielded=true"))
+    }
+
+    @Test
+    fun `toString never prints the L1 private key`() {
+        val data = InvitationLinkData(l1Link())
+
+        val text = data.toString()
+
+        assertFalse(text, text.contains("cP5WIf9ExampleWifKeyValue"))
+        assertTrue(text, text.contains("dashpay://invite"))
+    }
+
+    @Test
+    fun `describeForLog keeps only scheme and host`() {
+        assertEquals("dashpay://invite", InvitationLinkData.describeForLog(l1Link()))
+        val wrapped = "https://dashpay.onelink.me/abc?af_dp=dashpay%3A%2F%2Finvite%3Fosk%3D$ONE_TIME_KEY_HEX".toUri()
+        assertEquals("https://dashpay.onelink.me", InvitationLinkData.describeForLog(wrapped))
+        // A short OneLink's path resolves to the full link.
+        val short = "https://dashpay.onelink.me/tmpl/short-secret".toUri()
+        assertEquals("https://dashpay.onelink.me", InvitationLinkData.describeForLog(short))
+        assertEquals("null", InvitationLinkData.describeForLog(null))
+    }
+
+    @Test
+    fun `toString of an opaque stored link does not throw`() {
+        val data = InvitationLinkData("dashpay:opaque-osk-value".toUri())
+
+        val text = data.toString()
+
+        assertTrue(text, text.contains("shielded=n/a"))
+        assertFalse(text, text.contains("opaque-osk-value"))
+    }
 }

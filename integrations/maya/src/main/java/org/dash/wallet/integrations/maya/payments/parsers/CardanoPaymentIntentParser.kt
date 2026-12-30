@@ -43,7 +43,7 @@ open class CardanoPaymentIntentParser(
                 val address = validate(input.substring(uriPrefix.length + 1))
                 return@withContext createPaymentIntent(address)
             } catch (ex: Exception) {
-                log.info("got invalid uri: '$input'", ex)
+                log.info("got invalid uri of {} chars: {}", input.length, ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf(input))
@@ -53,16 +53,16 @@ open class CardanoPaymentIntentParser(
             try {
                 return@withContext createPaymentIntent(normalizeShelley(input))
             } catch (ex: AddressFormatException) {
-                log.info("got invalid address", ex)
+                log.info("got invalid address: {}", ex.javaClass.simpleName)
                 throw PaymentIntentParserException(
                     ex,
                     ResourceString(R.string.error, listOf())
                 )
             }
         }
-        log.info("cannot classify as ADA address: '{}'", input)
+        log.info("cannot classify as ADA address: input of {} chars", input.length)
         throw PaymentIntentParserException(
-            IllegalArgumentException(input),
+            IllegalArgumentException("unrecognised input"),
             ResourceString(R.string.error, listOf(input))
         )
     }
@@ -77,7 +77,7 @@ open class CardanoPaymentIntentParser(
     /** URI payloads get the same validation as bare addresses before reaching the swap memo. */
     private fun validate(address: String): String {
         if (!addressParser.exactMatch(address)) {
-            throw AddressFormatException("not a valid $currency address: $address")
+            throw AddressFormatException("not a valid $currency address")
         }
         return normalizeShelley(address)
     }

@@ -123,7 +123,7 @@ class InviteHandlerActivity : AppCompatActivity(), WalletLoadAware {
             // for the retry's parse. Degraded goes to onboarding, which owns
             // the recovery screen.
             !walletApplication.isWalletLoadDegraded && walletDataProvider.wallet != null -> {
-                log.info("the invite will be forwarded, starting MainActivity with invite: ${invite.link}, mainTask: {}", mainTask != null)
+                log.info("the invite will be forwarded, starting MainActivity with invite: {}, mainTask: {}", invite, mainTask != null)
                 val intent = MainActivity.createIntent(this, invite)
                 mainTask?.startActivity(applicationContext, intent, null)
                     ?: startActivity(intent)
@@ -131,7 +131,7 @@ class InviteHandlerActivity : AppCompatActivity(), WalletLoadAware {
             }
 
             else -> {
-                log.info("the invite will be forwarded, starting Onboarding with invite: ${invite.link}")
+                log.info("the invite will be forwarded, starting Onboarding with invite: {}", invite)
                 val intent = OnboardingActivity.createIntent(this, invite)
                 mainTask?.startActivity(applicationContext, intent, null)
                     ?: startActivity(intent)
