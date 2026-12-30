@@ -20,6 +20,7 @@ package de.schildbach.wallet.service
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import de.schildbach.wallet_test.R
+import kotlinx.coroutines.CancellationException
 import org.dash.wallet.common.data.ExchangeConfig
 import org.dash.wallet.common.data.ResponseResource
 import org.dash.wallet.common.data.ServiceName
@@ -33,6 +34,7 @@ import org.dash.wallet.integrations.uphold.api.createCardAddress
 import org.dash.wallet.integrations.uphold.api.getAllCards
 import org.dash.wallet.integrations.uphold.api.isAuthenticated
 import org.dash.wallet.integrations.uphold.api.listCardAddress
+import org.dash.wallet.integrations.uphold.api.loadPrefs
 import org.dash.wallet.integrations.uphold.utils.UpholdConfig
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -138,54 +140,66 @@ class ExchangeIntegrationListProvider @Inject constructor(
         currency: String,
         exchangeIntegrations: ArrayList<ExchangeIntegration>
     ) {
-        if (!lookUpAddress(
-                "uphold",
-                upholdConfig,
-                currency,
-                R.string.uphold_account,
-                R.drawable.ic_uphold,
-                exchangeIntegrations
-            )
-        ) {
-            try {
-                // determine if we are connected
-                if (upholdClient.get().isAuthenticated) {
-                    // Same rule as Coinbase: a failed card/address lookup must not hide Uphold
-                    // entirely -- log why and add the row without an address.
-                    val address = try {
-                        val card = upholdClient.get().getAllCards()?.find { it.currency == currency }
-
-                        if (card != null) {
-                            upholdClient.get().listCardAddress(card.id, currency)?.value
-                                ?: upholdClient.get().createCardAddress(card.id, currency)
-                        } else {
-                            log.warn("uphold: no {} card found", currency)
-                            null
-                        }
-                    } catch (e: Exception) {
-                        log.error("uphold: failed to look up {} deposit address", currency, e)
-                        null
-                    }
-
-                    exchangeIntegrations.add(
-                        ExchangeIntegration(
-                            "uphold",
-                            true,
-                            address,
-                            currency,
-                            R.string.uphold_account,
-                            R.drawable.ic_uphold
-                        )
-                    )
-                } else {
-                    exchangeIntegrations.add(
-                        ExchangeIntegration("uphold", false, null, null, R.string.uphold_account, R.drawable.ic_uphold)
-                    )
-                }
-            } catch (e: Exception) {
-                // auth-state lookup failed; auth state unknown, so no row
-                log.error("uphold: failed to determine integration state for {}", currency, e)
+        try {
+            // Determine if we are connected before anything else. Load the
+            // encrypted prefs (off Main) first, so that the check decrypts the
+            // token: before they load it only sees that a token is stored. It
+            // comes before the cached address too, because a 401 removes the
+            // token but leaves the cached addresses.
+            upholdClient.get().loadPrefs()
+            if (!upholdClient.get().isAuthenticated) {
+                exchangeIntegrations.add(
+                    ExchangeIntegration("uphold", false, null, null, R.string.uphold_account, R.drawable.ic_uphold)
+                )
+                return
             }
+
+            if (lookUpAddress(
+                    "uphold",
+                    upholdConfig,
+                    currency,
+                    R.string.uphold_account,
+                    R.drawable.ic_uphold,
+                    exchangeIntegrations
+                )
+            ) {
+                return
+            }
+
+            // Same rule as Coinbase: a failed card/address lookup must not hide Uphold
+            // entirely -- log why and add the row without an address.
+            val address = try {
+                val card = upholdClient.get().getAllCards()?.find { it.currency == currency }
+
+                if (card != null) {
+                    upholdClient.get().listCardAddress(card.id, currency)?.value
+                        ?: upholdClient.get().createCardAddress(card.id, currency)
+                } else {
+                    log.warn("uphold: no {} card found", currency)
+                    null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.error("uphold: failed to look up {} deposit address", currency, e)
+                null
+            }
+
+            exchangeIntegrations.add(
+                ExchangeIntegration(
+                    "uphold",
+                    true,
+                    address,
+                    currency,
+                    R.string.uphold_account,
+                    R.drawable.ic_uphold
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // cached-address or auth-state lookup failed; auth state unknown, so no row
+            log.error("uphold: failed to determine integration state for {}", currency, e)
         }
     }
 

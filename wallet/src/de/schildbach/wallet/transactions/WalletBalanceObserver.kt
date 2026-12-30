@@ -35,13 +35,15 @@ import org.bitcoinj.wallet.CoinSelector
 import org.bitcoinj.wallet.Wallet
 import org.bitcoinj.wallet.Wallet.BalanceType
 import org.bitcoinj.wallet.listeners.WalletResetEventListener
+import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.data.WalletUIConfig
 import org.slf4j.LoggerFactory
 import java.util.concurrent.TimeUnit
 
 class WalletBalanceObserver(
     private val wallet: Wallet,
-    private val walletUIConfig: WalletUIConfig
+    private val walletUIConfig: WalletUIConfig,
+    private val config: Configuration
 ) {
     companion object {
         private val log = LoggerFactory.getLogger(WalletBalanceObserver::class.java)
@@ -96,7 +98,10 @@ class WalletBalanceObserver(
 
     private fun emitLastBalances() {
         emitterScope.launch {
-            _totalBalance.value = Coin.valueOf(walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE) ?: 0L)
+            // A stored balance that could not be removed when this wallet was installed may be
+            // the previous wallet's: not shown as this one's.
+            val stored = if (config.isStoredBalanceUntrusted) null else walletUIConfig.get(WalletUIConfig.LAST_TOTAL_BALANCE)
+            _totalBalance.value = Coin.valueOf(stored ?: 0L)
             isSeeded = true
         }
     }
@@ -106,7 +111,9 @@ class WalletBalanceObserver(
             org.bitcoinj.core.Context.propagate(Constants.CONTEXT)
 
             val totalBalance = wallet.getBalance(BalanceType.ESTIMATED)
-            walletUIConfig.set(WalletUIConfig.LAST_TOTAL_BALANCE, totalBalance.value)
+            // Not stored as the last-known balance: the SDK owns L1 from the first launch and
+            // writes it (CutoverUiDataService). A dashj estimate from the Tools sync diagnostic
+            // must not replace it.
             _totalBalance.emit(totalBalance)
             isSeeded = true
         }

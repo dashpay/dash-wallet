@@ -173,6 +173,11 @@ class BiometricHelper(context: Context, private val configuration: Configuration
         fingerprintStorage.clear()
     }
 
+    /**
+     * Ends the prompt shown last, as cancelled. Also when its success is accepted but not delivered
+     * yet: BiometricPrompt holds a result that arrives while its activity is stopped until the
+     * activity starts again, and cancelling does not drop it (see [showPrompt]).
+     */
     fun cancelPending() {
         currentPrompt?.cancelAuthentication()
         currentPrompt = null
@@ -280,7 +285,32 @@ class BiometricHelper(context: Context, private val configuration: Configuration
     ) {
         currentPrompt?.cancelAuthentication()
         val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(activity, executor, callback)
+        lateinit var prompt: BiometricPrompt
+        prompt = BiometricPrompt(
+            activity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    // A success held while the activity was stopped (see cancelPending) goes to
+                    // the prompt created last in this activity, which may be a newer one: the
+                    // cipher tells which prompt the finger was for.
+                    if (currentPrompt === prompt && result.cryptoObject?.cipher === cryptoObject.cipher) {
+                        callback.onAuthenticationSucceeded(result)
+                    } else {
+                        log.info("biometric success ignored: the prompt it was for was cancelled")
+                        callback.onAuthenticationError(BiometricPrompt.ERROR_CANCELED, "")
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    callback.onAuthenticationError(errorCode, errString)
+                }
+
+                override fun onAuthenticationFailed() {
+                    callback.onAuthenticationFailed()
+                }
+            }
+        )
 
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle(activity.getString(if (forUnlock) R.string.touch_fingerprint_sensor else R.string.authenticate_fingerprint_title))

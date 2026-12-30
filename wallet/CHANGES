@@ -1,4 +1,36 @@
 DashPay Wallet
+v12.1.1
+  Payments
+  - Basic mode now uses the same Payments screen as Advanced mode, without the Platform and Identity balances or Platform addresses (#1828)
+  - The bottom bar, the Home Send/Receive and Scan buttons, and Explore's Send Dash / Receive Dash open the Payments screen in both modes (#1828)
+  - Pay a DashPay user from a dash: link that names them; a contact is paid at their contact address (#1828)
+  - The profile sheet's Pay opens External Send for that contact (#1828)
+  - External Send picks the balance that matches the destination when that balance has funds (#1828)
+  - External Send's balance follows Autohide Balance (#1828)
+  - External Send asks for the PIN at or above the biometric limit (#1828)
+  - Payment requests and Bluetooth links still open the Send screen (#1828)
+  - The Receive tab reads "Shielded" (#1828)
+  - The numeric keypad and amount row follow the design and keep Continue visible at large font sizes (#1828)
+
+  Lock screen, shortcuts and widget
+  - Scan to Send opens External Send for Core and Shielded addresses, with balances hidden until the PIN (#1830)
+  - Scan to Send opens a Platform address or a DashConnect code after the PIN (#1830)
+  - A scanned link that names a DashPay user opens Quick Send, as other Core links do (#1830)
+  - Quick Receive shows the Core and Shielded tabs (#1830)
+
+  Shielded
+  - A shielded send or shield reports "Sent" without waiting for a full shielded sync, about 15 seconds sooner (#1829)
+
+  Startup
+  - An install missing its native libraries, such as one copied from another phone, shows a screen that sends the user to Google Play to reinstall, instead of crashing (#1717)
+
+  Support
+  - The Contact Support report summarises the SDK's storage files and takes the last block seen from the SDK (#1817)
+
+  Maintenance
+  - Every Google Play release keeps the 11.9.x version code (#1788)
+  - Translated the new strings into German, French, Italian, Polish, Russian, Portuguese and Spanish (#1832)
+
 v12.1.0
   Includes everything in v11.9.3: the launcher balance widget hides the balance when Autohide Balance is on (#1646)
 

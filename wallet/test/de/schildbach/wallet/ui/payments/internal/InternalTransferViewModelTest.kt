@@ -137,6 +137,9 @@ class InternalTransferViewModelTest {
     private val rate = MutableStateFlow<ExchangeRate?>(null)
     private val marker = FakeMarker()
     private lateinit var executor: InternalTransferExecutor
+    /** The Settings "Advanced mode" switch; most tests cover Advanced mode. */
+    private val advancedMode = MutableStateFlow(true)
+
     private val mainDispatcher = UnconfinedTestDispatcher()
 
     @Before
@@ -154,6 +157,7 @@ class InternalTransferViewModelTest {
     private fun buildViewModel(savedState: SavedStateHandle = SavedStateHandle()): InternalTransferViewModel {
         val walletUIConfig = mockk<WalletUIConfig> {
             every { observe(WalletUIConfig.SELECTED_CURRENCY) } returns flowOf("USD")
+            every { observeAdvancedMode() } returns advancedMode
         }
         val rates = mockk<ExchangeRatesProvider> {
             every { observeExchangeRate(any()) } returns rate
@@ -186,6 +190,113 @@ class InternalTransferViewModelTest {
         service.hasIdentity.value = true
         // The user's pair stays.
         assertEquals(SHIELDED to CORE, viewModel.state.from to viewModel.state.to)
+    }
+
+    // ── Basic mode (Advanced mode off): Core <-> Shielded only ──────────────
+
+    @Test
+    fun `Basic mode lists Core and Shielded only and opens on Core to Shielded`() {
+        advancedMode.value = false
+        val viewModel = buildViewModel()
+        assertEquals(listOf(CORE, SHIELDED), viewModel.state.balances)
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+        assertEquals(InternalTransferSupport.SUPPORTED, viewModel.state.support)
+
+        // With the shielded flag off Basic mode has nothing else to offer: the pair stays, disabled.
+        service.shielded.value = false
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+        assertEquals(InternalTransferSupport.SHIELDED_OFF, viewModel.state.support)
+    }
+
+    @Test
+    fun `Basic mode cannot pick Platform or Identity`() {
+        advancedMode.value = false
+        val viewModel = buildViewModel()
+        for (picker in InternalTransferPicker.entries) {
+            viewModel.onShowPicker(picker)
+            for (balance in listOf(PLATFORM, IDENTITY)) {
+                assertFalse(viewModel.state.pickable(picker, balance))
+                viewModel.onBalancePicked(balance)
+                assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+            }
+            viewModel.onDismissPicker()
+        }
+    }
+
+    @Test
+    fun `a Platform pair is not transferable while the mode is unread or off`() {
+        val state = InternalTransferUIState(from = CORE, to = PLATFORM, shieldedEnabled = true, hasIdentity = true)
+        assertEquals(InternalTransferSupport.ADVANCED_ONLY, state.support)
+        assertEquals(InternalTransferSupport.ADVANCED_ONLY, state.copy(advancedMode = false).support)
+        assertEquals(InternalTransferSupport.SUPPORTED, state.copy(advancedMode = true).support)
+        assertEquals(
+            InternalTransferSupport.ADVANCED_ONLY,
+            state.copy(from = IDENTITY, to = SHIELDED, advancedMode = false).support
+        )
+    }
+
+    @Test
+    fun `turning Advanced mode off closes an open Platform confirm sheet`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to PLATFORM] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        viewModel.onMaxClick()
+        viewModel.onContinue()
+        assertNotNull(viewModel.state.confirm)
+
+        advancedMode.value = false
+        assertNull(viewModel.state.confirm)
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+    }
+
+    @Test
+    fun `a mode switch during a transfer keeps its pair, and applies once the form is editable`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to PLATFORM] = oneDash
+        val gate = CompletableDeferred<ExternalSendResult>()
+        service.gate = gate
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        viewModel.onMaxClick()
+        viewModel.onContinue()
+        assertTrue(viewModel.submit(requireNotNull(viewModel.confirmedRequest())))
+
+        advancedMode.value = false
+        assertEquals(CORE to PLATFORM, viewModel.state.from to viewModel.state.to)
+
+        gate.complete(ExternalSendResult.NotSent(NotSentReason.GENERIC))
+        viewModel.onResultAcknowledged()
+        assertTrue(viewModel.state.formEditable)
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+    }
+
+    @Test
+    fun `a confirm sheet the mode still offers stays open`() {
+        service.balances.getValue(CORE).value = twoDash
+        service.max[CORE to SHIELDED] = oneDash
+        val viewModel = buildViewModel()
+        viewModel.onMaxClick()
+        viewModel.onContinue()
+        val confirm = requireNotNull(viewModel.state.confirm)
+
+        advancedMode.value = false
+        assertEquals(confirm.request, viewModel.state.confirm?.request)
+    }
+
+    @Test
+    fun `turning Advanced mode off drops the user's Platform pair for Core to Shielded`() {
+        val viewModel = buildViewModel()
+        viewModel.onShowPicker(InternalTransferPicker.TO)
+        viewModel.onBalancePicked(PLATFORM)
+        assertEquals(CORE to PLATFORM, viewModel.state.from to viewModel.state.to)
+        assertTrue(viewModel.state.pairChosenByUser)
+
+        advancedMode.value = false
+        assertEquals(CORE to SHIELDED, viewModel.state.from to viewModel.state.to)
+        assertFalse(viewModel.state.pairChosenByUser)
     }
 
     @Test
@@ -1013,6 +1124,7 @@ class InternalTransferViewModelTest {
             to = to,
             shieldedEnabled = true,
             hasIdentity = true,
+            advancedMode = true,
             amountText = amount.toKeypadString(),
             maxAmount = if (isMax) amount else null,
             balance = twoDash,

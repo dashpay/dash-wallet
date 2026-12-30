@@ -114,10 +114,15 @@ primary binding cannot be unchecked.
 For each selected auth binding the derivation leaf is
 `hash256(appEphPub || u8(originalBindingIndex))`. V1 uses `hash256(appEphPub)`.
 The on-chain response lookup is always `hash160(appEphPub)`. Shared encryption
-keys use DIP-13 sub-feature 7, rotation 0, and are never silently rotated.
-Selection uses the proved current contract-key index, not numeric key order.
-Disabled, unavailable, or foreign indexed keys are omitted; the index is checked
-again before the encrypted response is published.
+keys use DIP-13 sub-feature 7. A login registers rotation 0 only when the identity
+has no key for the binding, and never silently rotates one. To find an existing
+key, the wallet derives rotation 0, then each later rotation while the one before
+is on the identity, then, on testnet and devnet, the pre-rotation path that wallets
+used before the DIP added the rotation level. It sends whichever of them is the
+identity's current key. Selection uses the proved current contract-key index, not
+numeric key order. Disabled, unavailable, or foreign indexed keys are omitted; the
+index is checked again before the encrypted response is published. Retrying a saved
+approval fills only the encryption slots its saved response has.
 
 Before broadcasting, the wallet stores a scoped pending grant with exact public
 keys, approved limits, selected binding indices, and encrypted response triple.

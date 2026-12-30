@@ -264,7 +264,7 @@ fun cutoverSendRoute(cutoverCommitted: Boolean, hasCustomSelector: Boolean,
     !cutoverCommitted -> CutoverSendRoute.DASHJ
     hasCustomSelector || hasLockedOutputPredicate -> CutoverSendRoute.FAIL_CLOSED
     emptyWallet -> CutoverSendRoute.FAIL_CLOSED
-    else -> CutoverSendRoute.SDK_BRIDGED // simple pay-to-address
+    else -> CutoverSendRoute.SDK // simple pay-to-address
 }
 ```
 

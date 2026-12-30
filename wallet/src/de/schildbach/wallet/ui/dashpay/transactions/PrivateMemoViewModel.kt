@@ -24,7 +24,9 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetailProvider
 import de.schildbach.wallet.service.platform.sdk.toDefaultMetadata
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Sha256Hash
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
@@ -62,22 +64,37 @@ class PrivateMemoViewModel @Inject constructor(
     val memo = MutableLiveData("")
     val canSave = MutableLiveData(false)
 
+    /** The user has edited the note ([onMemoEdited]), even back to empty: the stored one is not loaded over it. */
+    private var memoEdited = false
+
+    /** The initial load ([init]), which can create the metadata row: a save waits for it. */
+    private var loadJob: kotlinx.coroutines.Job? = null
+
     private val isMemoChanged: Boolean
         get() = memo.value != initialMemo
 
 
     fun init(txId: Sha256Hash) {
+        // Once per ViewModel: a recreated dialog keeps the note as the user left it.
+        if (this.txId != null) return
         this.txId = txId
 
         memo.observeForever {
             canSave.value = isMemoChanged && it.length <= MAX_MEMO_CHARS
         }
 
-        viewModelScope.launch {
-            val existing = metadataProvider.getTransactionMetadata(txId.toTxId())
+        loadJob = viewModelScope.launch {
+            // Off the main thread: making a missing row reads the dashj wallet, under its lock.
+            val existing = withContext(Dispatchers.IO) { metadataProvider.getTransactionMetadata(txId.toTxId()) }
             if (existing != null) {
                 initialMemo = existing.memo
-                memo.value = initialMemo
+                // The dialog is editable while this read waits: a note typed meanwhile stays.
+                val typed = memo.value
+                if (!memoEdited) {
+                    memo.value = initialMemo
+                } else if (typed != null) {
+                    canSave.value = isMemoChanged && typed.length <= MAX_MEMO_CHARS
+                }
             } else {
                 // No dashj-derived row: this is an SDK-only tx (or one with no
                 // metadata yet). Prepare an SDK fallback row so a saved memo has
@@ -96,13 +113,24 @@ class PrivateMemoViewModel @Inject constructor(
         null
     }
 
+    /** The user changed the note's text to [text]. */
+    fun onMemoEdited(text: String) {
+        memoEdited = true
+        memo.value = text
+    }
+
     suspend fun saveMemo() {
+        // The load may still be creating the row: a save that wrote first would be replaced by it.
+        loadJob?.join()
         if (isMemoChanged) {
             val txId = this.txId
             val memo = memo.value
 
             if (txId != null && memo != null && memo.length <= MAX_MEMO_CHARS) {
-                metadataProvider.setTransactionMemo(txId.toTxId(), memo, fallbackMetadata = sdkFallback)
+                // Off the main thread: making a missing row reads the dashj wallet, under its lock.
+                withContext(Dispatchers.IO) {
+                    metadataProvider.setTransactionMemo(txId.toTxId(), memo, fallbackMetadata = sdkFallback)
+                }
             }
         }
     }

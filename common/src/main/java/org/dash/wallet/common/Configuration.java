@@ -53,6 +53,7 @@ public class Configuration {
     public static final String PREFS_KEY_REMIND_BALANCE = "remind_balance";
     public static final String PREFS_KEY_REMIND_BALANCE_TIME = "remind_balance_time";
     private static final String PREFS_KEY_PREVIOUS_VERSION = "previous_version";
+    private static final String PREFS_KEY_STORED_BALANCE_UNTRUSTED = "stored_balance_untrusted";
     public static final String PREFS_KEY_AUTO_LOGOUT_ENABLED = "auto_logout_enabled";
     public static final String PREFS_KEY_AUTO_LOGOUT_MINUTES = "auto_logout_minutes";
     private static final String PREFS_KEY_SPENDING_CONFIRMATION_ENABLED = "spending_confirmation_enabled";
@@ -465,6 +466,28 @@ public class Configuration {
 
     private void setRemindBalanceTime(final long remindBalanceTime) {
         prefs.edit().putLong(PREFS_KEY_REMIND_BALANCE_TIME, remindBalanceTime).apply();
+    }
+
+    /**
+     * The stored last-known balance could not be removed when another wallet was installed, so
+     * it may be the previous wallet's. Kept here, apart from the store that failed. Synchronous.
+     *
+     * @return whether it was written
+     */
+    @SuppressLint("ApplySharedPref")
+    public boolean markStoredBalanceUntrusted() {
+        return prefs.edit().putBoolean(PREFS_KEY_STORED_BALANCE_UNTRUSTED, true).commit();
+    }
+
+    /** The stored last-known balance is the installed wallet's again (removed or rewritten). */
+    public void clearStoredBalanceUntrusted() {
+        if (prefs.contains(PREFS_KEY_STORED_BALANCE_UNTRUSTED)) {
+            prefs.edit().remove(PREFS_KEY_STORED_BALANCE_UNTRUSTED).apply();
+        }
+    }
+
+    public boolean isStoredBalanceUntrusted() {
+        return prefs.getBoolean(PREFS_KEY_STORED_BALANCE_UNTRUSTED, false);
     }
 
     public boolean isTimeToRemindBalance() {

@@ -124,10 +124,9 @@ internal fun bindRetryDelayMs(retriesAttempted: Int): Long = when (retriesAttemp
  *    process, so a background process with no foreground service cannot run
  *    it: the 2026-09-16 upgrade test logged `ActivityManager: freezing <pid>`
  *    30 s after the package-replaced broadcast, then "Sending oneway calls to
- *    frozen process" while `USER_PRESENT` went out. Starting the blockchain
- *    service on that path (see `WalletApplication
- *    .startBlockchainServiceAfterUpgrade`) keeps the process unfrozen and
- *    closes that hole. And some OEMs simply do not deliver the broadcast:
+ *    frozen process" while `USER_PRESENT` went out. An app update no longer
+ *    starts the blockchain service (Play's foreground-service rules), so that
+ *    hole stays open until the user opens the app. And some OEMs simply do not deliver the broadcast:
  *    walletB's HONOR PTP-N49 delivered zero in ten hours.
  *
  * Because of those limits the ongoing notification is the guaranteed path:

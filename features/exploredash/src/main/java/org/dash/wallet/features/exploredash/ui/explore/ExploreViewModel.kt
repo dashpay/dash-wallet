@@ -1098,4 +1098,11 @@ class ExploreViewModel @Inject constructor(
     fun logEvent(event: String) {
         analyticsService.logEvent(event, mapOf())
     }
+
+    override fun onCleared() {
+        // viewModelWorkerScope is not tied to viewModelScope, so its collectors and the
+        // result-count jobs would keep running on IO after the screen is gone.
+        workerJob.cancel()
+        super.onCleared()
+    }
 }

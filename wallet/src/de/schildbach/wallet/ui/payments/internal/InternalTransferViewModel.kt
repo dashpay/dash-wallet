@@ -36,6 +36,7 @@ import de.schildbach.wallet.service.platform.sdk.internalTransferSupport
 import de.schildbach.wallet.service.platform.sdk.maxBoundsAmount
 import de.schildbach.wallet.service.platform.sdk.minimumSendAmount
 import de.schildbach.wallet.service.platform.sdk.pickerBalances
+import de.schildbach.wallet.service.platform.sdk.balanceAllowedInMode
 import de.schildbach.wallet.ui.payments.send.AmountEntryProblem
 import de.schildbach.wallet.ui.payments.send.ExternalSendStatus
 import de.schildbach.wallet.ui.payments.send.amountEntryProblem
@@ -52,6 +53,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
@@ -99,6 +101,8 @@ data class InternalTransferConfirm(
  * @property shieldedEnabled `USE_KOTLIN_SDK_SHIELDED`; null = unknown (not read yet, or unreadable):
  *   Shielded pairs are disabled, but a chosen Shielded pair is kept.
  * @property hasIdentity null = unknown: Identity is hidden.
+ * @property advancedMode the Settings "Advanced mode" switch; null until first read. Off (or
+ *   unread) is Basic mode, which offers Core and Shielded only ([balanceAllowedInMode]).
  * @property pairChosenByUser the user changed From/To; until then the default pair
  *   ([defaultInternalTransferPair]) follows the inputs as they arrive.
  * @property balance the From balance; null = unknown (never 0), and it blocks Continue.
@@ -126,6 +130,7 @@ data class InternalTransferUIState(
     val pairChosenByUser: Boolean = false,
     val shieldedEnabled: Boolean? = null,
     val hasIdentity: Boolean? = null,
+    val advancedMode: Boolean? = null,
     val amountText: String = "0",
     val dashMode: Boolean = true,
     val maxAmount: Dash? = null,
@@ -147,11 +152,22 @@ data class InternalTransferUIState(
     /** The form can be edited: no transfer running or unacknowledged. */
     val formEditable: Boolean get() = status == ExternalSendStatus.Idle
 
-    /** The balances the pickers list, in order; Identity only for a user known to have one. */
-    val balances: List<SendBalance> get() = pickerBalances(hasIdentity)
+    /**
+     * The balances the pickers list, in order; Identity only for a user known to have one, and
+     * only the balances this mode offers ([pickerBalances]).
+     */
+    val balances: List<SendBalance> get() = pickerBalances(hasIdentity, advancedMode == true)
 
     val support: InternalTransferSupport
-        get() = internalTransferSupport(from, to, shieldedEnabled == true, hasIdentity == true)
+        get() = supportIn(from, to)
+
+    /** [internalTransferSupport], and [InternalTransferSupport.ADVANCED_ONLY] for a side this mode does not offer. */
+    private fun supportIn(from: SendBalance, to: SendBalance): InternalTransferSupport =
+        if (!balanceAllowedInMode(from, advancedMode == true) || !balanceAllowedInMode(to, advancedMode == true)) {
+            InternalTransferSupport.ADVANCED_ONLY
+        } else {
+            internalTransferSupport(from, to, shieldedEnabled == true, hasIdentity == true)
+        }
 
     /**
      * Whether picking [balance] in [picker] leads to a supported pair (picking the other side's
@@ -162,12 +178,7 @@ data class InternalTransferUIState(
             InternalTransferPicker.FROM -> if (balance == from) return true else pair.withFrom(balance)
             InternalTransferPicker.TO -> if (balance == to) return true else pair.withTo(balance)
         }
-        return internalTransferSupport(
-            result.from,
-            result.to,
-            shieldedEnabled == true,
-            hasIdentity == true
-        ) == InternalTransferSupport.SUPPORTED
+        return supportIn(result.from, result.to) == InternalTransferSupport.SUPPORTED
     }
 
     val isMax: Boolean get() = maxAmount != null
@@ -296,6 +307,17 @@ class InternalTransferViewModel @Inject constructor(
             }
             .launchIn(viewModelScope)
 
+        // A failed read emits false: Basic mode.
+        walletUIConfig.observeAdvancedMode()
+            .distinctUntilChanged()
+            .onEach { advanced ->
+                _uiState.update { it.copy(advancedMode = advanced) }
+                // A running or unacknowledged transfer keeps the pair it shows; the mode is
+                // applied once the form is editable again (executor status collector below).
+                if (_uiState.value.formEditable) applyModeToForm()
+            }
+            .launchIn(viewModelScope)
+
         walletUIConfig.observe(WalletUIConfig.SELECTED_CURRENCY)
             .filterNotNull()
             .onEach { code -> _uiState.update { it.copy(fiatCode = code) } }
@@ -321,11 +343,16 @@ class InternalTransferViewModel @Inject constructor(
                         ExternalSendStatus.Done(execution.result)
                     }
                 }
+                val wasEditable = _uiState.value.formEditable
                 _uiState.update {
                     it.copy(status = status, sendingHidden = it.sendingHidden && status is ExternalSendStatus.Sending)
                 }
                 if (execution is InternalTransferExecution.Finished && returnsToAmount(execution)) {
                     onTopUpMinimumRefused()
+                }
+                // Back to editing: a mode switch made while the transfer ran applies now.
+                if (!wasEditable && _uiState.value.formEditable && _uiState.value.advancedMode != null) {
+                    applyModeToForm()
                 }
             }
             .launchIn(viewModelScope)
@@ -382,6 +409,26 @@ class InternalTransferViewModel @Inject constructor(
         }
     }
 
+    /** The mode's rules on the editable form: the pair ([reconcilePair]) and an open sheet. */
+    private fun applyModeToForm() {
+        reconcilePair()
+        dismissConfirmNotInMode()
+    }
+
+    /**
+     * An open confirm sheet for a pair the mode no longer offers (Advanced mode switched off)
+     * closes, as [onDismissConfirm]. Confirm would refuse it anyway ([InternalTransferUIState.support]);
+     * a running transfer is not touched.
+     */
+    private fun dismissConfirmNotInMode() {
+        val state = _uiState.value
+        val request = state.confirm?.request ?: return
+        if (state.status != ExternalSendStatus.Idle) return
+        val advanced = state.advancedMode == true
+        if (balanceAllowedInMode(request.from, advanced) && balanceAllowedInMode(request.to, advanced)) return
+        onDismissConfirm()
+    }
+
     private fun balanceOrNull(name: String): SendBalance? = SendBalance.entries.firstOrNull { it.name == name }
 
     /**
@@ -397,11 +444,20 @@ class InternalTransferViewModel @Inject constructor(
             val sides = setOf(state.from, state.to)
             val identityGone = SendBalance.IDENTITY in sides && state.hasIdentity == false
             val shieldedOff = SendBalance.SHIELDED in sides && state.shieldedEnabled == false
-            if (!identityGone && !shieldedOff) return
+            // Read as Basic mode (off, or a failed read): a Platform or Identity side is not offered.
+            val notInMode = state.advancedMode == false && sides.any { !balanceAllowedInMode(it, advancedMode = false) }
+            if (!identityGone && !shieldedOff && !notInMode) return
             _uiState.update { it.copy(pairChosenByUser = false) }
             savedState[KEY_PAIR_CHOSEN] = false
         }
-        setPair(defaultInternalTransferPair(state.shieldedEnabled == true, state.hasIdentity == true), byUser = false)
+        setPair(
+            defaultInternalTransferPair(
+                state.shieldedEnabled == true,
+                state.hasIdentity == true,
+                advancedMode = state.advancedMode == true
+            ),
+            byUser = false
+        )
     }
 
     /**

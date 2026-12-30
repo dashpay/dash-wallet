@@ -531,6 +531,8 @@
     <string name="advanced_send_invalid_qr">Этот QR-код не содержит адрес Dash или платёжный запрос.</string>
     <string name="external_send_wrong_network">Этот адрес относится к другой сети Dash.</string>
     <string name="external_send_invalid_address">Это недействительный адрес Dash или ID.</string>
+    <string name="external_send_invalid_address_basic">Это недействительный адрес Dash.</string>
+    <string name="external_send_needs_advanced_mode">Для отправки на адреса Platform и ID нужен расширенный режим. Включите его в настройках.</string>
     <string name="external_send_address_title">Адрес</string>
     <string name="external_send_address_label">Адрес DASH</string>
     <string name="external_send_address_placeholder">Введите адрес</string>
@@ -582,6 +584,13 @@
     <string name="external_send_not_sent_still_confirming">Предыдущий платёж ещё подтверждается. Ничего не отправлено — попробуйте снова после его подтверждения.</string>
     <string name="external_send_not_sent_in_progress">Другой платёж ещё отправляется. Ничего не отправлено — попробуйте снова после его завершения.</string>
     <string name="external_send_not_sent_generic">Не удалось отправить платёж. Ничего не отправлено.</string>
+    <string name="external_send_not_sent_contact_address_used">Платёжный адрес этого контакта уже использован. Ничего не отправлено — подтвердите снова, чтобы заплатить на следующий адрес контакта.</string>
+    <string name="external_send_contact_checking">Проверка %s…</string>
+    <string name="external_send_contact_resolving">Поиск платёжного адреса контакта…</string>
+    <string name="external_send_contact_resolve_failed">Не удалось найти платёжный адрес контакта. Ничего не будет отправлено, пока он не будет найден.</string>
+    <string name="external_send_contact_not_contact">%s не отправлял вам запрос на добавление в контакты, поэтому нет адреса контакта для оплаты.</string>
+    <string name="external_send_contact_this_user">Этот пользователь</string>
+    <string name="external_send_contact_unavailable">Не удалось проверить, есть ли %s в ваших контактах. Ничего не будет отправлено, пока это не будет проверено.</string>
     <string name="external_send_not_sent_own_shielded_address">Нельзя отправить на свой собственный экранированный адрес. Ничего не отправлено.</string>
     <string name="external_send_ambiguous_title">Статус платежа неизвестен</string>
     <string name="external_send_not_sent_balance_changed">Ваш баланс изменился после подтверждения. Ничего не отправлено — проверьте сумму и попробуйте снова.</string>
@@ -607,4 +616,10 @@
     <string name="crowdnode_withdrawal_reminder_message">Эти средства необходимо вывести с CrowdNode. Вы можете перевести их на этот кошелёк или через свой онлайн-аккаунт на другом устройстве.</string>
     <string name="crowdnode_withdraw_funds">Вывести средства</string>
     <string name="dash_connect_revoke_access">Отозвать доступ</string>
+    <string name="incomplete_install_title">Установите Dash Wallet из Google Play</string>
+    <string name="incomplete_install_message">В этой копии Dash Wallet не хватает файлов, необходимых для работы на этом устройстве. Так бывает, если приложение скопировано с другого телефона или установлено не из Google Play.\n\nУстановите или обновите Dash Wallet из Google Play. Удаление приложения удалит кошелёк с этого устройства, поэтому удаляйте его, только если у вас есть фраза восстановления.</string>
+    <string name="incomplete_install_open_play">Открыть Google Play</string>
+    <string name="incomplete_install_play_unavailable">Не удалось открыть Google Play. Чтобы установить Dash Wallet, откройте %s в Play Store или в браузере.</string>
+    <string name="incomplete_install_title_test_build">Установите полную копию этой сборки</string>
+    <string name="incomplete_install_message_test_build">В этой копии Dash Wallet не хватает файлов, необходимых для работы на этом устройстве. Так бывает, если приложение скопировано с другого телефона или извлечено из пакета приложения (app bundle).\n\nУстановите полную копию этой сборки из того же источника, откуда вы её получили. Удаление приложения удалит кошелёк с этого устройства, поэтому удаляйте его, только если у вас есть фраза восстановления.</string>
 </resources>

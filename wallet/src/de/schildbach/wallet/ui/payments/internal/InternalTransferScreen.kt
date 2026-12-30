@@ -201,12 +201,15 @@ private fun AmountPage(uiState: InternalTransferUIState, actions: InternalTransf
         currencyCodes = codes,
         selectedCurrencyIndex = if (uiState.dashMode || fiatCode == null) 0 else 1,
         onKeyInput = actions.onKeyInput,
-        // Figma 3342:12176: the content column starts 10dp under the tab picker. No bottom
-        // navigation on this tab: Continue sits at the bottom of MainActivity's content, which
-        // (fitsSystemWindows) ends above the system navigation, as in the External Send.
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(top = 10.dp),
+        // Figma DashPay - Android 40202:15318: the amount row starts 20dp under the tab picker,
+        // which is the payments header's own bottom padding (so no top padding here, as the
+        // Receive and Send pages), and hugs its content (10dp above and below the amounts);
+        // both currencies are listed. No bottom navigation on this tab: Continue sits at the
+        // bottom of MainActivity's content, which (fitsSystemWindows) ends above the system
+        // navigation, as in the External Send.
+        modifier = Modifier.fillMaxSize(),
+        currencyPickerShowsAll = true,
+        amountMinHeight = 0.dp,
         secondaryAmount = uiState.secondaryAmountText,
         showPrimaryChevron = false,
         keypadEnabled = uiState.formEditable,
@@ -218,8 +221,8 @@ private fun AmountPage(uiState: InternalTransferUIState, actions: InternalTransf
         // Max is offered only when the service knows the max sendable (balance minus fee).
         onMaxClick = if (uiState.maxSendable != null) actions.onMaxClick else null,
         belowAmount = {
-            // Figma: 10dp between the amount block and the cards group.
-            Spacer(modifier = Modifier.height(10.dp))
+            // Figma 40202:15318: 20dp between the amount row and the cards group.
+            Spacer(modifier = Modifier.height(20.dp))
             FromToCards(uiState, actions)
             PairStatus(uiState)
         },

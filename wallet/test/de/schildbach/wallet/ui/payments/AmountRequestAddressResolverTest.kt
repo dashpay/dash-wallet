@@ -49,6 +49,7 @@ class AmountRequestAddressResolverTest {
     private var shielded: suspend () -> String? = { SHIELDED_ADDRESS }
     private var platform: suspend () -> String? = { PLATFORM_ADDRESS }
     private var identity: suspend () -> String? = { IDENTITY_ID }
+    private var advancedMode: suspend () -> Boolean = { true }
 
     private val resolver = AmountRequestAddressResolver(
         ReceiveAddressSources(
@@ -56,7 +57,8 @@ class AmountRequestAddressResolverTest {
             shielded = ReceiveAddressSource { reads += "shielded"; shielded() },
             platform = ReceiveAddressSource { reads += "platform"; platform() }
         ),
-        identity = ReceiveAddressSource { reads += "identity"; identity() }
+        identity = ReceiveAddressSource { reads += "identity"; identity() },
+        advancedMode = { advancedMode() }
     )
 
     private fun resolve(balance: String?) = runBlocking { resolver.resolve(balance) }
@@ -95,6 +97,28 @@ class AmountRequestAddressResolverTest {
             resolve(ReceiveBalanceTab.IDENTITY.name)
         )
         assertEquals(listOf("shielded", "platform", "identity"), reads)
+    }
+
+    @Test
+    fun `Basic mode shows no Platform or Identity request and reads neither`() {
+        advancedMode = { false }
+        assertEquals(AmountRequestTarget.Unavailable, resolve(ReceiveBalanceTab.PLATFORM.name))
+        assertEquals(AmountRequestTarget.Unavailable, resolve(ReceiveBalanceTab.IDENTITY.name))
+        assertTrue(reads.isEmpty())
+        // Core and Shielded are Basic-mode balances.
+        assertEquals(AmountRequestTarget.Core, resolve(ReceiveBalanceTab.CORE.name))
+        assertEquals(
+            AmountRequestTarget.Address(ReceiveBalanceTab.SHIELD, SHIELDED_ADDRESS),
+            resolve(ReceiveBalanceTab.SHIELD.name)
+        )
+    }
+
+    @Test
+    fun `an unreadable mode is Basic mode`() {
+        advancedMode = { throw IOException("datastore unreadable") }
+        assertEquals(AmountRequestTarget.Unavailable, resolve(ReceiveBalanceTab.PLATFORM.name))
+        assertEquals(AmountRequestTarget.Unavailable, resolve(ReceiveBalanceTab.IDENTITY.name))
+        assertTrue(reads.isEmpty())
     }
 
     @Test

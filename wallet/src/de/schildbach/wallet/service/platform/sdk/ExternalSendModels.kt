@@ -72,12 +72,43 @@ fun balanceKindOf(destination: SendDestination): SendBalance = when (destination
 }
 
 /**
- * The balances a source / From / To picker lists, in order: Identity only for a user known to
- * have an identity ([hasIdentity] true; unknown hides it). Shielded is always listed (it shows
- * disabled when the feature is off). Shared by the External Send and the internal transfer.
+ * Whether the payments screens offer [balance] in the given mode. Advanced mode offers every
+ * balance; Basic mode (Advanced mode off, or the setting not read yet) offers Core and
+ * Shielded only: Platform addresses and identities are Advanced-mode features, so Basic mode
+ * neither shows their addresses nor sends from or to them. Shared by Receive, the External
+ * Send and the internal transfer.
  */
-fun pickerBalances(hasIdentity: Boolean?): List<SendBalance> =
-    SendBalance.entries.filter { it != SendBalance.IDENTITY || hasIdentity == true }
+fun balanceAllowedInMode(balance: SendBalance, advancedMode: Boolean): Boolean =
+    advancedMode || balance == SendBalance.CORE || balance == SendBalance.SHIELDED
+
+/**
+ * The balances a source / From / To picker lists, in order: Identity only for a user known to
+ * have an identity ([hasIdentity] true; unknown hides it), and only the balances
+ * [advancedMode] allows ([balanceAllowedInMode]). Shielded is always listed (it shows disabled
+ * when the feature is off). Shared by the External Send and the internal transfer.
+ */
+fun pickerBalances(hasIdentity: Boolean?, advancedMode: Boolean): List<SendBalance> =
+    SendBalance.entries.filter {
+        (it != SendBalance.IDENTITY || hasIdentity == true) && balanceAllowedInMode(it, advancedMode)
+    }
+
+/**
+ * The source the External Send picks until the user picks one: the balance of the
+ * destination's own kind ([destinationKind]: Core pays Core, Shielded pays Shielded, Platform
+ * pays Platform, Identity pays an identity) when [ownKindFunded] (that balance is known, above
+ * zero and covers the amount asked), [sources] lists it and [isSupported] says the pair is
+ * supported; otherwise the
+ * first supported source in [sources] order; otherwise the first source.
+ */
+fun defaultSendSource(
+    sources: List<SendBalance>,
+    destinationKind: SendBalance,
+    ownKindFunded: Boolean,
+    isSupported: (SendBalance) -> Boolean
+): SendBalance =
+    sources.firstOrNull { it == destinationKind && ownKindFunded && isSupported(it) }
+        ?: sources.firstOrNull(isSupported)
+        ?: sources.first()
 
 /** Whether a send from [source] into a [destinationKind] balance involves a ~30 s shielded proof. */
 fun hasShieldedLeg(source: SendBalance, destinationKind: SendBalance): Boolean =
@@ -206,7 +237,13 @@ private val DASH_NETWORKS = listOf(AddressNetwork.DASH_MAINNET, AddressNetwork.D
  * `ReceiveViewModel.amountRequestPayload`) through [detectNonCoreDashUri]. A URI that
  * carries a BIP70 payment request (`r=`) is [DestinationParse.Invalid] here: the
  * merchant's invoice flow owns it, and paying the fallback address would bypass the
- * invoice.
+ * invoice. So is a Core URI that carries what only the older Send screen honours
+ * ([legacyFlowOwns]): a Bluetooth address (`bt`). Paying the bare address here would drop it.
+ * A `label` or `message` is not one: that screen never saved either where the user sees it
+ * (the label reached only the outgoing request, not the transaction's memo), so such a link is
+ * paid here with its address and amount. A DashPay user (`user=`, what this
+ * wallet's own Core receive QR carries) is a destination here: External Send resolves the user
+ * ([coreUriUsername], `ContactPayeeLookup`) and pays a contact at their contact address.
  *
  * Pure and total: it never throws, whatever the input (anything unexpected is
  * [DestinationParse.Invalid]).
@@ -283,8 +320,10 @@ private fun detectBech32mAddress(input: String, network: AddressNetwork): Destin
 private fun detectDashUri(input: String, network: AddressNetwork): DestinationParse {
     val body = input.substring(AddressNetwork.DASH_SCHEME.length + 1)
     val path = body.substringBefore('?')
-    // A Core address (or no address at all) keeps the shared PaymentURI parser, unchanged.
-    if (path.isEmpty() || detectCoreAddress(path, network) != null) {
+    // A Core address (or no address at all) keeps the shared PaymentURI parser, unchanged; it
+    // reads `dash://<address>` too, so the optional `//` is not part of the Core address.
+    val corePath = path.removePrefix("//")
+    if (corePath.isEmpty() || detectCoreAddress(corePath, network) != null) {
         return detectCoreDashUri(input, network)
     }
     val query = if ('?' in body) body.substringAfter('?') else ""
@@ -331,15 +370,97 @@ private fun parseUriAmountDuffs(value: String, network: AddressNetwork): Long? {
     return duffs.takeIf { it <= network.maxMoney }
 }
 
+/**
+ * Whether [input] is a payment request that the older Send screen (DashPaymentIntentParser →
+ * SendCoins) owns and [detectSendDestination] therefore refuses: an AnyPay `pay:` link, a
+ * serialized `DASH:-` request, a `dash:` URI with a BIP70 `r=`, or a Core `dash:` URI of
+ * [network] that [legacyFlowOwns] (a Bluetooth address). Typed,
+ * pasted or scanned, it is paid there, as the older "Send to address" screen did. Pure and total.
+ */
+fun isLegacyPaymentRequest(input: String, network: AddressNetwork): Boolean = try {
+    val trimmed = input.trim()
+    when {
+        trimmed.startsWith("$ANYPAY_SCHEME:", ignoreCase = true) -> true
+        trimmed.startsWith("${AddressNetwork.DASH_SCHEME.uppercase()}:-") -> true
+        trimmed.startsWith("${AddressNetwork.DASH_SCHEME}:", ignoreCase = true) &&
+            !uriAddressFitsCore(trimmed) -> false
+        trimmed.startsWith("${AddressNetwork.DASH_SCHEME}:", ignoreCase = true) -> {
+            val uri = PaymentURI(null, trimmed)
+            uri.paymentRequestUrl != null ||
+                (uri.address?.let { detectCoreAddress(it, network) } is DestinationParse.Valid && legacyFlowOwns(uri))
+        }
+        else -> false
+    }
+} catch (e: Exception) {
+    // Unparseable: not a request, and the address page says it is invalid.
+    false
+}
+
+/** `org.dash.wallet.common.util.Constants.ANYPAY_SCHEME`, kept here so this model stays pure. */
+private const val ANYPAY_SCHEME = "pay"
+
+/**
+ * Whether a Core `dash:` URI carries what the older Send screen (`PaymentIntent.fromPaymentUri`
+ * → SendCoins) honours and the external send cannot: a Bluetooth address (`bt`). A `label` is
+ * not one (that screen never kept it as the transaction's memo), nor is a DashPay user (`user`):
+ * see [coreUriUsername].
+ */
+private fun legacyFlowOwns(uri: PaymentURI): Boolean =
+    uri.getParameterByName(BLUETOOTH_MAC_URI_PARAM) != null
+
+/**
+ * The DashPay username (`user=`) a `dash:` URI to a Core address of [network] names, or null:
+ * for any other input, including a Shielded, Platform or identity link (their `user=` is never
+ * read). External Send pays a Core link naming a user who has sent this wallet a contact
+ * request at that contact's DIP-15 contact address (`ContactPayeeLookup`), and any other at the
+ * link's address. Pure and total.
+ */
+fun coreUriUsername(input: String, network: AddressNetwork): String? = try {
+    val trimmed = input.trim()
+    if (!trimmed.startsWith("${AddressNetwork.DASH_SCHEME}:", ignoreCase = true)) {
+        null
+    } else if (!uriAddressFitsCore(trimmed)) {
+        null
+    } else {
+        val uri = PaymentURI(null, trimmed)
+        val address = uri.address
+        if (address != null && detectCoreAddress(address, network) is DestinationParse.Valid) {
+            uri.user?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+    }
+} catch (e: Exception) {
+    null
+}
+
+/** `org.dash.wallet.common.util.Bluetooth.MAC_URI_PARAM`, which this pure model cannot reach (Android). */
+private const val BLUETOOTH_MAC_URI_PARAM = "bt"
+
+/**
+ * Whether the address part of a `dash:` URI (in either form [PaymentURI] reads: `dash:<address>?…`
+ * or `dash://<address>?…`) is empty or no longer than a Core address. [PaymentURI] Base58-decodes
+ * that part before anything bounds it, and decoding is quadratic in its length, so an oversized
+ * pasted or prefilled link is refused here, before the parser runs. An addressless invoice
+ * (`dash:?r=…`) and its query, however long, are unaffected.
+ */
+private fun uriAddressFitsCore(uri: String): Boolean {
+    val body = uri.substring(AddressNetwork.DASH_SCHEME.length + 1).removePrefix("//")
+    return body.substringBefore('?').length <= MAX_CORE_ADDRESS_BASE58_LENGTH
+}
+
 private fun detectCoreDashUri(input: String, network: AddressNetwork): DestinationParse {
     // Parsed without a network expectation, so a wrong-network address is reported
     // as such instead of as a generic parse failure.
+    if (!uriAddressFitsCore(input)) return DestinationParse.Invalid
     val uri = try {
         PaymentURI(null, input)
     } catch (e: PaymentURI.ParseException) {
         return DestinationParse.Invalid
     }
     if (uri.paymentRequestUrl != null) return DestinationParse.Invalid
+    // The older Send screen owns it, as the invoice flow owns `r=` above.
+    if (legacyFlowOwns(uri)) return DestinationParse.Invalid
     val address = uri.address ?: return DestinationParse.Invalid
     return when (val core = detectCoreAddress(address, network)) {
         is DestinationParse.Valid -> {
@@ -349,6 +470,42 @@ private fun detectCoreDashUri(input: String, network: AddressNetwork): Destinati
         null -> DestinationParse.Invalid
         else -> core
     }
+}
+
+/**
+ * The fee reserve, in credits, a Platform → Platform payment keeps out of its balance
+ * ([afterOwnKindFeeReserve]): 0.001 DASH, the iOS wallet's conservative maximum of an
+ * address-to-address transfer. Rust meters the real fee at execution and the SDK offers no
+ * preflight for the pair.
+ */
+internal const val PLATFORM_TO_PLATFORM_FEE_RESERVE_CREDITS = 100_000_000L
+
+/**
+ * The fee reserve, in credits, an Identity → Identity credit transfer keeps out of its balance
+ * ([afterOwnKindFeeReserve]). DPP's `credit_transfer` minimum fee (100 000 credits,
+ * `STATE_TRANSITION_MIN_FEES_VERSION1`) is no bound on the metered processing and storage cost,
+ * which the wallet cannot compute, and the SDK offers no preflight for the pair; so the reserve
+ * errs high, at 0.001 DASH (a thousand times that minimum). It only lowers what may be sent.
+ */
+internal const val IDENTITY_TO_IDENTITY_FEE_RESERVE_CREDITS = 100_000_000L
+
+/**
+ * What a payment of the destination's own kind can send out of [balance] when the pair has no
+ * pre-send Max ([ExternalSendService.maxSendable] is null) yet charges its fee on top of the
+ * amount, so a balance that only equals the amount cannot pay it: Platform → Platform
+ * ([PLATFORM_TO_PLATFORM_FEE_RESERVE_CREDITS]) and Identity → Identity
+ * ([IDENTITY_TO_IDENTITY_FEE_RESERVE_CREDITS]). The amount page bounds the amount by it and
+ * judges the own kind by it when picking the default source. Null for any other pair or an
+ * unknown balance; never below zero. Pure.
+ */
+internal fun afterOwnKindFeeReserve(source: SendBalance, destinationKind: SendBalance, balance: Dash?): Dash? {
+    if (balance == null || source != destinationKind) return null
+    val reserveCredits = when (source) {
+        SendBalance.PLATFORM -> PLATFORM_TO_PLATFORM_FEE_RESERVE_CREDITS
+        SendBalance.IDENTITY -> IDENTITY_TO_IDENTITY_FEE_RESERVE_CREDITS
+        SendBalance.CORE, SendBalance.SHIELDED -> return null
+    }
+    return Dash((balance.duffs - ceilCreditsToDuffs(reserveCredits)).coerceAtLeast(0))
 }
 
 /**

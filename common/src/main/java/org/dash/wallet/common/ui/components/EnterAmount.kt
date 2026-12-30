@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.dash.wallet.common.R
 import org.dash.wallet.common.ui.segmented_picker.PickerDisplayMode
@@ -81,9 +83,21 @@ const val DASH_CURRENCY_CODE: String = "DASH"
  * standard currency-format pattern — e.g. `$1,234.56` (en-US) vs `1 234,56 €` (fr-FR).
  *
  * The currency picker ([showCurrencyPicker]) offers only the currencies that are NOT currently
- * selected — the selected one is already displayed as the primary amount. The index passed to
- * [onCurrencyPickerSelect] is always a position in the full [currencyCodes] list.
+ * selected — the selected one is already displayed as the primary amount — unless
+ * [currencyPickerShowsAll]: then it lists every currency and marks the selected one on a pill
+ * (Figma DashPay - Android 40209:28833 / 40202:15318, the External Send and Internal transfer
+ * amount pages), and a tap on it does nothing. The index passed to [onCurrencyPickerSelect] is
+ * always a position in the full [currencyCodes] list.
+ *
+ * The row is at least [minHeight] tall, its content centred ([ENTER_AMOUNT_MIN_HEIGHT] by
+ * default); pass 0.dp for the row to hug its content, 10 dp above and below the amounts.
  */
+/** The default minimum height of the [EnterAmount] row. */
+val ENTER_AMOUNT_MIN_HEIGHT = 110.dp
+
+/** The width of a side control of the [EnterAmount] row (Max, show balance, the currency picker). */
+private val ENTER_AMOUNT_SIDE_SLOT = 40.dp
+
 @Composable
 fun EnterAmount(
     primaryAmount: String = "0",
@@ -98,6 +112,8 @@ fun EnterAmount(
     showPrimaryChevron: Boolean = true,
     showSecondary: Boolean = true,
     showCurrencyPicker: Boolean = false,
+    currencyPickerShowsAll: Boolean = false,
+    minHeight: Dp = ENTER_AMOUNT_MIN_HEIGHT,
     onMaxClick: () -> Unit = {},
     onBalanceClick: () -> Unit = {},
     onPrimaryAmountClick: () -> Unit = {},
@@ -116,12 +132,18 @@ fun EnterAmount(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = 110.dp),
+            .defaultMinSize(minHeight = minHeight),
         horizontalArrangement = Arrangement.spacedBy(20.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        // The amounts stay centred whatever is shown beside them (Figma 40209:28833: Max and the
+        // currency picker, 40 dp each, either side): a side with nothing keeps an empty 40 dp
+        // slot while the other side shows something, e.g. while Max is unavailable.
+        val endSideShown = showBalanceButton || (showCurrencyPicker && currencyCodes.size >= 2)
         if (showMaxButton) {
             MaxBtn(onClick = onMaxClick)
+        } else if (endSideShown) {
+            Spacer(modifier = Modifier.size(ENTER_AMOUNT_SIDE_SLOT))
         }
 
         Column(
@@ -171,15 +193,24 @@ fun EnterAmount(
             }
         }
 
+        if (showMaxButton && !endSideShown) {
+            Spacer(modifier = Modifier.size(ENTER_AMOUNT_SIDE_SLOT))
+        }
+
         if (showBalanceButton) {
             ShowBalanceBtn(onClick = onBalanceClick)
         }
 
         if (showCurrencyPicker && currencyCodes.size >= 2) {
-            // Only the unselected currencies are offered — the selected one is already displayed
-            // as the primary amount, so it's not a meaningful option. Tap indices are remapped
-            // back to positions in the caller's full [currencyCodes] list.
-            val pickerIndices = currencyCodes.indices.filter { it != primaryIndex }
+            // By default only the unselected currencies are offered — the selected one is already
+            // displayed as the primary amount. With [currencyPickerShowsAll] every currency is
+            // listed and the selected one is marked. Tap indices are remapped back to positions in
+            // the caller's full [currencyCodes] list.
+            val pickerIndices = if (currencyPickerShowsAll) {
+                currencyCodes.indices.toList()
+            } else {
+                currencyCodes.indices.filter { it != primaryIndex }
+            }
 
             // Wrap the picker to its content instead of letting its options' fillMaxWidth grab the
             // whole row: width = widest option label, height = the stacked options' natural height
@@ -188,18 +219,28 @@ fun EnterAmount(
             // behind them, unlike the segmented-toggle style this component normally renders.
             SegmentedPicker(
                 options = pickerIndices.map { SegmentedOption(currencyCodes[it]) },
-                showSelection = false,
+                selectedIndex = pickerIndices.indexOf(primaryIndex).coerceAtLeast(0),
+                showSelection = currencyPickerShowsAll,
                 style = SegmentedPickerStyle(
                     displayMode = PickerDisplayMode.Vertical,
                     backgroundColor = Color.Transparent,
+                    // Figma 40209:28833 picker.group: the selected option on a 6 dp pill of 5%
+                    // primary text (Black1000Alpha5 in light), the others at 40% (text/disabled).
+                    thumbColor = colors.textPrimary.copy(alpha = 0.05f),
                     cornerRadius = 0f,
+                    thumbCornerRadius = 6f,
                     shadowElevation = 0,
+                    showDividers = false,
                     textStyle = MyTheme.Typography.LabelSmallMedium,
                     optionPaddingHorizontal = 6f,
-                    optionPaddingVertical = 4f
+                    optionPaddingVertical = if (currencyPickerShowsAll) 2f else 4f,
+                    unselectedContentAlpha = 0.4f
                 ),
                 onOptionSelected = { option, index ->
-                    onCurrencyPickerSelect(option, pickerIndices[index])
+                    // The selected currency is already the primary amount: nothing to switch to.
+                    if (pickerIndices[index] != primaryIndex) {
+                        onCurrencyPickerSelect(option, pickerIndices[index])
+                    }
                 },
                 modifier = Modifier
                     .width(IntrinsicSize.Max)

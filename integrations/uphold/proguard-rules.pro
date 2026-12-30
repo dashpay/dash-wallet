@@ -1,11 +1,12 @@
--keepattributes Exceptions, InnerClasses
--keep class org.dash.wallet.integrations.coinbase_integration.** {
-    public protected private *;
-}
--keep interface org.dash.wallet.integrations.coinbase_integration.** {*;}
+# Consumer rules for :integrations:uphold (Uphold + Topper), applied when
+# :wallet's release build runs R8.
+-keepattributes Exceptions, InnerClasses, Signature
 
--keep class org.dash.wallet.integrations.uphold.** {
-    public protected private *;
+# Gson models (Uphold API, Topper supported assets/payment methods): JSON keys
+# are FIELD NAMES, so keep fields and constructors; class names may change.
+-keepclassmembers class org.dash.wallet.integrations.uphold.data.** {
+    <fields>;
+    <init>(...);
 }
 
 #OkHttp
@@ -13,17 +14,13 @@
 -dontnote com.squareup.okhttp.internal.Platform
 -dontwarn okio.**
 
-# Retrofit
+# Retrofit (service-interface rules are in wallet/proguard.cfg)
 -dontnote retrofit2.Platform
 -dontwarn retrofit2.Platform$Java8
--keepattributes Signature
--keepattributes Exceptions
 
-# Spongy Castle
+# Spongy Castle: TopperClient registers its BouncyCastleProvider, which maps
+# every algorithm to an implementation CLASS NAME string, so keep it whole.
 -keep class org.spongycastle.** { *; }
--keepclassmembers class org.spongycastle.** { *; }
 -dontwarn org.spongycastle.**
-
-# SpongyCastle (used in uphold integration)
 -keep class com.madgag.spongycastle.** { *; }
 -dontwarn com.madgag.spongycastle.**
