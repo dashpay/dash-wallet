@@ -46,7 +46,6 @@ import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.data.entity.ExchangeRate
 import org.dash.wallet.common.services.ExchangeRatesProvider
 import org.dash.wallet.common.services.PaymentSubmissionPendingException
-import org.dash.wallet.common.util.LogPrivacy
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
 import de.schildbach.wallet.util.toDashjFiat
@@ -265,12 +264,8 @@ class PaymentProtocolViewModel @Inject constructor(
                 } else {
                     _sendRequestLiveData.postValue(Resource.error(ex, ex.message ?: "Failed to fetch payment request"))
                 }
-                // The exception can repeat the invoice URL: in full only on a test network (rule 6.1).
-                if (LogPrivacy.fullDetail(Constants.NETWORK_PARAMETERS.id)) {
-                    log.error("Failed to fetch payment request", ex)
-                } else {
-                    log.error("Failed to fetch payment request: {}", ex.javaClass.simpleName)
-                }
+                // Type only: the exception can repeat the invoice URL (rule 6.2).
+                log.error("Failed to fetch payment request: {}", ex.javaClass.simpleName)
             }
         }
     }

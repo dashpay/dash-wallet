@@ -36,6 +36,7 @@ import org.dash.wallet.common.util.AddressUtil
 import org.dash.wallet.common.util.Base43
 import org.dash.wallet.common.util.Constants
 import org.dash.wallet.common.util.Io
+import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.common.util.ResourceString
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
@@ -93,7 +94,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
                 val address = AddressUtil.getCorrectAddress(paymentUri, params)
 
                 if (address != null && !params!!.acceptsVersion(AddressUtils.decode(address).version)) {
-                    throw PaymentURI.ParseException("mismatched network")
+                    throw PaymentURI.ParseException(PaymentIntentParserException.MISMATCHED_NETWORK)
                 }
 
                 return@withContext PaymentIntent.fromPaymentUri(paymentUri)
@@ -248,7 +249,7 @@ class DashPaymentIntentParser(params: AddressNetwork) : PaymentIntentParser("das
 
             if (paymentIntent.hasPaymentUrl() && !paymentIntent.isSupportedPaymentUrl) {
                 throw InvalidPaymentURL(
-                    "cannot handle payment url: " + paymentIntent.paymentUrl
+                    "cannot handle payment url: " + LogPrivacy.url(paymentIntent.paymentUrl)
                 )
             }
 

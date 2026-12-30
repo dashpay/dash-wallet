@@ -46,6 +46,7 @@ import org.dash.wallet.common.payments.parsers.PaymentURI;
 import org.dash.wallet.common.util.AddressUtil;
 import org.dash.wallet.common.util.Base43;
 import org.dash.wallet.common.util.Io;
+import org.dash.wallet.common.util.LogPrivacy;
 import org.dash.wallet.common.util.Qr;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -307,13 +308,13 @@ public abstract class InputParser {
                         if (baos != null)
                             baos.close();
                     } catch (IOException x) {
-                        x.printStackTrace();
+                        log.info("could not close the payment request stream: {}", x.getClass().getSimpleName());
                     }
 
                     try {
                         is.close();
                     } catch (IOException x) {
-                        x.printStackTrace();
+                        log.info("could not close the payment request stream: {}", x.getClass().getSimpleName());
                     }
                 }
             } else {
@@ -439,7 +440,7 @@ public abstract class InputParser {
 
             if (paymentIntent.hasPaymentUrl() && !paymentIntent.isSupportedPaymentUrl())
                 throw new PaymentProtocolException.InvalidPaymentURL(
-                        "cannot handle payment url: " + paymentIntent.paymentUrl);
+                        "cannot handle payment url: " + LogPrivacy.url(paymentIntent.paymentUrl));
 
             return paymentIntent;
         } catch (final InvalidProtocolBufferException x) {

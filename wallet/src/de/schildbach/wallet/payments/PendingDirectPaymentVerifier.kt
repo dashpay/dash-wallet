@@ -1348,7 +1348,7 @@ class PendingDirectPaymentVerifier @Inject constructor(
         log.info(
             "watching the network for possibly-sent tx {} (submitted to {})",
             tx.txId,
-            LogPrivacy.url(payment.paymentUrl, LogPrivacy.fullDetail(Constants.NETWORK_PARAMETERS.id))
+            LogPrivacy.url(payment.paymentUrl)
         )
         var current = payment
         var syncedSince = 0L

@@ -63,7 +63,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.dash.wallet.common.data.ServiceName
-import org.dash.wallet.common.payments.parsers.isPaymentUriParseError
+import org.dash.wallet.common.payments.parsers.PaymentIntentParserException
 import org.dash.wallet.common.services.AuthenticationManager
 import org.dash.wallet.common.services.DirectPayException
 import org.dash.wallet.common.services.InsufficientFundsException
@@ -641,8 +641,7 @@ class PurchaseGiftCardConfirmDialog : ComposeBottomSheet() {
             if (isAdded) {
                 val message = getString(
                     when {
-                        ex.cause?.isPaymentUriParseError == true &&
-                            ex.message?.contains("mismatched network") == true ->
+                        (ex as? PaymentIntentParserException)?.isWrongNetwork == true ->
                             R.string.gift_card_error_wrong_network
                         else -> R.string.gift_card_error
                     }

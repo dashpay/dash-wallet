@@ -7,11 +7,13 @@
 
 Log the host, the length or a boolean (#1619, #1504, #1429). Redact in `toString()`.
 
-**Test networks are the one exception.** On testnet, staging and devnet, gift card numbers/PINs, payment URLs and
-invitation material carry no value and may be logged in full. Decide with `LogPrivacy.fullDetail(networkId)` and log
+**Test networks are the one exception, for gift cards only.** On testnet, staging and devnet, gift card numbers, PINs
+and barcode links carry no value and may be logged in full. Decide with `LogPrivacy.fullDetail(networkId)` and log
 through `LogPrivacy.value` / `LogPrivacy.url`, never by `BuildConfig.DEBUG`: `prodDebug` is a mainnet build on the
-live services. Service credentials (access and refresh tokens, passwords, one-time codes, API keys, the ZenLedger
-signup link) are never logged on any network.
+live services. Links that give access to something (invitation links, long or short, payment URLs, the ZenLedger signup
+link) are logged as scheme and host on every network. Service credentials (access and refresh tokens, passwords,
+one-time codes, API keys) are never logged on any network. Order numbers and transaction ids are not secret: log them,
+support needs them.
 
 **6.2 Never keep a parser exception, or any exception that carries its input, as the cause on a logged path.**
 Android's `JSONException` message can include the malformed input. In #1616 that input was a stored pending payment

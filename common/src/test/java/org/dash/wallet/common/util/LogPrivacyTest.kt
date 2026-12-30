@@ -53,4 +53,10 @@ class LogPrivacyTest {
         assertEquals("<9 chars>", LogPrivacy.url("not a url", fullDetail = false))
         assertEquals("null", LogPrivacy.url(null, fullDetail = false))
     }
+
+    @Test
+    fun url_isShortenedByDefault_andNeverKeepsAUserAndPassword() {
+        assertEquals("https://merchant.example", LogPrivacy.url("https://user:pass@merchant.example:8443/i/abc?t=1"))
+        assertEquals("<28 chars>", LogPrivacy.url("bt:AABBCCDDEEFF/invoice/1234"))
+    }
 }

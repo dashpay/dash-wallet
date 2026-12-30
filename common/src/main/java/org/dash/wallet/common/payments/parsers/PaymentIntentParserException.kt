@@ -17,9 +17,29 @@
 
 package org.dash.wallet.common.payments.parsers
 
+import org.dash.wallet.common.payments.bip70.PaymentProtocolException
 import org.dash.wallet.common.util.ResourceString
 
+/**
+ * A payment input that could not be parsed. Callers log this exception and put its message in
+ * support emails, and a parser's own exception can repeat the input or the invoice's payment URL,
+ * so it keeps only the type and stack trace of [innerException] (rule 6.2), never its message.
+ * The one cause it carries is a typed expiry, whose message is dates only: callers look up an
+ * earlier submission by its request hash. [localizedMessage] is for the screen, not for a log.
+ */
 class PaymentIntentParserException(
     innerException: Exception,
     val localizedMessage: ResourceString
-) : Exception(innerException)
+) : Exception(innerException.javaClass.simpleName, innerException as? PaymentProtocolException.Expired) {
+    /** The input is a payment URI whose address belongs to another network. */
+    val isWrongNetwork: Boolean = innerException.isPaymentUriParseError &&
+        innerException.message?.contains(MISMATCHED_NETWORK) == true
+
+    init {
+        stackTrace = innerException.stackTrace
+    }
+
+    internal companion object {
+        const val MISMATCHED_NETWORK = "mismatched network"
+    }
+}

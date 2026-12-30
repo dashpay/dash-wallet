@@ -464,13 +464,13 @@ public final class PaymentIntent implements Parcelable {
         builder.append(hasOutputs() ? Arrays.toString(outputs) : "null");
         builder.append(',');
         // Payment URLs and merchant data are never printed in full here (rule 6.1).
-        builder.append(LogPrivacy.url(paymentUrl, false));
+        builder.append(LogPrivacy.url(paymentUrl));
         if (payeeData != null) {
             builder.append(",payeeData=<").append(payeeData.length).append(" bytes>");
         }
         if (paymentRequestUrl != null) {
             builder.append(",paymentRequestUrl=");
-            builder.append(LogPrivacy.url(paymentRequestUrl, false));
+            builder.append(LogPrivacy.url(paymentRequestUrl));
         }
         if (paymentRequestHash != null) {
             builder.append(",paymentRequestHash=");

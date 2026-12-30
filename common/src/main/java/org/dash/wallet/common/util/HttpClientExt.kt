@@ -49,16 +49,20 @@ suspend fun OkHttpClient.call(request: Request): Response {
     }
 }
 
+/**
+ * Throws on an HTTP error, naming only the status code: the reason phrase is the server's text and
+ * can repeat a private URL, and callers log this exception and put its message in support emails.
+ */
 fun Response.ensureSuccessful() {
     if (!isSuccessful) {
-        log.error("got http error {}: {}", code, message)
-        throw IOException("HTTP error: $code; $message")
+        log.error("got http error {}", code)
+        throw IOException("HTTP error: $code")
     }
 }
 
 fun <T> retrofit2.Response<T>.ensureSuccessful() {
     if (!isSuccessful) {
-        log.error("got retrofit error {}: {}", code(), message())
+        log.error("got retrofit error {}", code())
         throw HttpException(this)
     }
 }

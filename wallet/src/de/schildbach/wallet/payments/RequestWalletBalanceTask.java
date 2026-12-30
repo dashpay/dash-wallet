@@ -66,6 +66,7 @@ import com.squareup.moshi.JsonDataException;
 import com.squareup.moshi.Moshi;
 
 import de.schildbach.wallet.Constants;
+import org.dash.wallet.common.util.LogPrivacy;
 import static de.schildbach.wallet.Constants.HEX;
 
 import de.schildbach.wallet_test.BuildConfig;
@@ -526,7 +527,9 @@ public final class RequestWalletBalanceTask {
 			url.append(address.toString());
 			url.append("/utxo");
 		}
-		log.debug("trying to request wallet balance from {}", url);
+		// Host only: the URL carries the swept address and CryptoId's API key.
+		final String host = LogPrivacy.url(url.toString());
+		log.debug("trying to request wallet balance from {}", host);
 
 		final Request request = new Request.Builder()
 				.url(url.toString())
@@ -592,23 +595,23 @@ public final class RequestWalletBalanceTask {
 					utxos.add(new UTXO(hash, index, value, blockNumber, false, new Script(scryptBytes), address.toString()));
 				}
 
-				log.info("fetched unspent outputs from {}", url);
+				log.info("fetched unspent outputs from {}", host);
 				return utxos;
 			}
 			else
 			{
-				log.info("got http error '{}: {}' from {}", response.code(), response.message(), url);
+				log.info("got http error {} from {}", response.code(), host);
 				return null;
 			}
 		}
 		catch (final JSONException x)
 		{
-			log.info("problem parsing json from " + url, x);
+			log.info("problem parsing json from {}: {}", host, x.getClass().getSimpleName());
 			return null;
 		}
 		catch (final IOException x)
 		{
-			log.info("problem querying unspent outputs from " + url, x);
+			log.info("problem querying unspent outputs from " + host, x);
 			return null;
 		}
 	}
