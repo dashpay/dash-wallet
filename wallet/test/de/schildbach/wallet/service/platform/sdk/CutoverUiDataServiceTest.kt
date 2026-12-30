@@ -4795,6 +4795,23 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun refundAddress_ofARestoredOrder_isReservedWhileTheStoredAddressesCannotBeRead() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        val pool = source.receivePool
+        source.receivePool = null
+        service.holdRefundAddress("a6", "old-order")
+        service.holdRefundAddress("elsewhere", "not ours")
+        source.receivePool = pool
+
+        assertEquals("a7", service.reserveRefundAddressBlocking("r1")?.address)
+        service.releaseRefundAddress("a6", "old-order")
+        assertEquals("a6", service.reserveRefundAddressBlocking("r2")?.address)
+    }
+
+    @Test
     fun refundAddress_whoseOrderCannotBeSaved_isReported() = runTest {
         val source = FakeSource().apply { setPaidAddresses(5) }
         var writable = true

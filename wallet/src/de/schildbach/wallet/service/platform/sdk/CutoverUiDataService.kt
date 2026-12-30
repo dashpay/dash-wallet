@@ -4625,9 +4625,11 @@ class CutoverUiDataService internal constructor(
     /**
      * [orderId] may still be refunded to [address]: reserve it for that order, next to any other order's
      * claim. This rebuilds what a reinstall or a wallet reset lost, once the order is looked up again. An
-     * address that is not an unused one of this wallet is ignored. Blocking (database and disk).
+     * address known not to be an unused one of this wallet is ignored. Blocking (database and disk).
      */
     fun holdRefundAddress(address: String, orderId: String) {
+        // orders are looked up at startup, maybe before the engine has its wallet: wait for it, as reads do
+        beginReceiveReadAwaitingBinding() ?: return
         var changed = false
         updateRefundReservations { reservations, walletIdHex ->
             val own = reservations.find { it.address == address && it.orderId == orderId }
@@ -4636,9 +4638,11 @@ class CutoverUiDataService internal constructor(
                 own != null && !own.released -> reservations
                 own != null -> reservations.map { if (it === own) it.copy(released = false) else it }
                 else -> {
-                    val pool = source.externalReceivePoolOrNull(walletIdHex).orEmpty()
-                    if (pool.any { it.address == address && !it.isUsed }) {
-                        RefundAddressPolicy.reserve(RefundReservation(address, orderId = orderId), pool, reservations)
+                    val pool = source.externalReceivePoolOrNull(walletIdHex)
+                    // unreadable: reserved unchecked, as a claim on a used or foreign address changes nothing
+                    if (pool == null || pool.any { it.address == address && !it.isUsed }) {
+                        val claim = RefundReservation(address, orderId = orderId)
+                        RefundAddressPolicy.reserve(claim, pool.orEmpty(), reservations)
                     } else {
                         reservations
                     }
