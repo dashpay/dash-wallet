@@ -1280,8 +1280,8 @@ internal fun planShieldedHistoryRows(
  *   unlock Core fee, when its protocol version took one, is inside its gross.
  * @param timestampMs the record time, or `<= 0` when unknown (shown as such).
  * @param statusRes "Pending" / "Failed" / "Unknown" / "Confirmed".
- * @param routeRes the kind's route ("Platform → Shielded", …), or null when the
- *   route is the destination ([platformActivityTypeText]).
+ * @param routeRes the kind's route ("Platform → Shielded", …), or null when it has none and
+ *   the Type text is chosen from the rest of the detail ([platformActivityTypeText]).
  * @param fromBalanceRes / [toBalanceRes] balance names for the From / To rows;
  *   null where the kind names none.
  * @param toAddress the counterparty's full address, or a funded foreign identity's
@@ -1335,12 +1335,21 @@ fun PlatformActivityDetail.datedBy(rowTime: Long?): PlatformActivityDetail =
 
 /**
  * The sheet's "Type" text: the memo when there is one, else the route, else the
- * shortened destination, else the shielded balance's name — the Home row's route pill, except that an
- * Identity Shielded receipt's memo shows only here (its To row names the balance). Pure.
+ * shortened destination, else the shielded balance's name. This is the Home row's route pill,
+ * except that:
+ * - an Identity Shielded receipt's memo shows only here (its To row names the balance);
+ * - a payment with a recorded recipient ([PlatformActivityDetail.toRecipient]) reads "Shielded",
+ *   the kind of payment, where the pill shows the shortened address: the sheet has the full
+ *   address in its own row. It never names the balance that paid, which a Sent does not record
+ *   ([SENT_TO_SHIELDED_ADDRESS]);
+ * - a Sent of Identity Shielded with neither a recipient nor an address reads "Shielded" here,
+ *   as its detail has no [PlatformActivityDetail.fromBalanceRes], and "Identity Shielded" there.
+ * Pure.
  */
 fun platformActivityTypeText(detail: PlatformActivityDetail, resolveString: (Int) -> String): String =
     detail.memo?.takeIf { it.isNotBlank() }
         ?: detail.routeRes?.let(resolveString)
+        ?: detail.toRecipient?.let { resolveString(R.string.transaction_route_shielded) }
         ?: detail.toAddress?.let(::shortenForRow)
         ?: resolveString(shieldedRouteRes(detail.fromBalanceRes == R.string.username_pay_source_identity_shielded))
 

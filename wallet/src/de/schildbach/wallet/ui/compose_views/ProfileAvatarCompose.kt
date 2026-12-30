@@ -16,6 +16,7 @@
  */
 package de.schildbach.wallet.ui.compose_views
 
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.compose.foundation.background
@@ -52,12 +53,16 @@ import androidx.core.net.toUri
  * placeholder matching [org.dash.wallet.common.ui.avatar.UserAvatarPlaceholderDrawable].
  *
  * Caller controls the size via [modifier] (e.g. `Modifier.size(128.dp)`).
+ *
+ * @param avatarHash the profile's hash of the picture. When given, a picture replaced at the same
+ *   URL is loaded again ([avatarImageRequest]); without it the URL alone decides.
  */
 @Composable
 fun ProfileAvatar(
     avatarUrl: String?,
     username: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    avatarHash: ByteArray? = null
 ) {
     val url = avatarUrl?.takeIf { it.isNotEmpty() }
     // Avoid leaking user identifiers / profile-picture URLs to logcat in production builds.
@@ -80,13 +85,12 @@ fun ProfileAvatar(
                 }
             }
 
-            val request = remember(baseUrl, transformations) {
+            // By content: every read of a profile makes a new array.
+            val hashKey = avatarHashKey(avatarHash)
+            val request = remember(baseUrl, transformations, hashKey) {
                 // No explicit .size(): AsyncImage infers the target from the composable's bounds,
                 // so Coil downsamples during decode instead of loading the full-resolution image.
-                val builder = ImageRequest.Builder(context)
-                    .data(baseUrl)
-                    .transformations(transformations)
-                    .crossfade(true)
+                val builder = avatarImageRequest(context, baseUrl, transformations, hashKey)
                 if (BuildConfig.DEBUG) {
                     builder.listener(
                         onStart = { Log.d(LOG_TAG, "load start: $baseUrl") },
@@ -108,6 +112,36 @@ fun ProfileAvatar(
         }
     }
 }
+
+/** The content of an avatar hash as a key, or null when there is none. */
+internal fun avatarHashKey(avatarHash: ByteArray?): String? =
+    avatarHash?.takeIf { it.isNotEmpty() }?.joinToString("") { "%02x".format(it) }
+
+/**
+ * The request for the picture at [baseUrl]. With a [hashKey] ([avatarHashKey]) the hash is part of
+ * both of Coil's cache keys, next to the URL, so another picture at the same URL is fetched.
+ *
+ * The memory key gets it as a parameter, not through `memoryCacheKey`: Coil uses an explicit key as
+ * it is, without the [transformations] and the size, so two zooms of one picture would share it.
+ */
+internal fun avatarImageRequest(
+    context: Context,
+    baseUrl: Uri,
+    transformations: List<Transformation>,
+    hashKey: String?
+): ImageRequest.Builder = ImageRequest.Builder(context)
+    .data(baseUrl)
+    .transformations(transformations)
+    .crossfade(true)
+    .apply {
+        if (hashKey != null) {
+            setParameter(AVATAR_HASH_PARAMETER, hashKey)
+            // A space cannot be in a URL: never the key of a request without a hash.
+            diskCacheKey("$baseUrl $hashKey")
+        }
+    }
+
+private const val AVATAR_HASH_PARAMETER = "avatarHash"
 
 private const val LOG_TAG = "ProfileAvatar"
 

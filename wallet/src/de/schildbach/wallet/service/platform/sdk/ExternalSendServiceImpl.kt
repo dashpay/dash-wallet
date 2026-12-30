@@ -33,6 +33,7 @@ import de.schildbach.wallet.ui.shielded.shieldedMaxFeeAdjustment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -559,6 +560,21 @@ internal fun sendableShieldedBalance(balance: Dash, status: ShieldedSyncStatus, 
 /** Whether a shielded balance may be offered as spendable: see [sendableShieldedBalance]. */
 internal fun shieldedBalanceSettled(status: ShieldedSyncStatus, reconciling: Boolean): Boolean =
     status == ShieldedSyncStatus.READY && !reconciling
+
+/** [shieldedBalanceSettled], now and at each change. */
+internal fun ShieldedBalanceService.observeShieldedBalanceSettled(): Flow<Boolean> =
+    combine(shieldedSyncStatus, shieldedSpendReconciling, ::shieldedBalanceSettled).distinctUntilChanged()
+
+/**
+ * [ShieldedBalanceService.observeIdentityShieldedBalance], only while [shieldedBalanceSettled] and
+ * unknown otherwise. Observed anew each time the balance settles: the service keeps its last value
+ * while a read is busy, so an amount read before a spend would otherwise pass for the one after it.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun ShieldedBalanceService.observeSettledIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
+    observeShieldedBalanceSettled().flatMapLatest { settled ->
+        if (settled) observeIdentityShieldedBalance() else flowOf(IdentityShieldedBalance.Unknown)
+    }
 
 /**
  * Whether an External Send outcome may have changed one of THIS wallet's Platform-address

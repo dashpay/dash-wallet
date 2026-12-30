@@ -95,6 +95,38 @@ class ShieldedHistoryNamesAndDatesTest {
     }
 
     @Test
+    fun aNamedPaymentsType_isShielded_whateverPaidIt_andNotTheAddress() {
+        val address = "tdash1zexample0orchard0address0of0alice0abcd"
+        listOf(0, ShieldedBalanceServiceImpl.SHIELDED_IDENTITY_ACCOUNT_BASE).forEach { account ->
+            val entry = sent("01".repeat(32)).copy(accountIndex = account)
+            fun detail(entry: ShieldedActivityEntry, recipient: ShieldedTipRecipient?) = checkNotNull(
+                platformActivityDetailOf(entry, CounterpartyOwnership.UNKNOWN, address, tipRecipient = recipient)
+            )
+
+            val named = detail(entry, alice)
+            assertEquals("res:${R.string.transaction_route_shielded}", platformActivityTypeText(named, resolve))
+            assertNull("a Sent does not record what paid it", named.fromBalanceRes)
+            assertEquals("the full address keeps its own row", address, named.toAddress)
+            // Without a record, the shortened address as before; a memo wins in both.
+            assertEquals(shortenForRow(address), platformActivityTypeText(detail(entry, null), resolve))
+            val withMemo = entry.copy(memo = "rent")
+            assertEquals("rent", platformActivityTypeText(detail(withMemo, alice), resolve))
+            assertEquals("rent", platformActivityTypeText(detail(withMemo, null), resolve))
+            // The Home row's pill is unchanged.
+            val row = row(
+                planShieldedHistoryRowOrSkip(
+                    entry,
+                    CounterpartyOwnership.UNKNOWN,
+                    resolve,
+                    destinationAddress = address,
+                    tipRecipient = alice
+                )
+            )
+            assertEquals(shortenForRow(address), row.routeLabel)
+        }
+    }
+
+    @Test
     fun aRecipientWithoutADisplayName_isNamedByUsername() {
         val entry = sent("01".repeat(32))
         val recipient = alice.copy(displayName = null)

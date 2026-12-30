@@ -25,14 +25,10 @@ import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -208,21 +204,8 @@ internal class DashSdkInternalTransferSource(
     override suspend fun shieldFromIdentity(identityId: ByteArray, amount: Dash, walletIdHex: String) =
         shieldedBalanceService.shieldFromIdentity(identityId, amount, walletIdHex)
 
-    // Observed anew each time the balance settles: the account is read again after a spend, so
-    // the amount read before it is never offered.
-    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeIdentityShieldedBalance(): Flow<IdentityShieldedBalance> =
-        combine(
-            shieldedBalanceService.shieldedSyncStatus,
-            shieldedBalanceService.shieldedSpendReconciling,
-            ::shieldedBalanceSettled
-        ).distinctUntilChanged().flatMapLatest { settled ->
-            if (settled) {
-                shieldedBalanceService.observeIdentityShieldedBalance()
-            } else {
-                flowOf(IdentityShieldedBalance.Unknown)
-            }
-        }
+        shieldedBalanceService.observeSettledIdentityShieldedBalance()
 
     override suspend fun transferBetweenOwnShieldedAccounts(from: ShieldedPaySource, plan: ShieldedSpendPlan.Planned) =
         shieldedBalanceService.transferBetweenOwnShieldedAccounts(from, plan)

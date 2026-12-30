@@ -26,6 +26,7 @@ import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.ResolvedUsername
 import de.schildbach.wallet.service.platform.sdk.SdkProfileMapping
 import de.schildbach.wallet.ui.payments.send.localContactOf
+import de.schildbach.wallet_test.R
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -272,5 +273,50 @@ class ContactPayChoiceTest {
             )
         }.exceptionOrNull()
         assertTrue(thrown is IllegalStateException)
+    }
+
+    /** Each text that names the recipient: the contact wording, and the one for anyone else. */
+    private val wordings = listOf(
+        Triple(
+            ShieldedAvailability.Available(review(unresolved = false), contactId),
+            R.string.contact_pay_choice_shielded_available,
+            R.string.contact_pay_choice_username_shielded_available
+        ),
+        Triple(
+            notPublished,
+            R.string.contact_pay_choice_not_published,
+            R.string.contact_pay_choice_username_not_published
+        ),
+        Triple(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.EARLIER_PAYMENT_PENDING),
+            R.string.contact_pay_choice_payment_pending,
+            R.string.contact_pay_choice_username_payment_pending
+        ),
+        Triple(
+            ShieldedAvailability.Unavailable(ShieldedUnavailableReason.USERNAME_UNKNOWN),
+            R.string.contact_pay_choice_username_unknown,
+            R.string.contact_pay_choice_username_not_known
+        )
+    )
+
+    @Test
+    fun theShieldedText_saysContactOnlyForAContact_andUsernameForAnyoneElseOrWhileUnknown() {
+        wordings.forEach { (shielded, contact, username) ->
+            assertEquals(contact, shieldedStatusRes(shielded, CoreAvailability.Available))
+            listOf(CoreAvailability.NotOffered, CoreAvailability.Checking, CoreAvailability.CouldNotCheck).forEach {
+                assertEquals("$it", username, shieldedStatusRes(shielded, it))
+            }
+        }
+    }
+
+    @Test
+    fun theShieldedRow_isStillChecking_untilTheContactReadAnswers() {
+        wordings.forEach { (shielded, _, _) ->
+            val state = ContactPayChoiceUIState(contactId, "bob", CoreAvailability.Checking, shielded)
+            assertEquals(ShieldedAvailability.Checking, shownShielded(state))
+            listOf(CoreAvailability.Available, CoreAvailability.NotOffered, CoreAvailability.CouldNotCheck).forEach {
+                assertEquals("$it", shielded, shownShielded(state.copy(core = it)))
+            }
+        }
     }
 }

@@ -41,13 +41,16 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendService
 import de.schildbach.wallet.service.platform.sdk.OwnProfileRead
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.safeErrorSummary
+import de.schildbach.wallet.ui.compose_views.avatarHashKey
 import de.schildbach.wallet.ui.dashpay.PlatformRepo
 import de.schildbach.wallet.ui.payments.contact.ContactPayChoiceGate
 import de.schildbach.wallet.ui.payments.contact.shieldedPrecheck
 import de.schildbach.wallet.ui.dashpay.work.SendContactRequestOperation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -91,8 +94,25 @@ data class DashPayUserBottomSheetUIState(
      */
     val shieldedAddressRead: ShieldedAddressRead = ShieldedAddressRead.NOT_READ,
     /** Whether this wallet has an identity; a payer without one cannot send a contact request. */
-    val hasIdentity: Boolean = true
-)
+    val hasIdentity: Boolean = true,
+    /**
+     * MO-1244: this user's profile as read from Platform while the sheet is open, or null when
+     * the read has not answered, failed, or found no profile. Already applied to [userData] and
+     * [notifications] ([withPlatformProfile]); kept in this state so that every later refresh of
+     * [userData] applies it again in the same atomic update. Display only, never stored.
+     */
+    val platformProfile: DashPayProfile? = null,
+    /**
+     * The content of the avatar hash in [userData], set with it ([withUserData]).
+     * [DashPayProfile.equals] ignores the hash, so without this a picture replaced at the same URL
+     * would make an equal state, which the flow and Compose drop.
+     */
+    val avatarHashKey: String? = null
+) {
+    /** This state showing [userData]; the only way to change it, so [avatarHashKey] follows. */
+    fun withUserData(userData: UsernameSearchResult?): DashPayUserBottomSheetUIState =
+        copy(userData = userData, avatarHashKey = avatarHashKey(userData?.dashPayProfile?.avatarHash))
+}
 
 /** What the profile sheet's read of a user's profile found about a shielded address (MO-1245). */
 enum class ShieldedAddressRead {
@@ -165,6 +185,9 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
     @Volatile
     private var pinnedUserId: String? = null
 
+    /** The Platform read of the profile made when the sheet opened ([readPlatformProfile]). */
+    private var openingProfileRead: Deferred<OwnProfileRead?>? = null
+
     private val _uiState = MutableStateFlow(DashPayUserBottomSheetUIState())
     val uiState: StateFlow<DashPayUserBottomSheetUIState> = _uiState.asStateFlow()
 
@@ -182,8 +205,11 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             .catch { ex -> log.error("error observing blockchain state", ex) }
             .launchIn(viewModelScope)
 
-        combine(rawNotifications, _uiState.map { it.filter }.distinctUntilChanged()) { raw, filter ->
-            applyFilter(raw, filter)
+        combine(
+            rawNotifications,
+            _uiState.map { it.filter to it.platformProfile }.distinctUntilChanged()
+        ) { raw, (filter, platformProfile) ->
+            applyFilter(raw, filter).map { it.withPlatformProfile(platformProfile) }
         }
             .onEach { filtered -> _uiState.update { it.copy(notifications = filtered) } }
             .launchIn(viewModelScope)
@@ -255,9 +281,11 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
         initialized = true
         pinnedUserId = userData.dashPayProfile.userId
 
-        _uiState.update { it.copy(userData = userData) }
+        _uiState.update { it.withUserData(userData) }
         observeContactNotifications(userData.dashPayProfile)
         observeHasIdentity()
+        // Started before the pay read, which joins it.
+        openingProfileRead = viewModelScope.async { readPlatformProfile(userData.dashPayProfile.userId) }
         viewModelScope.launch { readShieldedPay(userData.dashPayProfile.userId) }
 
         viewModelScope.launch {
@@ -268,7 +296,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 try {
                     platformRepo.getLocalUserDataByUsername(username)?.let { fresh ->
                         log.info("obtained local user data")
-                        _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
+                        _uiState.update { state -> refreshPinned(state, fresh) }
                     }
                 } catch (ex: Exception) {
                     // The sheet names whom a private payment paid: class names only, a message may
@@ -279,7 +307,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
 
             try {
                 identityRepository.getUser(username).firstOrNull()?.let { fresh ->
-                    _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, fresh)) }
+                    _uiState.update { state -> refreshPinned(state, fresh) }
                 }
             } catch (ex: Exception) {
                 log.error("Failed to load Profile ({})", safeErrorSummary(ex))
@@ -288,6 +316,44 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             if (SendContactRequestOperation.hasActiveOperation(context, userData.dashPayProfile.userId)) {
                 initContactRequestStatusObservation(userData.dashPayProfile.userId)
             }
+        }
+    }
+
+    /**
+     * The profile of [userId] as Platform has it now, read through the SDK alone (bounded), and
+     * shown ([showPlatformProfile]). Throws on every failure, which leaves the header to the
+     * other sources.
+     */
+    private suspend fun readPlatformProfile(userId: String): OwnProfileRead? {
+        val read = try {
+            withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("profile read from Platform failed: {}", e.javaClass.simpleName)
+            throw e
+        } catch (e: LinkageError) {
+            log.warn("profile read from Platform: SDK native library unavailable")
+            throw e
+        }
+        if (read != null) showPlatformProfile(read)
+        return read
+    }
+
+    /**
+     * Shows [read] in the header (MO-1244): its display name, public message and avatar, cleared
+     * ones included, win over every other source for as long as the sheet is open
+     * ([withPlatformProfile]). A profile that cannot be decoded is ignored, as a failed read.
+     */
+    private fun showPlatformProfile(read: OwnProfileRead) {
+        val profile = try {
+            DashPayProfile.fromDocument(read.document, username = "")
+        } catch (e: Exception) {
+            log.warn("the profile read from Platform cannot be decoded: {}", e.javaClass.simpleName)
+            return
+        }
+        _uiState.update { state ->
+            state.copy(platformProfile = profile).withUserData(state.userData?.withPlatformProfile(profile))
         }
     }
 
@@ -317,8 +383,15 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
             .launchIn(viewModelScope)
     }
 
-    private suspend fun readShieldedAddress(userId: String): ShieldedAddressRead =
-        shieldedAddressReadOf { withContext(Dispatchers.IO) { sdkProfileQueries.currentProfile(userId) } }
+    /**
+     * Joins the read made when the sheet opened while it is still running. Once that one has
+     * ended (pay choices turned on later), the profile is read again: an old answer or failure
+     * must not decide Pay.
+     */
+    private suspend fun readShieldedAddress(userId: String): ShieldedAddressRead = shieldedAddressReadOf {
+        val running = openingProfileRead?.takeIf { it.isActive }
+        if (running != null) running.await() else readPlatformProfile(userId)
+    }
 
     fun sendContactRequest() {
         val userData = _uiState.value.userData ?: throw IllegalStateException("No user data")
@@ -418,10 +491,16 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
      * Platform sometimes returns a partial DashPayProfile (e.g. with an empty avatarUrl) even
      * though the local DB and contact-request flow have richer data. Wholesale replacing
      * `_uiState.userData` with such a partial profile makes the header avatar revert to the
-     * placeholder mid-session. Preserve non-empty fields from the current profile.
+     * placeholder mid-session. Preserve non-empty fields from the current profile. The profile
+     * read from Platform, once there is one, wins over both ([withPlatformProfile]).
      */
-    private fun refreshPinned(current: UsernameSearchResult?, fresh: UsernameSearchResult): UsernameSearchResult? =
-        pinnedRefresh(pinnedUserId, current, fresh, ::mergePreservingProfileFields)
+    private fun refreshPinned(
+        state: DashPayUserBottomSheetUIState,
+        fresh: UsernameSearchResult
+    ): DashPayUserBottomSheetUIState = state.withUserData(
+        pinnedRefresh(pinnedUserId, state.userData, fresh, ::mergePreservingProfileFields)
+            ?.withPlatformProfile(state.platformProfile)
+    )
 
     private fun mergePreservingProfileFields(
         current: UsernameSearchResult?,
@@ -460,7 +539,7 @@ class DashPayUserBottomSheetViewModel @Inject constructor(
                 // header avatar that initUserData already resolved — same guarantee as the
                 // platform/identity refreshes above.
                 if (current == null || it.type != current.type || it.dashPayProfile != current.dashPayProfile) {
-                    _uiState.update { state -> state.copy(userData = refreshPinned(state.userData, it)) }
+                    _uiState.update { state -> refreshPinned(state, it) }
                 }
 
                 if (it.type == UsernameSearchResult.Type.REQUEST_RECEIVED) {
@@ -560,6 +639,34 @@ internal fun pinnedRefresh(
     merge: (UsernameSearchResult?, UsernameSearchResult) -> UsernameSearchResult
 ): UsernameSearchResult? =
     if (pinnedUserId != null && fresh.dashPayProfile.userId != pinnedUserId) current else merge(current, fresh)
+
+/**
+ * This user with the display name, public message and avatar of [platformProfile], the profile
+ * read from Platform (MO-1244): a field it does not have is shown as cleared. Everything else
+ * stays. Unchanged when there is no such profile, or it is another identity's.
+ */
+internal fun UsernameSearchResult.withPlatformProfile(platformProfile: DashPayProfile?): UsernameSearchResult =
+    if (platformProfile == null || platformProfile.userId != dashPayProfile.userId) {
+        this
+    } else {
+        copy(
+            dashPayProfile = dashPayProfile.copy(
+                displayName = platformProfile.displayName,
+                publicMessage = platformProfile.publicMessage,
+                avatarUrl = platformProfile.avatarUrl,
+                avatarHash = platformProfile.avatarHash,
+                avatarFingerprint = platformProfile.avatarFingerprint
+            )
+        )
+    }
+
+/** A contact row of the activity list names the user as the header does ([withPlatformProfile]). */
+private fun NotificationItem.withPlatformProfile(platformProfile: DashPayProfile?): NotificationItem =
+    if (platformProfile != null && this is NotificationItemContact) {
+        NotificationItemContact(usernameSearchResult.withPlatformProfile(platformProfile), isInvitationOfEstablished)
+    } else {
+        this
+    }
 
 /**
  * Whether the profile sheet offers a contact request, from [hasIdentity] (null = the identity
