@@ -4746,7 +4746,6 @@ class CutoverUiDataServiceTest {
         service.holdRefundAddress("a6", "old-order")
         service.holdRefundAddress("a5", "older-order") // the address the Receive screen shows
         service.holdRefundAddress("a2", "paid") // used already
-        service.holdRefundAddress("elsewhere", "not ours")
 
         assertEquals(listOf("a6", "a5"), store.load("cd".repeat(32)).map { it.address })
         assertEquals("shown at once, without another read", "a7", service.sdkReceiveAddressOrNull())
@@ -4795,7 +4794,7 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
-    fun refundAddress_ofARestoredOrder_isReservedWhileTheStoredAddressesCannotBeRead() = runTest {
+    fun refundAddress_ofARestoredOrder_isReservedWhileTheStoredAddressesAreMissing() = runTest {
         val source = FakeSource().apply { setPaidAddresses(5) }
         val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
         service.start()
@@ -4803,10 +4802,13 @@ class CutoverUiDataServiceTest {
         val pool = source.receivePool
         source.receivePool = null
         service.holdRefundAddress("a6", "old-order")
+        // readable, but the SDK has not stored its addresses yet
+        source.receivePool = emptyList()
+        service.holdRefundAddress("a7", "older-order")
         service.holdRefundAddress("elsewhere", "not ours")
         source.receivePool = pool
 
-        assertEquals("a7", service.reserveRefundAddressBlocking("r1")?.address)
+        assertEquals("a8", service.reserveRefundAddressBlocking("r1")?.address)
         service.releaseRefundAddress("a6", "old-order")
         assertEquals("a6", service.reserveRefundAddressBlocking("r2")?.address)
     }
