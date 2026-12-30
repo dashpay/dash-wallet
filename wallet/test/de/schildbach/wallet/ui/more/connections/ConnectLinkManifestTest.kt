@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -76,23 +77,55 @@ class ConnectLinkManifestTest {
         }
     }
 
-    @Test fun `dashpay connect resolves to MainActivity while dashpay invite stays with the invite handler`() {
+    @Test fun `dashpay connect and sign resolve to MainActivity while dashpay invite stays with the invite handler`() {
         val context = RuntimeEnvironment.getApplication()
         fun matches(link: String) = context.packageManager.queryIntentActivities(
             Intent(Intent.ACTION_VIEW, Uri.parse(link)).addCategory(Intent.CATEGORY_BROWSABLE)
                 .setPackage(context.packageName), PackageManager.MATCH_DEFAULT_ONLY
         ).filter { it.activityInfo.exported }.map { it.activityInfo.name }
 
-        listOf("dashpay://connect?v=2&n=d&r=AAAA", "dashpay://connect/?v=2&n=d&r=AAAA").forEach { link ->
+        listOf(
+            "dashpay://connect?v=2&n=d&r=AAAA",
+            "dashpay://connect/?v=2&n=d&r=AAAA",
+            "dashpay://sign?v=2&n=d&exp=1&st=AAAA",
+            "dashpay://sign/?v=2&n=d&exp=1&st=AAAA"
+        ).forEach { link ->
             assertTrue(link, matches(link).contains("de.schildbach.wallet.ui.main.MainActivity"))
             assertFalse(link, matches(link).contains("de.schildbach.wallet.ui.InviteHandlerActivity"))
         }
-        val invite = matches("dashpay://invite?du=alice&assetlocktx=a0&pk=b&islock=c")
-        assertTrue(invite.contains("de.schildbach.wallet.ui.InviteHandlerActivity"))
-        assertFalse(invite.contains("de.schildbach.wallet.ui.main.MainActivity"))
+        // Also for a link of a later version, which the wallet answers with "update the app".
+        listOf("dashpay://vote?v=3", "dashpay:vote", "DASHPAY://SIGN?v=2").forEach { link ->
+            assertTrue(link, matches(link).contains("de.schildbach.wallet.ui.main.MainActivity"))
+        }
+        val invite = Intent(Intent.ACTION_VIEW, Uri.parse("dashpay://invite?du=alice&assetlocktx=a0&pk=b&islock=c"))
+            .addCategory(Intent.CATEGORY_BROWSABLE).setPackage(context.packageName)
+        val handlers = context.packageManager.queryIntentActivities(invite, PackageManager.MATCH_DEFAULT_ONLY)
+            .filter { it.activityInfo.exported }
+        // Android opens the one with the highest priority without asking.
+        val best = handlers.maxOf { it.priority }
+        assertEquals(
+            listOf("de.schildbach.wallet.ui.InviteHandlerActivity"),
+            handlers.filter { it.priority == best }.map { it.activityInfo.name }.distinct()
+        )
         // the dash-key/dash-st filter must keep matching host-less opaque URIs
         assertTrue(matches("dash-key:abc?n=d&v=2").contains("de.schildbach.wallet.ui.main.MainActivity"))
         assertTrue(matches("dash-st:abc?n=d&v=1").contains("de.schildbach.wallet.ui.main.MainActivity"))
+    }
+
+    @Test fun `every dashpay link is an invite, a DashConnect link or one for a newer wallet`() {
+        val main = de.schildbach.wallet.ui.main.MainActivity
+        fun link(value: String) = main.dashConnectLink(Uri.parse(value))
+        assertEquals("dashpay://sign?v=2", link("dashpay://sign?v=2"))
+        assertEquals("dash-key:abc", link("dash-key:abc"))
+        listOf("dashpay:vote", "DASHPAY:vote?v=3").forEach {
+            assertTrue(it, DashConnectUri.needsNewerWallet(link(it)!!))
+        }
+        listOf("dashpay://invite?du=a", "DASHPAY://Invite?du=a").forEach {
+            assertTrue(it, main.isInviteLink(Uri.parse(it)))
+            assertNull(it, link(it))
+        }
+        assertNull(link("dash:yAddress"))
+        assertNull(main.dashConnectLink(null))
     }
 
     @Test fun `Android resolves both opaque QR link schemes to exported MainActivity`() {

@@ -142,7 +142,8 @@ class PlatformUsernameReconcileTest {
         contactRequestNotificationService = mockk(relaxed = true),
         dashPaySyncStatus = de.schildbach.wallet.service.DashPaySyncStatus(),
         shieldedHistoryRowSync = dagger.Lazy { mockk<de.schildbach.wallet.service.platform.sdk.ShieldedHistoryRowSync>(relaxed = true) },
-        transparentUsernameCreation = javax.inject.Provider { transparentUsernameCreation }
+        transparentUsernameCreation = javax.inject.Provider { transparentUsernameCreation },
+        missingKeys = dagger.Lazy { mockk(relaxed = true) }
     )
 
     @Test

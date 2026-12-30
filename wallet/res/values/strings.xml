@@ -189,6 +189,13 @@
     <string name="transaction_route_shielded_to_transparent">Shielded → Transparent</string>
     <string name="transaction_route_transparent_to_shielded">Transparent → Shielded</string>
     <string name="transaction_route_identity_to_shielded">Identity → Shielded</string>
+    <string name="transaction_route_shielded_to_identity">Shielded → Identity</string>
+    <string name="transaction_route_transparent_to_identity">Transparent → Identity</string>
+    <string name="transaction_route_platform_to_identity">Platform → Identity</string>
+    <string name="transaction_route_identity_to_transparent">Identity → Transparent</string>
+    <string name="transaction_route_identity_to_platform">Identity → Platform</string>
+    <string name="transaction_route_identity_to_identity">Identity → Identity</string>
+    <string name="transaction_row_sent_to">Sent to %1$s</string>
     <string name="transaction_details_shielded_spend_restore_note">Restored wallets can\'t always recover the operation type. This entry was reconstructed from on-chain note data.</string>
     <string name="transaction_details_copy_value">Copy %1$s</string>
     <string name="transaction_details_activity_unavailable">This activity could not be loaded</string>

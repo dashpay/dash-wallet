@@ -62,6 +62,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkIdentityVerifyQueries
 import de.schildbach.wallet.service.platform.sdk.SdkProfileQueries
 import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.SdkWalletBinder
+import de.schildbach.wallet.service.platform.sdk.cutoverCommittedOrThrow
 import de.schildbach.wallet.service.platform.work.RestoreIdentityOperation
 import de.schildbach.wallet.ui.dashpay.OnContactsUpdated
 import de.schildbach.wallet.ui.dashpay.OnPreBlockProgressListener
@@ -282,6 +283,8 @@ class PlatformSynchronizationService @Inject constructor(
     // A Provider: only the identity reconcile below reads it.
     private val transparentUsernameCreation:
         javax.inject.Provider<de.schildbach.wallet.service.platform.sdk.SdkTransparentUsernameCreation>,
+    // Lazy for the same reason as externalSendExecutor.
+    private val missingKeys: dagger.Lazy<de.schildbach.wallet.service.platform.sdk.MissingKeys>,
 ) : PlatformSyncService {
     companion object {
         private val log: Logger = LoggerFactory.getLogger(PlatformSynchronizationService::class.java)
@@ -1028,6 +1031,19 @@ class PlatformSynchronizationService @Inject constructor(
 
     var counterForReport = 0
 
+    /** After the cutover the SDK owns the identity's keys. An unreadable state adds none, on either path. */
+    private suspend fun addMissingKeys(encryptionKey: org.bouncycastle.crypto.params.KeyParameter?) {
+        val isCutOver = try {
+            dashPayConfig.cutoverCommittedOrThrow()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("cutover state unreadable; missing identity keys are looked for on the next sync", e)
+            return
+        }
+        if (isCutOver) missingKeys.get().requestAll() else identityRepository.upgradeIdentity(encryptionKey)
+    }
+
     /**
      * updateContactRequests will fetch new Contact Requests from the network
      * and verify that we have all requests and profiles in the local database
@@ -1342,7 +1358,7 @@ class PlatformSynchronizationService @Inject constructor(
 
                         awaitAll(
                             async {
-                                identityRepository.upgradeIdentity(myEncryptionKey)
+                                addMissingKeys(myEncryptionKey)
                             },
                             // fetch updated invitations
                             async {

@@ -870,8 +870,11 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         // While waiting for the wallet load: the screen created again handles it.
-        if (handlesNewIntents) launchWalletLoadWait.onNewIntent(this, intent)
+        if (handlesNewIntents) launchWalletLoadWait.onNewIntent(this, intent, ::onIntentReplacedWhileWaiting)
     }
+
+    /** [newer] arrived during the wait for the wallet load, before [replaced] was handled. */
+    protected open fun onIntentReplacedWhileWaiting(replaced: Intent, newer: Intent) = Unit
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         // While waiting for the wallet load: kept for the screen created again.

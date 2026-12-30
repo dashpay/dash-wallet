@@ -343,7 +343,7 @@ class AppDatabaseMigrations {
         /**
          * Schema 25 backfill on the L1 own-pool moves: an L1 row is `signless` only when the
          * SDK row planner authored it as this wallet's own Core → Shielded shield (SENT) or
-         * its own Shielded → Core unshield payout (RECEIVED) (`AssetLockKind.isPoolTransfer`;
+         * its own Shielded → Core unshield payout (RECEIVED) (`AssetLockKind.isOwnTransfer`;
          * no other L1 writer sets it). They become SHIELDED_SENT / SHIELDED_RECEIVED and lose
          * the plain bit, as `l1CategoryFlags` plans them now (dashwallet-ios: an own shield is
          * `.moved`, so not Sent; an own withdrawal receipt is not Received).

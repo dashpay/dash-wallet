@@ -194,8 +194,13 @@ class DashPayUserBottomSheet : ComposeBottomSheet() {
                 // txId resolves from the dashj tx when present and from the display-cache rowId
                 // otherwise, so an SDK-only payment row opens its details like any other.
                 if (item is NotificationItemPayment) {
-                    TransactionDetailsDialogFragment.newInstance(item.txId)
-                        .show(parentFragmentManager, null)
+                    val signedRow = item.signedRowId
+                    val details = if (signedRow != null) {
+                        TransactionDetailsDialogFragment.newInstance(activityRowId = signedRow)
+                    } else {
+                        TransactionDetailsDialogFragment.newInstance(item.txId)
+                    }
+                    details.show(parentFragmentManager, null)
                 }
             },
             onFilterSelected = viewModel::setFilter,

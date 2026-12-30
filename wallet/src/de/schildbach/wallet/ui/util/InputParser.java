@@ -469,7 +469,7 @@ public abstract class InputParser {
     protected abstract void error(Exception x, int messageResId, Object... messageArgs);
 
     protected void cannotClassify(final String input) {
-        log.info("cannot classify: '{}'", input);
+        log.info("cannot classify input of {} characters", input == null ? 0 : input.length());
 
         error(null, R.string.input_parser_cannot_classify, input);
     }

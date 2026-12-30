@@ -85,7 +85,10 @@ enum class AssetLockKind {
      * there, and unshielded a piece back to this wallet — the unconditional
      * kind-7 → self-move treatment relabelled a genuine external receive.
      */
-    UNSHIELD_EXTERNAL
+    UNSHIELD_EXTERNAL,
+
+    /** An AssetUnlock paying out a withdrawal from this wallet's own identity that a signed request made. */
+    IDENTITY_WITHDRAWAL
 }
 
 /**
@@ -295,20 +298,24 @@ class AssetLockKindResolver internal constructor(
         sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0)
     },
     /** The DIP-18 HRP of this network's shielded addresses, read lazily. */
-    private val shieldedDisplayHrp: () -> String = { shieldedHrp(toSdkNetwork(Constants.NETWORK_PARAMETERS)) }
+    private val shieldedDisplayHrp: () -> String = { shieldedHrp(toSdkNetwork(Constants.NETWORK_PARAMETERS)) },
+    /** Whether one of the outputs pays out what a signed request withdrew from the wallet's identity. May throw. */
+    private val paysIdentityWithdrawal: suspend (outputs: Collection<CoreOutput>) -> Boolean = { false }
 ) {
     @Inject
     constructor(
         blockchainIdentityConfig: BlockchainIdentityConfig,
         topUpsDao: TopUpsDao,
         invitationsDao: InvitationsDao,
-        sdkService: DashSdkService
+        sdkService: DashSdkService,
+        ownWithdrawals: OwnIdentityWithdrawals
     ) : this(
         blockchainIdentityConfig,
         topUpsDao,
         invitationsDao,
         sdkService,
-        defaultShieldedAddress = { walletId -> sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0) }
+        defaultShieldedAddress = { walletId -> sdkService.walletManagerOrNull()?.shieldedDefaultAddress(walletId, 0) },
+        paysIdentityWithdrawal = ownWithdrawals::isAnyPaidBy
     )
 
     /**
@@ -404,6 +411,8 @@ class AssetLockKindResolver internal constructor(
             if (txKind == ASSET_UNLOCK_TRANSACTION_KIND) {
                 return if (db != null && isOwnUnshield(db, hex)) {
                     AssetLockKind.UNSHIELD
+                } else if (db != null && isOwnIdentityWithdrawal(db, hex)) {
+                    AssetLockKind.IDENTITY_WITHDRAWAL
                 } else {
                     // No ownership evidence (including any read failure):
                     // fail toward the receive semantics — a self-move shown
@@ -676,28 +685,50 @@ class AssetLockKindResolver internal constructor(
         if (payoutCounterparties.isEmpty()) {
             false
         } else {
-            val wireTxid = hexToBytesOrNull(displayHex)?.reversedArray()
-            val payoutAddresses = ArrayList<String>(2)
-            if (wireTxid != null) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    db.openHelper.readableDatabase.query(
-                        androidx.sqlite.db.SimpleSQLiteQuery(
-                            "SELECT address FROM txos WHERE txid = ?",
-                            arrayOf(wireTxid)
-                        )
-                    ).use { cursor ->
-                        while (cursor.moveToNext()) {
-                            if (!cursor.isNull(0)) payoutAddresses.add(cursor.getString(0))
-                        }
-                    }
-                }
-            }
-            unshieldPayoutMatchesOwnActivity(payoutAddresses, payoutCounterparties)
+            unshieldPayoutMatchesOwnActivity(
+                creditedOutputs(db, displayHex).map { it.address },
+                payoutCounterparties
+            )
         }
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
         log.warn("own-unshield probe failed for {}; treating as external", displayHex, t)
+        false
+    }
+
+    /** What [displayHex] pays to the wallet's own addresses, from the `txos` mirror. */
+    private suspend fun creditedOutputs(
+        db: org.dashfoundation.dashsdk.persistence.DashDatabase,
+        displayHex: String
+    ): List<CoreOutput> {
+        val wireTxid = hexToBytesOrNull(displayHex)?.reversedArray() ?: return emptyList()
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            db.openHelper.readableDatabase.query(
+                androidx.sqlite.db.SimpleSQLiteQuery(
+                    "SELECT address, amount FROM txos WHERE txid = ?",
+                    arrayOf(wireTxid)
+                )
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        if (!cursor.isNull(0)) add(CoreOutput(cursor.getString(0), cursor.getLong(1)))
+                    }
+                }
+            }
+        }
+    }
+
+    /** Fails toward a payment received, as [isOwnUnshield] does. */
+    private suspend fun isOwnIdentityWithdrawal(
+        db: org.dashfoundation.dashsdk.persistence.DashDatabase,
+        displayHex: String
+    ): Boolean = try {
+        creditedOutputs(db, displayHex).let { it.isNotEmpty() && paysIdentityWithdrawal(it) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("own identity withdrawal probe failed ({}); treating as external", e.javaClass.simpleName)
         false
     }
 

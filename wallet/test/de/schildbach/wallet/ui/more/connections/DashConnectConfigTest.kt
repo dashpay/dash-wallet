@@ -67,6 +67,16 @@ class DashConnectConfigTest {
         assertTrue(config.getConnections().isEmpty())
     }
 
+    @Test fun `every key change of an identity is told apart from the last one`() = runBlocking {
+        val files = temporaryFolder.newFolder()
+        val config = config(files)
+        assertTrue(config.observeChangedIdentities().first().isEmpty())
+        config.recordKeyChange("a")
+        config.recordKeyChange("b")
+        config.recordKeyChange("a")
+        assertEquals(mapOf("a" to 2, "b" to 1), config.observeChangedIdentities().first())
+    }
+
     @Test fun `local legacy removal cannot erase a grant audit`() = runBlocking {
         val config = config(temporaryFolder.newFolder())
         config.upsertConnection(StoredConnection("app", "Old app", "", "approved", 1))

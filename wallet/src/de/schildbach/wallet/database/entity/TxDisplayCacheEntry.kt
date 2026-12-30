@@ -128,6 +128,12 @@ data class TxDisplayCacheEntry(
         const val SOURCE_L1 = 0
         const val SOURCE_SHIELDED = 1
 
+        /**
+         * Credits a signed app request moved ([de.schildbach.wallet.ui.more.connections.sign.SignHistory]),
+         * `rowId` = `signed:…`. Neither the L1 writers nor the shielded sync touch these rows.
+         */
+        const val SOURCE_SIGNED = 2
+
         // ── Icon type constants (stable across app versions) ────────────────────────
         const val ICON_RECEIVED  = 0
         const val ICON_SENT      = 1

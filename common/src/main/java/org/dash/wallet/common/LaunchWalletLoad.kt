@@ -222,9 +222,19 @@ class LaunchWalletLoadWait {
         activity.afterLaunchWalletLoad(status) { activity.recreate() }
     }
 
-    /** From the activity's onNewIntent: while waiting, it is the intent to handle afterwards. */
-    fun onNewIntent(activity: ComponentActivity, intent: Intent?) {
+    /**
+     * From the activity's onNewIntent: while waiting, it is the intent to handle afterwards.
+     * [onReplaced] gets the intent it replaces, when nothing has handled that one yet.
+     */
+    fun onNewIntent(
+        activity: ComponentActivity,
+        intent: Intent?,
+        onReplaced: (replaced: Intent, newer: Intent) -> Unit = { _, _ -> }
+    ) {
         if (waiting && intent != null) {
+            // A restored screen has handled the intent it was launched with.
+            val replaced = deliveredIntent ?: activity.intent.takeIf { heldState == null }
+            replaced?.let { onReplaced(it, intent) }
             activity.intent = intent
             deliveredIntent = intent
         }

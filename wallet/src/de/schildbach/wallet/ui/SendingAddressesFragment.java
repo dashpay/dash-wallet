@@ -38,6 +38,7 @@ import de.schildbach.wallet.Constants;
 import de.schildbach.wallet.WalletApplication;
 import de.schildbach.wallet.data.AddressBookProvider;
 import org.dash.wallet.common.data.PaymentIntent;
+import de.schildbach.wallet.ui.more.connections.WalletDashConnectLinks;
 import de.schildbach.wallet.ui.util.InputParser.StringInputParser;
 import de.schildbach.wallet.ui.send.SendCoinsActivity;
 import de.schildbach.wallet.util.BitmapFragment;
@@ -154,6 +155,9 @@ public final class SendingAddressesFragment extends FancyListFragment
     public void onActivityResult(final int requestCode, final int resultCode, final Intent intent) {
         if (requestCode == REQUEST_CODE_SCAN && resultCode == Activity.RESULT_OK) {
             final String input = intent.getStringExtra(ScanActivity.INTENT_EXTRA_RESULT);
+            if (input != null && new WalletDashConnectLinks().open(requireContext(), input)) {
+                return;
+            }
 
             new StringInputParser(input, false) {
                 @Override

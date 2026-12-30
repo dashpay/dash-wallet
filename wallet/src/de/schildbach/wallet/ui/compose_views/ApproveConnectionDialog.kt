@@ -74,14 +74,20 @@ import kotlinx.coroutines.launch
 import org.dash.wallet.common.ui.dialogs.AdaptiveDialog
 import de.schildbach.wallet.ui.more.connections.AppCapability
 import de.schildbach.wallet.ui.more.connections.AppCapabilityKind
+import de.schildbach.wallet.ui.more.connections.anotherRequestArrived
+import de.schildbach.wallet.ui.more.connections.ConnectAuthenticator
+import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
 import de.schildbach.wallet.ui.more.connections.ConnectionRequest
 import de.schildbach.wallet.ui.more.connections.ConnectionsViewModel
 import de.schildbach.wallet.ui.more.connections.formatDash
+import de.schildbach.wallet.ui.more.connections.sign.AnotherRequestNote
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.DialogComposeContainerBinding
 import java.math.BigInteger
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.Job
+import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.ui.components.DashButton
 import org.dash.wallet.common.ui.components.DashWalletTheme
 import org.dash.wallet.common.ui.components.LocalDashColors
@@ -100,6 +106,8 @@ import org.dash.wallet.common.ui.dialogs.OffsetDialogFragment
  * Figma Node ID: 40033:49941
  */
 class ApproveConnectionDialog : OffsetDialogFragment(R.layout.dialog_compose_container) {
+    private val authenticator by lazy { ConnectAuthenticator.forSheet(requireContext()) }
+    private var authentication: Job? = null
     override val backgroundStyle = R.style.SecondaryBackground
     override val forceExpand = true
     private val viewModel: ConnectionsViewModel by viewModels({ requireParentFragment() })
@@ -144,6 +152,18 @@ class ApproveConnectionDialog : OffsetDialogFragment(R.layout.dialog_compose_con
         if (!viewModel.isWalletUnlocked) {
             dialog?.hide()
             dismissAllowingStateLoss()
+        }
+    }
+
+    /** A connection counts as a payment below the biometric limit: its funding limit spends nothing yet. */
+    private fun approve() {
+        val request = viewModel.uiState.value.pendingRequest ?: return
+        // A dismissed biometric error never answers, so a new tap replaces the previous prompt.
+        authentication?.cancel()
+        authentication = viewLifecycleOwner.lifecycleScope.launch {
+            if (!authenticator.authenticate(requireActivity(), Dash.ZERO)) return@launch
+            // What was authenticated is what is approved: the terms can change behind the prompt.
+            if (viewModel.uiState.value.pendingRequest == request) viewModel.approvePendingRequest()
         }
     }
 
@@ -193,19 +213,17 @@ class ApproveConnectionDialog : OffsetDialogFragment(R.layout.dialog_compose_con
         }
 
         uiState.pendingRequest?.let { request ->
+            val anotherArrived = anotherRequestArrived()
             ApproveConnectionContent(
                 request = request,
                 modifier = modifier,
+                onAnotherRequestShown = if (anotherArrived) ConnectRequestGate::onRefusalShown else null,
                 isLoading = isLoading,
                 requiresRevocation = uiState.requiresRevocation,
                 errorMessage = (approveResult as? ConnectionsViewModel.ApproveResult.Error)?.let {
                     stringResource(R.string.dash_connect_error, it.message ?: "")
                 },
-                onApprove = {
-                    if (!isLoading) {
-                        viewModel.approvePendingRequest()
-                    }
-                },
+                onApprove = { if (!isLoading) approve() },
                 onDeny = {
                     if (!isLoading) {
                         viewModel.denyPendingRequest()
@@ -240,7 +258,9 @@ internal fun ApproveConnectionContent(
     onChangeFundingLimit: () -> Unit = {},
     onChangeExpiration: () -> Unit = {},
     onFundingLimitInfo: () -> Unit = {},
-    onSpendableBalanceInfo: () -> Unit = {}
+    onSpendableBalanceInfo: () -> Unit = {},
+    /** Not null while the sheet has to say that another request was not taken. */
+    onAnotherRequestShown: (() -> Unit)? = null
 ) {
     val colors = LocalDashColors.current
     // The name/url are resolved from Platform (or known branding) where possible; the raw
@@ -249,6 +269,9 @@ internal fun ApproveConnectionContent(
     val limitsEditable = !isLoading && !request.recovering
     // The top spacer stays outside the scroll so content never slides under the drag indicator.
     Column(modifier = modifier.fillMaxWidth().padding(top = 30.dp)) {
+        onAnotherRequestShown?.let {
+            AnotherRequestNote(it, Modifier.padding(horizontal = 40.dp).padding(top = 20.dp))
+        }
         Column(
             modifier = Modifier
                 .weight(1f, fill = false)

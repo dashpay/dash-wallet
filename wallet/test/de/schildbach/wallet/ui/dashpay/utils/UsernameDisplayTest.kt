@@ -158,4 +158,13 @@ class UsernameDisplayTest {
         assertEquals(null, ownedRecordPrimary(null, listOf("br1m0ztest3"), normalize))
         assertEquals(null, ownedRecordPrimary("brimoztest", emptyList(), normalize))
     }
+
+    @Test
+    fun `the registered label is the one Platform holds for a known name`() {
+        val registered = listOf("other", "Brimoztest3")
+        assertEquals("Brimoztest3", registeredLabel(listOf("br1m0ztest3"), registered, normalize))
+        // a contested name the identity does not hold yet: the next known one is shown
+        assertEquals("Brimoztest3", registeredLabel(listOf("brimoztest", "br1m0ztest3"), registered, normalize))
+        assertEquals(null, registeredLabel(listOf("brimoztest"), registered, normalize))
+    }
 }

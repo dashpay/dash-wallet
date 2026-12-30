@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.ui.main
 
+import de.schildbach.wallet.ui.more.connections.sign.isSignedRowId
 import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Rect
@@ -168,9 +169,9 @@ class WalletTransactionsFragment : Fragment(R.layout.wallet_transactions_fragmen
                 if (rowView is TransactionRowView) {
                     if (isProfileClick && rowView.contact != null) {
                         DashPayUserBottomSheet.newInstance(rowView.contact).show(requireActivity())
-                    } else if (isShieldedActivityRowId(rowView.id)) {
-                        // A shielded-pool activity row ("shielded:<account>:<entry>"): no
-                        // Core tx and never a txid — open the Platform activity detail
+                    } else if (isShieldedActivityRowId(rowView.id) || isSignedRowId(rowView.id)) {
+                        // A shielded-pool activity row ("shielded:<account>:<entry>") or a
+                        // signed request's: no Core tx and never a txid — open the Platform activity detail
                         // instead of the txid / group-loader paths below.
                         viewModel.logEvent(AnalyticsConstants.Home.TRANSACTION_DETAILS)
                         TransactionDetailsDialogFragment.newInstance(activityRowId = rowView.id)

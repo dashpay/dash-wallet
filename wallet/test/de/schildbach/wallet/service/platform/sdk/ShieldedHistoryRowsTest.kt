@@ -161,8 +161,9 @@ class ShieldedHistoryRowsTest {
                 +1, TxDisplayCacheEntry.FLAG_SHIELDED_RECEIVED, R.string.transaction_route_identity_to_shielded, true
             ),
             ShieldedActivityKindTag.IDENTITY_TOP_UP to Expect(
-                R.string.transaction_row_identity_top_up, TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT,
-                -1, TxDisplayCacheEntry.FLAG_SHIELDED_SENT, R.string.transaction_route_shielded, false
+                R.string.transaction_row_internal_transfer, TxDisplayCacheEntry.ICON_INTERNAL,
+                TxDisplayCacheEntry.BG_SENT, -1, TxDisplayCacheEntry.FLAG_SHIELDED_SENT,
+                R.string.transaction_route_shielded_to_identity, true
             )
         )
         for ((tag, e) in expected) {
@@ -503,7 +504,7 @@ class ShieldedHistoryRowsTest {
             Case(ShieldedActivityKindTag.WITHDRAWAL, CounterpartyOwnership.OWN_PAID_ON_CORE, null, null, ShieldedRowSkip.KIND_NOT_SHOWN),
             Case(ShieldedActivityKindTag.WITHDRAWAL, CounterpartyOwnership.EXTERNAL, sent, TxDisplayCacheEntry.ICON_SENT, null),
             Case(ShieldedActivityKindTag.WITHDRAWAL, CounterpartyOwnership.UNKNOWN, null, null, ShieldedRowSkip.OWNERSHIP_UNKNOWN),
-            Case(ShieldedActivityKindTag.IDENTITY_TOP_UP, CounterpartyOwnership.OWN, resolve(R.string.transaction_row_identity_top_up), TxDisplayCacheEntry.ICON_SENT, null),
+            Case(ShieldedActivityKindTag.IDENTITY_TOP_UP, CounterpartyOwnership.OWN, resolve(R.string.transaction_row_internal_transfer), TxDisplayCacheEntry.ICON_INTERNAL, null),
             Case(ShieldedActivityKindTag.IDENTITY_TOP_UP, CounterpartyOwnership.EXTERNAL, sent, TxDisplayCacheEntry.ICON_SENT, null),
             Case(ShieldedActivityKindTag.IDENTITY_TOP_UP, CounterpartyOwnership.UNKNOWN, sent, TxDisplayCacheEntry.ICON_SENT, null)
         )
@@ -523,9 +524,8 @@ class ShieldedHistoryRowsTest {
             assertEquals(label, TxDisplayCacheEntry.FLAG_SHIELDED_SENT, row.filterFlags)
             // −principal whoever the counterparty is (a withdrawal's recorded gross).
             assertEquals(label, -5_000L, row.valueSatoshis)
-            // Own unshield / withdrawal moves are signless; a top-up and every send are signed.
-            val ownMove = c.own == CounterpartyOwnership.OWN && c.tag != ShieldedActivityKindTag.IDENTITY_TOP_UP
-            assertEquals(label, ownMove, row.signless)
+            // Moves to an own balance are signless; every send is signed.
+            assertEquals(label, c.own == CounterpartyOwnership.OWN, row.signless)
             detail!!
             assertEquals(label, R.string.external_send_balance_name_shielded, detail.fromBalanceRes)
             val expectedTo = when {
@@ -1235,7 +1235,7 @@ class ShieldedHistoryRowsTest {
         }
         // An own top-up names balances, not a recipient.
         assertNull(detailOf(topUp, CounterpartyOwnership.OWN)!!.toAddress)
-        assertEquals(resolve(R.string.transaction_route_shielded), planRow(topUp, resolve)!!.routeLabel)
+        assertEquals(resolve(R.string.transaction_route_shielded_to_identity), planRow(topUp, resolve)!!.routeLabel)
     }
 
     /** An undated Sent (the restore's OVK-recovered foreign output) linking one note of cmx 32 × [idByte]. */

@@ -41,6 +41,7 @@ import de.schildbach.wallet.service.platform.sdk.ExternalSendResult
 import de.schildbach.wallet.ui.main.MainActivity
 import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.protocol.DashConnectUri
+import de.schildbach.wallet.ui.more.connections.sign.openSignRequest
 import de.schildbach.wallet.ui.transactions.TransactionResultActivity
 import de.schildbach.wallet_test.R
 import kotlinx.coroutines.flow.first
@@ -242,7 +243,9 @@ class ExternalSendFragment : Fragment() {
     private fun openConnections(link: String) {
         val navController = findNavController()
         if (navController.currentDestination?.getAction(R.id.externalSend_to_connections) != null) {
-            navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(link))
+            if (!navController.openSignRequest(link)) {
+                navController.navigate(ExternalSendFragmentDirections.externalSendToConnections(link))
+            }
         } else {
             // The quick send (QuickSendActivity) has no Connections screen: open it in
             // the main screen, whose lock screen asks for the PIN first.

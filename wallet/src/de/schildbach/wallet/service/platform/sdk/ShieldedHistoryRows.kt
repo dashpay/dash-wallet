@@ -623,11 +623,11 @@ private val unshieldToOwn = ShieldedKindSpec(
     destination = DestinationRole.OWN
 )
 
-/** An own identity top-up paid from the pool (no dashwallet-ios equivalent): a signed spend. */
+/** An own identity top-up paid from the pool: a move between the wallet's own balances. */
 private val topUpOwn = ShieldedKindSpec(
-    R.string.transaction_row_identity_top_up, R.string.transaction_row_identity_top_up,
-    TxDisplayCacheEntry.ICON_SENT, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = false,
-    routeRes = R.string.transaction_route_shielded,
+    R.string.transaction_row_internal_transfer, R.string.transaction_row_identity_top_up,
+    TxDisplayCacheEntry.ICON_INTERNAL, TxDisplayCacheEntry.BG_SENT, outgoing = true, signless = true,
+    routeRes = R.string.transaction_route_shielded_to_identity,
     fromBalanceRes = R.string.external_send_balance_name_shielded,
     toBalanceRes = R.string.external_send_balance_name_identity
 )

@@ -130,6 +130,14 @@ private fun ConnectionsScreenContent(
         TopIntro(
             heading = stringResource(R.string.dash_connect_connections_title)
         )
+        if (!uiState.featureUnavailable) {
+            Text(
+                stringResource(R.string.dash_connect_sign_help),
+                style = MyTheme.Typography.Footnote,
+                color = colors.textSecondary,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 10.dp)
+            )
+        }
 
         if (uiState.featureUnavailable) {
             ConnectionsUnavailableState(modifier = Modifier.weight(1f))

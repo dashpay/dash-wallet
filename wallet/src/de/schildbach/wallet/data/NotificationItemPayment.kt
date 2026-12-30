@@ -1,6 +1,7 @@
 package de.schildbach.wallet.data
 
 import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
+import de.schildbach.wallet.ui.more.connections.sign.isSignedRowId
 import org.bitcoinj.core.Sha256Hash
 import org.bitcoinj.core.Transaction
 
@@ -33,7 +34,10 @@ data class NotificationItemPayment(
     val txId: Sha256Hash
         get() = tx?.txId ?: Sha256Hash.wrap(correctedDisplay!!.rowId)
 
-    override fun getId() = txId.toString()
+    /** The row to open instead of a transaction: a payment a signed request made has no txid. */
+    val signedRowId: String? get() = correctedDisplay?.rowId?.takeIf { tx == null && isSignedRowId(it) }
+
+    override fun getId() = signedRowId ?: txId.toString()
 
     // Both sources are ALREADY epoch milliseconds — dashj's `updateTime.time` and the cache
     // entry's `time` — and every other NotificationItem returns millis too, so returning them

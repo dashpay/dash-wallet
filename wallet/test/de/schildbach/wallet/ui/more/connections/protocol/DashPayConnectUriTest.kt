@@ -219,11 +219,28 @@ class DashPayConnectUriTest {
                 assertTrue(value, DashConnectUri.isConnectUri(value))
                 assertFalse(value, DashConnectUri.isDashPayConnectUri(value))
                 rejects(value, DashConnectUri.NEEDS_NEWER_WALLET_ERROR)
+                assertTrue(value, DashConnectUri.needsNewerWallet(value))
                 val error = assertThrows(DashConnectUriException::class.java) { DashConnectUri.parseRequest(value) }
                 assertEquals(DashConnectUri.NEEDS_NEWER_WALLET_ERROR, error.message)
             }
         // an oversized sign link (valid at 28 KiB from the OS) is still reported as needing a newer wallet
         rejects("dashpay://sign?st=" + "A".repeat(20000), DashConnectUri.NEEDS_NEWER_WALLET_ERROR)
+    }
+
+    @Test fun `a link that is known, malformed or no dashpay link does not ask for a newer wallet`() {
+        listOf(
+            dipUri,
+            "dashpay://connect",
+            "dashpay://invite?du=alice",
+            "dashpay://",
+            "dashpay://pay@evil.test",
+            "dashpay://pay:80/x",
+            "dash:pay",
+            "https://example.org",
+            ""
+        ).forEach {
+            assertFalse(it, DashConnectUri.needsNewerWallet(it))
+        }
     }
 
     @Test fun `scheme fold is ASCII only`() {
