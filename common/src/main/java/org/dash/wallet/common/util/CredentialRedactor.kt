@@ -236,7 +236,10 @@ object CredentialRedactor {
         "\"(${alternation(SECRET_KEYS + REDEMPTION_KEYS + SWAP_KEYS + ACCOUNT_KEYS)})\"\\s*:\\s*$",
         RegexOption.IGNORE_CASE
     )
-    private val firstJsonString = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
+    private val firstJsonString = Regex("\"(?:[^\"\\\\]|\\\\.)*\"(\\s*:)?")
+
+    /** A JSON number that is a whole value, unlike the digits of a time or process id in a log prefix. */
+    private val jsonNumber = Regex("(?<![^\\s\\[])-?\\d[\\d.eE+-]*(?=\\s*(?:[,}\\]]|$))")
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
@@ -314,7 +317,8 @@ object CredentialRedactor {
      * loggers masked it. A line-by-line [redact] would miss a credential in
      * JSON split across lines, `"refreshToken":` ending one line and its value
      * starting the next, so a key left without its value masks the first
-     * string on the next non-blank line, after any timestamp or tag prefix.
+     * string or number on the next non-blank line, after any timestamp or tag
+     * prefix.
      *
      * It would also miss the rest of a raw input that holds line breaks. After
      * a line in [RAW_INPUT_PREFIXES], each line up to the next entry is masked,
@@ -342,13 +346,23 @@ object CredentialRedactor {
                 inRawInput = true
             }
             if (valueExpected && text.isNotBlank()) {
-                text = firstJsonString.replaceFirst(text, "\"$MASK\"")
+                text = maskSplitValue(text)
             }
             text = CredentialRedactor.redact(text)
             if (text.isNotBlank()) {
                 valueExpected = danglingJsonKey.containsMatchIn(text)
             }
             return text
+        }
+
+        /** Masks the value [text] starts with: a string, unless it is the next key, or the numbers before it. */
+        private fun maskSplitValue(text: String): String {
+            val string = firstJsonString.find(text)
+            val numbers = text.substring(0, string?.range?.first ?: text.length)
+            val rest = text.substring(numbers.length)
+            val isKey = string != null && string.groupValues[1].isNotEmpty()
+            return jsonNumber.replace(numbers, "\"$MASK\"") +
+                if (string == null || isKey) rest else "\"$MASK\"" + rest.substring(string.value.length)
         }
 
         private fun continueRawInput(text: String): String = when {

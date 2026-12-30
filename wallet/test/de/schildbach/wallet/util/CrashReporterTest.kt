@@ -47,6 +47,29 @@ class CrashReporterTest {
     }
 
     @Test
+    fun savedBackgroundTraces_stayUntilTheReportDeletesThem() {
+        val handler = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            CrashReporter.init(temp.root)
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(handler)
+        }
+        assertTrue(CrashReporter.takeSavedBackgroundTraces().isEmpty())
+        val saved = File(temp.root, "background.trace")
+        saved.writeText("first")
+        assertTrue(saved.setLastModified(baseTime))
+
+        // A report takes it and fails; another trace is saved before the next report.
+        assertEquals(listOf("first"), CrashReporter.takeSavedBackgroundTraces().map { it.readText() })
+        saved.writeText("second")
+
+        val traces = CrashReporter.takeSavedBackgroundTraces()
+        assertEquals(listOf("first", "second"), traces.map { it.readText() })
+        traces.forEach { assertTrue(it.delete()) }
+        assertTrue(CrashReporter.takeSavedBackgroundTraces().isEmpty())
+    }
+
+    @Test
     fun numberedSeries_becomesOneLineWithCountSizeRangeAndTimes() {
         val dir = temp.newFolder("block_headers")
         // Written out of order and with a gap, as the SDK leaves them.

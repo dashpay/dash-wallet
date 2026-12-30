@@ -293,6 +293,32 @@ class CredentialRedactorTest {
     }
 
     @Test
+    fun lineRedactor_masksANumber_onTheLineAfterItsKey() {
+        listOf("", "12-03 10:00:00.000 I/okhttp( 1): ", "10:00:00 [OkHttp 1] UpholdClient - ").forEach { prefix ->
+            listOf("1.2345", "7", "-1.5E-8").forEach { number ->
+                val redactor = CredentialRedactor.LineRedactor()
+                redactor.redact("$prefix\"amount\":\n")
+
+                val out = redactor.redact("$prefix  $number, \"pin\": \"9876\", \"currency\": \"DASH\"\n")
+
+                assertTrue(out, out.endsWith("  \"$MASK\", \"pin\":\"$MASK\", \"currency\": \"DASH\"\n"))
+                assertFalse(out, out.contains(number) && number != "7" || out.contains("9876"))
+            }
+        }
+    }
+
+    @Test
+    fun lineRedactor_masksInsideAnObject_onTheLineAfterItsKey() {
+        val redactor = CredentialRedactor.LineRedactor()
+        redactor.redact("\"amount\":\n")
+
+        assertEquals(
+            "{\"value\":\"$MASK\", \"currency\": \"DASH\"}\n",
+            redactor.redact("{\"value\": \"1.2\", \"currency\": \"DASH\"}\n")
+        )
+    }
+
+    @Test
     fun lineRedactor_leavesTheNextLine_whenTheKeyHadItsValue() {
         val redactor = CredentialRedactor.LineRedactor()
 

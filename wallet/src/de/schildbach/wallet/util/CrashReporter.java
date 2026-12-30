@@ -38,6 +38,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -94,8 +95,25 @@ public class CrashReporter {
         Thread.setDefaultUncaughtExceptionHandler(new ExceptionHandler(Thread.getDefaultUncaughtExceptionHandler()));
     }
 
-    public static boolean collectSavedBackgroundTraces(final File file) {
-        return backgroundTracesFile.renameTo(file);
+    /**
+     * Sets the saved background traces aside, so that new ones go to a new file, and returns every file set
+     * aside and not deleted yet, oldest first. Delete each one once a report has it: until then it is the
+     * only copy, and the next report returns it again.
+     */
+    public static List<File> takeSavedBackgroundTraces() {
+        final File dir = backgroundTracesFile.getParentFile();
+        final String prefix = BACKGROUND_TRACES_FILENAME + ".";
+        synchronized (backgroundTracesFile) {
+            if (backgroundTracesFile.exists()
+                    && !backgroundTracesFile.renameTo(new File(dir, prefix + UUID.randomUUID())))
+                log.warn("could not set the saved background traces aside");
+        }
+        final File[] taken = dir.listFiles((parent, name) -> name.startsWith(prefix));
+        if (taken == null)
+            return Collections.emptyList();
+        final List<File> traces = new ArrayList<>(Arrays.asList(taken));
+        Collections.sort(traces, Comparator.comparingLong(File::lastModified));
+        return traces;
     }
 
     public static boolean hasSavedCrashTrace() {

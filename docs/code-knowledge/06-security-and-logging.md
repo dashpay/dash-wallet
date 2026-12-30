@@ -58,14 +58,15 @@ anything.
 build and on every network, a call logs its method, the server's scheme and host, and the status and time (or the
 failure's type). It never logs a path, a query, a header, a body or the server's reason phrase: paths and queries carry
 invoices, swap amounts and destinations. Log an id that support needs, such as an order number, in a line of its own.
-Full bodies appear only in a debug build against a service's test backend on a test network: CTX staging, PiggyCards
-dev, the Uphold sandbox (`LogPrivacy.fullDetail(networkId)`). Never decide that by `BuildConfig.DEBUG` alone:
-`prodDebug` is mainnet. Services that are live on every network (Coinbase, Maya, SwapKit, the rate APIs) and the shared
-`Constants.HTTP_CLIENT` pass `fullDetail = false`. Log through the caller's slf4j logger, so the output reaches both
-wallet.log and logcat. To see bodies while debugging, set `httpBodyLogging=true` in your own `local.properties` (never
-committed). It works in debug builds only, and off a test network everything rule 6.1 names stays masked.
-Release builds hard-code `BuildConfig.HTTP_BODY_LOGGING` to false, and CI never sets it. Credentials are masked in every
-case.
+Full bodies appear only in a debug build against a service's test backend on a test network: CTX staging, the Uphold
+sandbox (`LogPrivacy.fullDetail(networkId)`). Never decide that by `BuildConfig.DEBUG` alone: `prodDebug` is mainnet.
+Services that are live on every network (PiggyCards, Coinbase, Maya, SwapKit, the rate APIs) and the shared
+`Constants.HTTP_CLIENT` pass `fullDetail = false`. So rule 6.1's exception for gift cards covers CTX only: PiggyCards
+has one server for every network, and its cards may be real on testnet. Log through the caller's slf4j logger, so the
+output reaches both wallet.log and logcat. To see bodies while debugging, set `httpBodyLogging=true` in your own
+`local.properties` (never committed). It works in debug builds only, and off a test network everything rule 6.1 names
+stays masked. Release builds hard-code `BuildConfig.HTTP_BODY_LOGGING` to false, and CI never sets it. Credentials are
+masked in every case.
 
 **6.11 A log format that carried private data stays in `CredentialRedactor` after the line is fixed.** Support reports
 attach logs written by older versions, so removing a leak from the code is only half of the fix: add the old line's

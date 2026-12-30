@@ -96,10 +96,6 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val walletData: WalletDataProvider,
     private val ctxSpendConfig: CTXSpendConfig
 ) : ViewModel() {
-    /** Card numbers and barcode URLs may be logged in full only on a test network (rule 6.1). */
-    private val logFullDetail: Boolean
-        get() = LogPrivacy.fullDetail(walletData.networkId)
-
     @Volatile
     private var lastOrderStatusLogged: String? = null
 
@@ -291,7 +287,9 @@ class GiftCardDetailsViewModel @Inject constructor(
                             GiftCardStatus.FULFILLED -> {
                                 if (!giftCard.cardNumber.isNullOrEmpty()) {
                                     updateGiftCard(0, giftCard.cardNumber, giftCard.cardPin)
-                                    val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl, logFullDetail)
+                                    // In full only on CTX's staging server (rule 6.1).
+                                    val fullDetail = LogPrivacy.fullDetail(walletData.networkId)
+                                    val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl, fullDetail)
                                     log.info("CTXSpend: saving barcode for: {}", barcodeForLog)
                                     saveBarcode(giftCard, 0)
                                     val startPurchaseTime =
@@ -540,7 +538,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     }
                                     if (!giftCard.cardNumber.isNullOrEmpty()) {
                                         updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
-                                        val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl, logFullDetail)
+                                        val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl)
                                         log.info("PiggyCards: saving barcode for: {}", barcodeForLog)
                                         giftCard.barcodeUrl?.let {
                                             if (!saveBarcodeUrl(it, cardIndex)) {
@@ -735,11 +733,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }.join()
                 true
             } else {
-                log.error("ScanBarcode returned null: {}", LogPrivacy.url(barcodeUrl, logFullDetail))
+                log.error("ScanBarcode returned null: {}", LogPrivacy.url(barcodeUrl))
                 false
             }
         } catch (ex: Exception) {
-            log.error("Failed to resize and decode barcode: {}", LogPrivacy.url(barcodeUrl, logFullDetail), ex)
+            log.error("Failed to resize and decode barcode: {}", LogPrivacy.url(barcodeUrl), ex)
             false
         }
     }

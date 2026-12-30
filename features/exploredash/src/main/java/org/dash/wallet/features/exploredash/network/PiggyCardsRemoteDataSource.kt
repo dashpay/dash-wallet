@@ -22,7 +22,6 @@ import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.DashNetworks
 import org.dash.wallet.common.util.CredentialRedactor
-import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.features.exploredash.network.authenticator.PiggyCardsAuthenticator
 import org.dash.wallet.features.exploredash.network.interceptor.ErrorHandlingInterceptor
 import org.dash.wallet.features.exploredash.network.interceptor.PiggyCardsHeadersInterceptor
@@ -75,9 +74,8 @@ class PiggyCardsRemoteDataSource @Inject constructor(
     }
 
     private fun getOkHttpClient(authenticator: Authenticator? = null): OkHttpClient {
-        // Bodies only against PiggyCards' dev backend on a test network (rule 6.10).
-        val fullDetail = LogPrivacy.fullDetail(walletData.networkId)
-        val loggingInterceptor = CredentialRedactor.httpLoggingInterceptor(fullDetail) { log.info(it) }
+        // Test networks use the live server too, so its cards may be real there (rule 6.10).
+        val loggingInterceptor = CredentialRedactor.httpLoggingInterceptor(fullDetail = false) { log.info(it) }
 
         return OkHttpClient.Builder()
             .connectTimeout(20.seconds.toJavaDuration())

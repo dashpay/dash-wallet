@@ -731,20 +731,15 @@ class ContactSupportViewModel @Inject constructor(
 
         reportSection("background traces", noteFailure("background traces")) {
             _status.value = ReportGenerationStatus.BackgroundTraces
-            val savedBackgroundTraces = File.createTempFile("background-traces.", ".txt", reportDir())
-            try {
-                if (CrashReporter.collectSavedBackgroundTraces(savedBackgroundTraces)) {
-                    // An exception's message can carry private data, so only a redacted copy leaves.
-                    val redacted = copyLogRedacted(savedBackgroundTraces, File(reportDir(), "background-traces.txt"))
-                    attachments.add(
-                        FileProvider.getUriForFile(
-                            application, application.packageName + ".file_attachment",
-                            redacted
-                        )
-                    )
-                }
-            } finally {
-                savedBackgroundTraces.delete()
+            CrashReporter.takeSavedBackgroundTraces().forEachIndexed { i, trace ->
+                // An exception's message can carry private data, so only a redacted copy leaves.
+                val name = if (i == 0) "background-traces.txt" else "background-traces-${i + 1}.txt"
+                val redacted = copyLogRedacted(trace, File(reportDir(), name))
+                attachments.add(
+                    FileProvider.getUriForFile(application, application.packageName + ".file_attachment", redacted)
+                )
+                // The only copy until here: a failure above leaves it for the next report.
+                trace.delete()
             }
         }
         // only for development
