@@ -22,8 +22,8 @@ import androidx.room.PrimaryKey
 import org.dash.wallet.common.data.TxId
 
 /**
- * The refund of a gift card order, as the provider names it. Recognized by the transaction it names only: an
- * order's refund address is shared with other orders and the Receive screen, so address and amount prove nothing
+ * The refund of a gift card order, as the provider names it. Recognized by the transaction it names only: a
+ * refund address can serve more than one order over time, so address and amount prove nothing
  * (https://github.com/dashpay/dash-wallet/issues/1885).
  */
 @Entity(tableName = "gift_card_refunds")

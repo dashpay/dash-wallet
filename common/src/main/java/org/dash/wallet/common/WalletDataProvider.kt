@@ -59,6 +59,26 @@ interface WalletDataProvider {
     fun freshReceiveAddressStringLive(): String = freshReceiveAddressString()
     fun currentReceiveAddressStringLive(): String = currentReceiveAddressString()
 
+    /**
+     * A regular address for the refund of a new gift card order: no other open order has it, and the
+     * Receive screen does not show it. Tell the wallet which order got it with [assignRefundAddress].
+     *
+     * It may be shared after all when the wallet cannot list its addresses, or when so many orders are
+     * open that the oldest reservation is taken again.
+     *
+     * BLOCKING, like the two that follow: use the `OffMain` extensions.
+     */
+    fun reserveRefundAddressString(): String = freshReceiveAddressStringLive()
+
+    /** [orderId] was created with [address], from [reserveRefundAddressString], as its refund address. */
+    fun assignRefundAddress(address: String, orderId: String) {}
+
+    /**
+     * [orderId] delivered its card, so no refund is due: another order may use [address]. Does nothing
+     * when the address belongs to another order by now, so it is safe to call again for an old order.
+     */
+    fun releaseRefundAddress(address: String, orderId: String) {}
+
     /** Estimated wallet balance. */
     fun getWalletBalance(): Dash
 

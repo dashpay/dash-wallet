@@ -87,6 +87,14 @@ class WalletDataAdapter @Inject constructor(
     override fun currentReceiveAddressStringLive(): String =
         walletData.currentReceiveAddressLive().toBase58()
 
+    override fun reserveRefundAddressString(): String = walletData.reserveRefundAddress().toBase58()
+
+    override fun assignRefundAddress(address: String, orderId: String) =
+        walletData.assignRefundAddress(address, orderId)
+
+    override fun releaseRefundAddress(address: String, orderId: String) =
+        walletData.releaseRefundAddress(address, orderId)
+
     override fun getWalletBalance(): Dash = walletData.getWalletBalance().toDash()
 
     override fun spendableUtxoCount(): Int = walletData.spendableUtxoCount()

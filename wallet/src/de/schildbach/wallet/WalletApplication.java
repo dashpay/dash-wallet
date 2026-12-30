@@ -3574,6 +3574,44 @@ public class WalletApplication extends MultiDexApplication
     }
 
     /**
+     * A refund address of its own for a new gift card order. Post-cutover the
+     * engine only knows which addresses were paid, so the app keeps the
+     * reservations ({@code CutoverUiDataService.reserveRefundAddressBlocking});
+     * pre-cutover dashj issues a new key per call and nothing needs reserving.
+     *
+     * <p>BLOCKS: off-main callers only.
+     */
+    @NotNull
+    @Override
+    public Address reserveRefundAddress() {
+        final de.schildbach.wallet.service.platform.sdk.CutoverUiDataService service =
+                cutoverUiDataService;
+        final de.schildbach.wallet.service.platform.sdk.CutoverUiDataService.BoundEngineAddress bound =
+                service != null ? service.reserveRefundAddressBlocking() : null;
+        final boolean cutoverActive = cutoverOwnershipCommitted();
+        // as in unadvertisedDestinationLive: an address of a wallet wiped meanwhile is refused
+        final Address reserved =
+                bound != null && service.receiveBindingStillCurrent(bound.getGeneration())
+                        ? toDashjAddressOrNull(bound.getAddress())
+                        : null;
+        return decideLiveReceiveAddress(reserved, () -> cutoverActive, "refund", this::freshReceiveAddress);
+    }
+
+    @Override
+    public void assignRefundAddress(@NotNull final String address, @NotNull final String orderId) {
+        if (cutoverUiDataService != null) {
+            cutoverUiDataService.assignRefundAddress(address, orderId);
+        }
+    }
+
+    @Override
+    public void releaseRefundAddress(@NotNull final String address, @NotNull final String orderId) {
+        if (cutoverUiDataService != null) {
+            cutoverUiDataService.releaseRefundAddress(address, orderId);
+        }
+    }
+
+    /**
      * The post-cutover-or-not decision behind {@link #unadvertisedDestinationLive()},
      * extracted so it is unit-testable without standing up the whole Hilt graph
      * this Application needs.

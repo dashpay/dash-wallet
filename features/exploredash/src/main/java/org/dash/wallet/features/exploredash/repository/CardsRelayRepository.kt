@@ -20,8 +20,10 @@ import com.google.zxing.BarcodeFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.assignRefundAddressOffMain
 import org.dash.wallet.common.data.ServiceName
-import org.dash.wallet.common.freshReceiveAddressStringOffMain
+import org.dash.wallet.common.releaseRefundAddressOffMain
+import org.dash.wallet.common.reserveRefundAddressStringOffMain
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderItem
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
@@ -166,11 +168,10 @@ class CardsRelayRepository(
             val inStock = merchant.stockByDenomination(listOf(item.value))[item.value] ?: 0
             require(item.quantity <= inStock) { "only $inStock of ${item.value} in stock at $merchantId" }
         }
-        // a fresh regular (P2PKH) address of this wallet: CardsRelay never refunds to a shielded one, and the
-        // order keeps it for good. Taken once, so a retry of this order sends the same one. After the SDK cutover
-        // this is the next unused address, not a reserved one: orders share it until it receives a payment
-        // (https://github.com/dashpay/dash-wallet/issues/1885, https://github.com/dashpay/platform/issues/5276).
-        val refundAddress = walletDataProvider.freshReceiveAddressStringOffMain()
+        // a regular (P2PKH) address of this wallet: CardsRelay never refunds to a shielded one, and the order
+        // keeps it for good. Reserved once, so a retry of this order sends the same one, and freed for another
+        // order when this one delivers its card (releaseRefundAddressIfDelivered).
+        val refundAddress = walletDataProvider.reserveRefundAddressStringOffMain()
         val request = if (isRange) {
             require(item.quantity == 1) { "a CardsRelay range card is ordered one at a time" }
             CardsRelayOrderRequest(
@@ -192,6 +193,7 @@ class CardsRelayRepository(
         // one key per purchase attempt, kept with the refund address for the retries of this order
         val response = createOrder(UUID.randomUUID().toString(), request)
         val orderId = response.requireId()
+        walletDataProvider.assignRefundAddressOffMain(refundAddress, orderId)
         log.info("CardsRelay order {} created: status {}, expires {}", orderId, response.status, response.expiresAt)
 
         if (response.paymentUrls?.get(DASH_PAYMENT_KEY).isNullOrEmpty()) {
@@ -249,11 +251,22 @@ class CardsRelayRepository(
     }
 
     override suspend fun getGiftCard(giftCardId: String): List<GiftCardInfo> =
-        api.getOrder(giftCardId).toGiftCardInfoList()
+        api.getOrder(giftCardId).also { releaseRefundAddressIfDelivered(it) }.toGiftCardInfoList()
 
     /** [txId] is the 64 hex character transaction id. */
     override suspend fun getGiftCardByTxId(txId: String): List<GiftCardInfo> =
-        api.getOrderByTxId(txId).toGiftCardInfoList()
+        api.getOrderByTxId(txId).also { releaseRefundAddressIfDelivered(it) }.toGiftCardInfoList()
+
+    /** An order that delivered all its cards is owed no refund, so another order may use its refund address. */
+    private suspend fun releaseRefundAddressIfDelivered(order: CardsRelayOrderResponse) {
+        val orderId = order.id ?: return
+        val address = order.refundAddress ?: return
+        if (order.giftCardStatus() == GiftCardStatus.FULFILLED && !order.cards.isNullOrEmpty() &&
+            order.refund == null && order.partialRefund == null
+        ) {
+            walletDataProvider.releaseRefundAddressOffMain(address, orderId)
+        }
+    }
 
     override fun getGiftCardDiscount(merchantId: String, denomination: Double): Double {
         val merchant = merchantMap[merchantId] ?: return 0.0

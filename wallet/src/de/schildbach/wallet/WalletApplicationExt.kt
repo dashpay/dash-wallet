@@ -493,6 +493,8 @@ object WalletApplicationExt {
             // tx_group_cache. It stays fenced until resumeAfterWalletWipe.
             runCatching { cutoverUiDataService.stopForWalletWipe() }
                 .onFailure { rethrowCancellation(it); cleared = false; log.warn("SDK UI pipeline stop failed during wipe", it) }
+            runCatching { cutoverUiDataService.clearRefundReservationsForWalletWipe() }
+                .onFailure { rethrowCancellation(it); cleared = false; log.warn("refund address clear failed during wipe", it) }
             // Same for the Home history's shielded-activity rows: cancel AND join their
             // writer before the display cache is cleared below, so a snapshot of the
             // wiped wallet cannot be re-inserted after the clear.

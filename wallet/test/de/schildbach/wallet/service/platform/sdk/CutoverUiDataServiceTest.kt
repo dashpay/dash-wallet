@@ -2006,6 +2006,11 @@ class CutoverUiDataServiceTest {
         @Volatile
         var captureAnswerAfterGate = false
 
+        /** The stored external addresses (null = read failed). */
+        var receivePool: List<ReceivePoolAddress>? = null
+
+        override fun externalReceivePoolOrNull(walletIdHex: String) = receivePool
+
         override fun nextReceiveAddressOrNull(walletIdHex: String, accountIndex: Int): String? {
             nextReceiveAddressReads++
             val gate = gatedReadThreadName
@@ -2223,7 +2228,8 @@ class CutoverUiDataServiceTest {
         assetLockStatus: (suspend (String) -> Int?)? = null,
         shieldRecipient: (suspend (String) -> String?)? = null,
         onLastKnownBalanceSaved: () -> Unit = {},
-        lastKnownBalanceTrusted: () -> Boolean = { true }
+        lastKnownBalanceTrusted: () -> Boolean = { true },
+        refundReservations: RefundReservationStore = InMemoryRefundReservationStore()
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -2257,6 +2263,7 @@ class CutoverUiDataServiceTest {
         onLastKnownBalanceSaved = onLastKnownBalanceSaved,
         lastKnownBalanceTrusted = lastKnownBalanceTrusted,
         receiveRefreshDispatcher = receiveRefreshDispatcher,
+        refundReservations = refundReservations,
         resolveAssetLockKind = assetLockKind,
         resolveAssetLockStatus = assetLockStatus,
         resolveShieldRecipient = shieldRecipient
@@ -4647,6 +4654,92 @@ class CutoverUiDataServiceTest {
         assertEquals("yENGINEliveAddress", service.sdkReceiveAddressLiveOrNull())
         // …and publishes what it read, so the synchronous overlay follows.
         assertEquals("yENGINEliveAddress", service.sdkReceiveAddressOrNull())
+    }
+
+    /** Addresses a0..a29 of which the first [used] are paid; the engine's next one follows them. */
+    private fun FakeSource.setPaidAddresses(used: Int) {
+        receivePool = (0 until 30).map { ReceivePoolAddress("a$it", it, isUsed = it < used) }
+        nextReceiveAddress = "a$used"
+    }
+
+    @Test
+    fun refundAddress_isItsOwnPerOrder_andNeverTheReceiveScreens() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+
+        assertEquals("a6", service.reserveRefundAddressBlocking()?.address)
+        assertEquals("a7", service.reserveRefundAddressBlocking()?.address)
+        assertEquals("a5", service.sdkReceiveAddressLiveOrNull())
+
+        // a payment on a5 moves the engine to a6, which an order has: Receive skips both
+        source.setPaidAddresses(6)
+        assertEquals("a8", service.sdkReceiveAddressLiveOrNull())
+        assertEquals("a8", service.sdkReceiveAddressOrNull())
+        assertEquals("a9", service.reserveRefundAddressBlocking()?.address)
+    }
+
+    @Test
+    fun refundAddress_ofADeliveredOrder_isUsedAgain_butNotTakenFromItsNextOrder() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        val first = service.reserveRefundAddressBlocking()!!.address
+        service.assignRefundAddress(first, "order-1")
+        service.releaseRefundAddress(first, "order-1")
+
+        assertEquals("a delivered order's address is free", first, service.reserveRefundAddressBlocking()?.address)
+        // order 1 is opened again before and after the address is tied to order 2
+        service.releaseRefundAddress(first, "order-1")
+        service.assignRefundAddress(first, "order-2")
+        service.releaseRefundAddress(first, "order-1")
+
+        assertEquals("order 2 still has it", "a7", service.reserveRefundAddressBlocking()?.address)
+    }
+
+    @Test
+    fun refundAddress_isSharedWhenTheStoredAddressesCannotBeRead() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val store = InMemoryRefundReservationStore()
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+        source.receivePool = null
+
+        assertEquals("a5", service.reserveRefundAddressBlocking()?.address)
+        assertEquals("nothing is reserved", emptyList<RefundReservation>(), store.load("cd".repeat(32)))
+    }
+
+    @Test
+    fun refundAddress_isNotAnsweredWithoutTheEngineOrBeforeTheCutover() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        source.nextReceiveAddress = null
+        assertNull(service.reserveRefundAddressBlocking())
+
+        val before = buildService(FakeSource(), configWithState("DUAL_RUNNING"), backgroundScope)
+        before.start()
+        runCurrent()
+        assertNull(before.reserveRefundAddressBlocking())
+    }
+
+    @Test
+    fun refundAddress_ofAWipedWallet_isForgotten() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val store = InMemoryRefundReservationStore()
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+        service.reserveRefundAddressBlocking()
+        assertEquals(1, store.load("cd".repeat(32)).size)
+
+        service.clearRefundReservationsForWalletWipe()
+
+        assertTrue(store.load("cd".repeat(32)).isEmpty())
     }
 
     @Test
