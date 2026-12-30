@@ -20,8 +20,12 @@ package de.schildbach.wallet.ui.main
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import de.schildbach.wallet.ui.more.connections.ConnectRequestGate
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -36,6 +40,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [29])
 class DashConnectIntentTest {
+    @After
+    fun tearDown() = ConnectRequestGate.resetForTest()
 
     private val uri = "dash-key:abc?callback=https%3A%2F%2Fexample.com%2Fdone"
 
@@ -51,6 +57,26 @@ class DashConnectIntentTest {
     @Test
     fun aUrlAnotherAppOpened_isNotAScan() {
         assertNull(MainActivity.scannedDashConnect(Intent(Intent.ACTION_VIEW, Uri.parse(uri))))
+    }
+
+    @Test
+    fun theFirstLink_isKeptInTheIntentThatReplacesIt_andALaterOneIsAnnounced() {
+        val first = Intent(Intent.ACTION_VIEW, Uri.parse("dashpay://connect?first"))
+        val payment = Intent(Intent.ACTION_VIEW, Uri.parse("dash:address"))
+        val second = Intent(Intent.ACTION_VIEW, Uri.parse("dashpay://sign?second"))
+        MainActivity.carryDashConnect(first, payment)
+        MainActivity.carryDashConnect(payment, second)
+        assertFalse(ConnectRequestGate.refused.value)
+        val last = Intent(Intent.ACTION_MAIN)
+        MainActivity.carryDashConnect(second, last)
+        assertTrue("the second one is not dropped without a word", ConnectRequestGate.refused.value)
+
+        val kept = MainActivity.takeCarriedDashConnect(last)!!
+        assertEquals("dashpay://connect?first" to true, kept.uri to kept.openedFromUrl)
+        assertNull("once", MainActivity.takeCarriedDashConnect(last))
+        val scan = MainActivity.createDashConnectIntent(RuntimeEnvironment.getApplication(), uri)
+        MainActivity.carryDashConnect(scan, last)
+        assertFalse("a scan stays one", MainActivity.takeCarriedDashConnect(last)!!.openedFromUrl)
     }
 
     @Test

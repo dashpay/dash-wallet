@@ -84,6 +84,7 @@ class WalletLoadAwareEntryTest {
         var createdWith: Bundle? = null
         var recreateRequests = 0
         var intentDelivered = false
+        val replacedIntents = mutableListOf<Pair<Intent, Intent>>()
         val results = mutableListOf<Triple<Int, Int, Intent?>>()
 
         override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,7 +126,7 @@ class WalletLoadAwareEntryTest {
 
         override fun onNewIntent(intent: Intent) {
             super.onNewIntent(intent)
-            wait.onNewIntent(this, intent)
+            wait.onNewIntent(this, intent) { replaced, newer -> replacedIntents += replaced to newer }
         }
 
         override fun onSaveInstanceState(outState: Bundle) {
@@ -234,6 +235,19 @@ class WalletLoadAwareEntryTest {
         val recreated = Robolectric.buildActivity(WaitingActivity::class.java).create(held).get()
         assertTrue(recreated.setupRan)
         assertEquals("under review", recreated.createdWith?.getString("payment"))
+    }
+
+    @Test
+    fun `an intent that nothing handled yet is told of when another one replaces it`() {
+        val first = Intent(Intent.ACTION_VIEW, Uri.parse("dash:first"))
+        val second = Intent(Intent.ACTION_VIEW, Uri.parse("dash:second"))
+        val fresh = Robolectric.buildActivity(WaitingActivity::class.java, first).create().start().resume()
+        fresh.newIntent(second).newIntent(first)
+        assertEquals(listOf(first to second, second to first), fresh.get().replacedIntents)
+
+        val restored = Robolectric.buildActivity(WaitingActivity::class.java, first).create(Bundle()).start().resume()
+        restored.newIntent(second)
+        assertTrue("it was handled before the restart", restored.get().replacedIntents.isEmpty())
     }
 
     @Test

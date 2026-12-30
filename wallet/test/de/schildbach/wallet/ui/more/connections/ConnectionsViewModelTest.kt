@@ -480,7 +480,7 @@ class ConnectionsViewModelTest {
         identity.completeExceptionally(IllegalStateException("offline"))
         dispatcher.scheduler.advanceUntilIdle()
         assertTrue(ConnectRequestGate.admits())
-        assertFalse(ConnectRequestGate.refused.value)
+        assertTrue("the refused one is still to be announced", ConnectRequestGate.refused.value)
     }
 
     @Test fun `a connect code is not taken while a sign request is open`() {

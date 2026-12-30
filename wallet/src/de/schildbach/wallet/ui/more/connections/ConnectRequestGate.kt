@@ -42,20 +42,30 @@ object ConnectRequestGate {
 
     private val sheets = MutableStateFlow(0)
 
+    /** A sheet was there to say it. Without that, closing the request must not take the notice away. */
+    private var isSaid = false
+
     /** As [refused], while no sheet is there to say it. */
     val isUnsaid: Flow<Boolean> = combine(_refused, sheets) { refused, sheets -> refused && sheets == 0 }
 
-    internal fun onSheetShown() = sheets.update { it + 1 }
+    /** Whether a request is open or waits to be opened. */
+    val isOpen: Boolean get() = synchronized(lock) { holder != null }
+
+    internal fun onSheetShown() = synchronized(lock) {
+        sheets.update { it + 1 }
+        isSaid = _refused.value
+    }
 
     internal fun onSheetGone() = sheets.update { it - 1 }
 
     /** Whether a new request may be opened. A refused one is announced. */
     fun admits(): Boolean = synchronized(lock) {
-        (holder == null).also { if (!it) _refused.value = true }
+        (holder == null).also { if (!it) refuse() }
     }
 
     /** Refuses a request that came while the first one is still being prepared for its sheet. */
-    fun refuse() {
+    fun refuse() = synchronized(lock) {
+        isSaid = sheets.value > 0
         _refused.value = true
     }
 
@@ -68,7 +78,7 @@ object ConnectRequestGate {
     fun close(owner: Any) = synchronized(lock) {
         if (holder === owner) {
             holder = null
-            _refused.value = false
+            if (isSaid) _refused.value = false
         }
     }
 
