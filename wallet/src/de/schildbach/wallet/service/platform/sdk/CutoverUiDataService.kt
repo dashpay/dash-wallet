@@ -79,6 +79,7 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.services.NotificationService
 import org.slf4j.LoggerFactory
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -4569,6 +4570,7 @@ class CutoverUiDataService internal constructor(
                 }
                 else -> {
                     val reservation = RefundReservation(picked, reservationId)
+                    refundReservationsOfThisRun.add(reservationId)
                     val updated = RefundAddressPolicy.reserve(reservation, pool, reservations)
                     if (refundReservations.save(walletIdHex, updated)) {
                         BoundEngineAddress(picked, generation)
@@ -4580,6 +4582,16 @@ class CutoverUiDataService internal constructor(
             }
         }
     }
+
+    /** Reservations made since the app started: one without an order may still be waiting for it. */
+    private val refundReservationsOfThisRun: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Whether [orderId], placed with this address, has the reservation. One left without an order by an
+     * earlier run lost it when the app closed or could not save, so the order that names the address has it.
+     */
+    private fun RefundReservation.belongsTo(orderId: String): Boolean =
+        if (this.orderId == null) id !in refundReservationsOfThisRun else this.orderId == orderId
 
     /**
      * Record that the address reserved as [reservationId] belongs to [orderId]. Does nothing when the
@@ -4600,7 +4612,7 @@ class CutoverUiDataService internal constructor(
      * address may belong to a newer order. Blocking (disk).
      */
     fun releaseRefundAddress(address: String, orderId: String) = updateRefundReservations { reservations, _ ->
-        reservations.map { if (it.address == address && it.orderId == orderId) it.copy(released = true) else it }
+        reservations.map { if (it.address == address && it.belongsTo(orderId)) it.copy(released = true) else it }
     }
 
     /**
@@ -4609,7 +4621,11 @@ class CutoverUiDataService internal constructor(
      * that is not an unused one of this wallet is ignored. Blocking (database and disk).
      */
     fun holdRefundAddress(address: String, orderId: String) = updateRefundReservations { reservations, walletIdHex ->
-        if (reservations.any { it.address == address && !it.released }) return@updateRefundReservations reservations
+        val holder = reservations.find { it.address == address && !it.released }
+        if (holder != null) {
+            if (!holder.belongsTo(orderId)) return@updateRefundReservations reservations
+            return@updateRefundReservations reservations.map { if (it === holder) it.copy(orderId = orderId) else it }
+        }
         // read only for an address with no holder: an open order is polled every half second
         val pool = source.externalReceivePoolOrNull(walletIdHex).orEmpty()
         if (pool.any { it.address == address && !it.isUsed }) {

@@ -4759,6 +4759,33 @@ class CutoverUiDataServiceTest {
     }
 
     @Test
+    fun refundAddress_whoseOrderWasNotSaved_isTiedToItAfterARestart() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val store = InMemoryRefundReservationStore()
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+        assertEquals("a6", service.reserveRefundAddressBlocking("r1")?.address)
+        assertEquals("a7", service.reserveRefundAddressBlocking("r2")?.address)
+
+        // in the same run the order may still be on its way: no other order takes the address
+        service.holdRefundAddress("a6", "another-order")
+        service.releaseRefundAddress("a6", "another-order")
+        assertEquals(RefundReservation("a6", "r1"), store.load("cd".repeat(32)).first())
+
+        val restarted = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        restarted.start()
+        runCurrent()
+        restarted.holdRefundAddress("a6", "order-1") // still open
+        restarted.releaseRefundAddress("a7", "order-2") // delivered when first looked up
+
+        assertEquals(
+            listOf(RefundReservation("a6", "r1", "order-1"), RefundReservation("a7", "r2", released = true)),
+            store.load("cd".repeat(32))
+        )
+    }
+
+    @Test
     fun refundAddress_thatCannotBeSaved_isNotGivenOut() = runTest {
         val source = FakeSource().apply { setPaidAddresses(5) }
         val full = object : RefundReservationStore by InMemoryRefundReservationStore() {
