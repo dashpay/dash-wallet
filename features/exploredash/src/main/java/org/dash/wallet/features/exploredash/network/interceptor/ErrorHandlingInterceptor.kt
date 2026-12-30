@@ -36,8 +36,9 @@ class ErrorHandlingInterceptor(private val serviceName: String) : Interceptor {
 
         response.close() // release connection since we're throwing
 
+        // The path names the failed call for support; never the query (rule 6.10).
         throw CTXSpendException(
-            "$serviceName error ${response.code} ${request.method} ${request.url}",
+            "$serviceName error ${response.code} ${request.method} ${request.url.host}${request.url.encodedPath}",
             serviceName = serviceName,
             errorCode = response.code,
             errorBody = err

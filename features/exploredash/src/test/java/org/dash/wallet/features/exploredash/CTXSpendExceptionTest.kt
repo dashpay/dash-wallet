@@ -16,14 +16,22 @@
 
 package org.dash.wallet.features.exploredash
 
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.money.TxIds
 import org.dash.wallet.common.util.ResourceString
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardStatus
+import org.dash.wallet.features.exploredash.network.interceptor.ErrorHandlingInterceptor
 import org.dash.wallet.features.exploredash.repository.CTXSpendException
+import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetailsViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -198,5 +206,43 @@ class CTXSpendExceptionTest {
 
         // CTX sends some keys with an empty message
         assertEquals(null, keyed("ErrUserPasswordInvalid", "", 200).errorKeyText)
+    }
+
+    @Test
+    fun theLoggedText_hasTheErrorKeyAndMessage_neverTheBody() {
+        val body = "{\"error\":\"ErrNoAvailableStock\",\"message\":\"No stock\",\"number\":\"6006491234567890\"}"
+
+        val text = CTXSpendException("CTXSpend error 500", "CTXSpend", 500, body).toString()
+
+        assertTrue(text, text.contains("ErrNoAvailableStock: No stock"))
+        assertFalse(text, text.contains("6006491234567890"))
+    }
+
+    @Test
+    fun aFailedCall_namesItsPath_withoutQueryOrUser() {
+        val client = OkHttpClient.Builder()
+            .addInterceptor(ErrorHandlingInterceptor("CTXSpend"))
+            .addInterceptor { chain ->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(500).message("no")
+                    .body("{}".toResponseBody()).build()
+            }
+            .build()
+        val request = Request.Builder().url("https://u:p@spend.ctx.com/gift-cards/order-1?token=t1").build()
+
+        val thrown = assertThrows(CTXSpendException::class.java) { client.newCall(request).execute() }
+
+        assertEquals("CTXSpend error 500 GET spend.ctx.com/gift-cards/order-1", thrown.message)
+    }
+
+    @Test
+    fun theOrderStatusLine_namesTheOrderAndItsTransaction() {
+        assertEquals(
+            "CTXSpend order order-1 for tx ab12: PAID",
+            GiftCardDetailsViewModel.orderStatusLine("CTXSpend", "order-1", "ab12", GiftCardStatus.PAID)
+        )
+        assertEquals(
+            "PiggyCards order 104233 for tx ab12: no card returned",
+            GiftCardDetailsViewModel.orderStatusLine("PiggyCards", "104233", "ab12", null)
+        )
     }
 }

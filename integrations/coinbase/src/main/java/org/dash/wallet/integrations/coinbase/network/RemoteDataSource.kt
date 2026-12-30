@@ -74,7 +74,7 @@ class RemoteDataSource @Inject constructor(
             ))
             .also { client ->
                 authenticator?.let { client.authenticator(it) }
-                // Coinbase is live on every network: request lines only (rule 6.10).
+                // Coinbase is live on every network: server and result only (rule 6.10).
                 client.addInterceptor(CredentialRedactor.httpLoggingInterceptor(fullDetail = false) { log.info(it) })
             }.build()
     }

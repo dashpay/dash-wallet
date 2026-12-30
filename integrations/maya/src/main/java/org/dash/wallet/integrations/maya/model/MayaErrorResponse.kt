@@ -87,7 +87,6 @@ data class MayaErrorResponse(
                 )
                 errorResponse.errors?.firstOrNull()
             } catch (e: Exception) {
-                e.printStackTrace()
                 null
             }
         }

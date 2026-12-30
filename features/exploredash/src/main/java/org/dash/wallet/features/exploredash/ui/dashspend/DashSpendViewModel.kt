@@ -18,6 +18,7 @@
 package org.dash.wallet.features.exploredash.ui.dashspend
 
 import android.content.Intent
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.*
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
@@ -60,6 +61,8 @@ import org.dash.wallet.common.observeTotalDashBalance
 import org.dash.wallet.common.services.*
 import org.dash.wallet.common.services.analytics.AnalyticsService
 import org.dash.wallet.common.util.Constants
+import org.dash.wallet.common.util.CredentialRedactor
+import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
@@ -758,7 +761,7 @@ class DashSpendViewModel @Inject constructor(
             onTransactionCreated = onTransactionCreated,
             session = context.session
         )
-        log.info("ctx spend transaction: $txId")
+        log.info("gift card payment sent with {}: tx {}", provider, txId)
         // The payment is sent: from here on nothing may fail the purchase, or the caller would treat
         // it as unsent, discard the order and let the user pay again. The SDK routes attribute it
         // themselves from the recovery metadata; this covers the pre-cutover dashj route, and is
@@ -1025,7 +1028,7 @@ class DashSpendViewModel @Inject constructor(
         giftCards: List<GiftCardInfo>,
         merchantName: String = _giftCardMerchant.value?.name ?: ""
     ) {
-        log.info("saving {} dummy gift cards: {}", giftCards.size, txId)
+        log.info("saving {} gift cards for tx {}, order {}", giftCards.size, txId, giftCards.map { it.id }.distinct())
         var index = 0
         val giftCard = giftCards.map {
             GiftCard.fromHex(
@@ -1109,7 +1112,8 @@ class DashSpendViewModel @Inject constructor(
         return savedStateHandle.get<String>(SELECTED_PROVIDER_KEY)
     }
 
-    private fun createReportEmail(ex: CTXSpendException?): String {
+    @VisibleForTesting
+    internal fun createReportEmail(ex: CTXSpendException?): String {
         val report = StringBuilder()
         report.append("${ex?.serviceName ?: "DashSpend"} Issue Report").append("\n")
         _giftCardMerchant.value?.let { merchant ->
@@ -1152,25 +1156,27 @@ class DashSpendViewModel @Inject constructor(
                 report.append("Gift Card Information: ").append("\n")
                     .append("id: ").append(giftCard.id).append("\n")
                     .append("status: ").append(giftCard.status).append("\n")
-                    .append("barcodeUrl: ").append(giftCard.barcodeUrl ?: "N/A").append("\n")
-                    .append("cardNumber: ").append(giftCard.cardNumber ?: "N/A").append("\n")
-                    .append("cardPin: ").append(giftCard.cardPin ?: "N/A").append("\n")
+                    .append("barcodeUrl: ").append(LogPrivacy.url(giftCard.barcodeUrl)).append("\n")
+                    .append("cardNumber: ").append(LogPrivacy.value(giftCard.cardNumber, false)).append("\n")
+                    .append("cardPin: ").append(LogPrivacy.value(giftCard.cardPin, false)).append("\n")
                     .append("cryptoAmount: ").append(giftCard.cryptoAmount ?: "N/A").append("\n")
                     .append("cryptoCurrency: ").append(giftCard.cryptoCurrency ?: "N/A").append("\n")
                     .append("paymentCryptoNetwork: ").append(giftCard.paymentCryptoNetwork).append("\n")
                     .append("paymentId: ").append(giftCard.paymentId).append("\n")
                     .append("percentDiscount: ").append(giftCard.percentDiscount).append("\n")
                     .append("rate: ").append(giftCard.rate).append("\n")
-                    .append("redeemUrl: ").append(giftCard.redeemUrl).append("\n")
+                    .append("redeemUrl: ").append(LogPrivacy.url(giftCard.redeemUrl)).append("\n")
                     .append("fiatAmount: ").append(giftCard.fiatAmount ?: "N/A").append("\n")
                     .append("fiatCurrency: ").append(giftCard.fiatCurrency ?: "N/A").append("\n")
-                    .append("paymentUrls: ").append(giftCard.paymentUrls?.toString() ?: "N/A").append("\n")
+                    .append("paymentUrls: ")
+                    .append(giftCard.paymentUrls?.mapValues { LogPrivacy.url(it.value) } ?: "N/A").append("\n")
             }
             exception.cause?.let {
                 report.append("Stack trace\n").append(exception.stackTraceToString())
             }
         }
-        return report.toString()
+        // The error body and the exceptions carry the provider's own text.
+        return CredentialRedactor.redact(report.toString())
     }
 
     suspend fun getMerchantById(merchantId: String): Merchant? = withContext(Dispatchers.IO) {

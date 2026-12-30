@@ -180,7 +180,7 @@ class MayaApiAggregator @Inject constructor(
         if (savedError.isNotEmpty()) {
             apiError.value = MayaException(savedError)
             configScope.launch { config.set(MayaConfig.BACKGROUND_ERROR, "") }
-            log.info("found an error: $savedError")
+            log.info("swap provider error: {}", swapErrorForLog(savedError))
             return true
         }
 
@@ -195,7 +195,7 @@ class MayaApiAggregator @Inject constructor(
     private fun handleError(ex: Exception, error: String) {
         apiError.value = ex
         notifyIfNeeded(error, "maya_error")
-        log.error("$error: $ex")
+        log.error("{}: {}", error, swapErrorForLog(ex.toString()))
         analyticsService.logError(ex)
     }
 

@@ -254,12 +254,6 @@ class TransferDashFragment : Fragment(R.layout.transfer_dash_fragment) {
                 "$amountFiat $fiatSymbol"
             }
             
-            // Log the values to debug zero amounts
-            log.info("Amount received - DASH: '{}', Fiat: '{}', exchangeRate: {}", 
-                formatDashValue, formatFiatValue, enterAmountToTransferViewModel.coinbaseExchangeRate != null)
-            log.info("Raw values - dashInStr: '{}', amountFiat: '{}', fiatSymbol: '{}', it.second: {}, it.first: {}", 
-                dashInStr, amountFiat, fiatSymbol, it.second, it.first)
-            
             // For initial load till coinbase exchange rate loaded
             if(enterAmountToTransferViewModel.coinbaseExchangeRate==null){
                 binding.amountReceived.text = getString(

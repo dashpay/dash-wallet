@@ -132,7 +132,7 @@ class DEXRefundAddressFragment : Fragment() {
             ?: crypto.setScale(FALLBACK_SELL_AMOUNT_SCALE, RoundingMode.DOWN)
                 .stripTrailingZeros()
                 .toPlainString()
-        log.info("DEX buy: continue for asset={} sellAmount={}", args.asset, sellAmount)
+        log.info("DEX buy: continue for asset={}", args.asset)
         viewModel.submitOrder(sellAmount)
     }
 }

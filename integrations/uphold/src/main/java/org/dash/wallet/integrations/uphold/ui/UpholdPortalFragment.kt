@@ -90,7 +90,6 @@ class UpholdPortalFragment : Fragment(R.layout.fragment_integration_portal) {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        println(requireArguments())
         action = requireArguments().getString(INTENT_ACTION)
 
         binding.balanceDash.setFormat(viewModel.balanceFormat)

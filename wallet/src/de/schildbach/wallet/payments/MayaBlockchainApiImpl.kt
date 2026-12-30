@@ -35,6 +35,7 @@ import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.integrations.maya.api.MayaBlockchainApi
 import org.dash.wallet.integrations.maya.api.MayaException
 import org.dash.wallet.integrations.maya.api.MayaWebApi
+import org.dash.wallet.integrations.maya.api.swapErrorForLog
 import org.dash.wallet.integrations.maya.model.SwapQuoteRequest
 import org.dash.wallet.integrations.maya.model.SwapTradeUIModel
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -200,7 +201,12 @@ class MayaBlockchainApiImpl @Inject constructor(
     ): ResponseResource<SwapTradeUIModel> {
         // The wallet the swap was confirmed on, before the measurement and the quote below wait.
         val confirmedOn = session ?: walletPayments.get().currentWalletSession()
-        log.info("commitSwapTransaction($tradeId, $swapTradeUIModel")
+        log.info(
+            "commitSwapTransaction {}: {} -> {}",
+            tradeId,
+            swapTradeUIModel.inputCurrency,
+            swapTradeUIModel.outputAsset
+        )
         // A MAX sell arrives quoted at the FULL spendable balance (the UI fills
         // the amount from the balance so `maximum` can be detected by equality).
         // The mining fee has to come from somewhere, so re-quote at the measured
@@ -387,7 +393,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                 "signed bytes failed to decode: ${t.message}"
             }
             if (shapeError != null) {
-                log.error("maya swap deposit {} failed shape verification: {}", payment.txidHex, shapeError)
+                log.error("maya swap deposit {} has the wrong shape: {}", payment.txidHex, swapErrorForLog(shapeError))
                 sdkL1SendService.releaseDeferredPayment(payment)
                 return ResponseResource.Failure(
                     MayaException("swap deposit failed pre-broadcast verification: $shapeError"),
@@ -411,7 +417,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                 sdkL1SendService.releaseDeferredPayment(payment)
                 return refusal
             }
-            log.info("maya swap deposit {}: broadcasting ({} duffs to the vault)", payment.txidHex, depositDuffs)
+            log.info("maya swap deposit {}: broadcasting", payment.txidHex)
             // The broadcast, the last ownership check and the bridge in ONE hold of the wipe
             // barrier; the SDK service's own hold nests inside it. A wipe that refuses or cancels
             // it before the broadcast leaves nothing sent (the reservation and its mirrored locks

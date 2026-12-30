@@ -17,22 +17,32 @@
 
 package org.dash.wallet.common.util
 
+import okhttp3.Interceptor
+import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
 import org.dash.wallet.common.BuildConfig
+import java.util.concurrent.TimeUnit
 
 /**
- * Masks service credentials in text bound for a log: access and refresh
- * tokens, passwords, one-time codes, OAuth authorization codes, client secrets
- * and API keys, in JSON bodies, form bodies and query strings, HTTP headers
- * and `Bearer` values. It also masks gift card redemption values (card number,
- * PIN, claim code and links), which may be logged in full only on a test
- * network (rule 6.1, [LogPrivacy]).
+ * Masks private data in text bound for a log or a support report.
  *
- * Logs leave the device in support reports, so no service credential may be
- * written to one. Every HTTP client that logs traffic does so through
- * [httpLoggingInterceptor], and the report redacts the files it attaches as a
- * second line of defence for logs written before this existed. The report
- * masks redemption values on every network.
+ * Credentials, always: access and refresh tokens, passwords, one-time codes,
+ * OAuth authorization codes, client secrets and API keys, in JSON bodies, form
+ * bodies and query strings, HTTP headers and `Bearer` values, and a user name
+ * and password in a URL.
+ *
+ * Everything else rule 6.1 keeps off a mainnet log, unless the caller asks for
+ * [redact]'s `credentialsOnly`: gift card redemption values, swap amounts and
+ * destinations, raw scanned input, and the path and query of every URL, which
+ * can be an invoice, a barcode, an invite or an import link. Order numbers and
+ * transaction ids stay: support needs them.
+ *
+ * Logs leave the device in support reports, so nothing private may be written
+ * to one. Every HTTP client that logs traffic does so through
+ * [httpLoggingInterceptor], and the report redacts what it attaches as a second
+ * line of defence, on every network, for logs written by older versions. A log
+ * format that carried private data stays recognised here after the line itself
+ * is fixed (rule 6.11).
  */
 object CredentialRedactor {
     const val MASK = "██"
@@ -54,14 +64,24 @@ object CredentialRedactor {
     )
 
     /**
-     * JSON keys whose string value redeems a gift card: CTX's `number`, `pin`,
-     * `barcodeUrl` and `redeemUrl`, PiggyCards' `claimCode`, `claimPin`,
-     * `claimLink` and `barcodelink`. JSON only: as `key=` these names are too
-     * common in ordinary log lines.
+     * JSON keys whose value redeems a gift card: CTX's `number`, `pin`,
+     * `barcodeUrl`, `barcodeContent` and `redeemUrl`, PiggyCards' `claimCode`,
+     * `claimPin`, `claimLink` and `barcodelink`. JSON only: as `key=` some of
+     * these names are too common in ordinary log lines ([redemptionTextValue]
+     * covers the rest).
      */
     private val REDEMPTION_KEYS = listOf(
-        "number", "pin", "barcodeUrl", "barcodelink", "redeemUrl", "redeemUrlChallenge",
-        "claimCode", "claimPin", "claimLink"
+        "number", "pin", "cardNumber", "cardPin", "barcodeUrl", "barcodeContent", "barcodelink", "redeemUrl",
+        "redeemUrlChallenge", "claimCode", "claimPin", "claimLink"
+    )
+
+    /** JSON keys of a swap's amounts, addresses and memo, as Maya and SwapKit spell them. */
+    private val SWAP_KEYS = listOf(
+        "sellAmount", "expectedBuyAmount", "expectedBuyAmountMaxSlippage", "expectedAmountOut", "expected_amount_out",
+        "recommendedMinAmountIn", "recommended_min_amount_in", "input_amount", "output_amount", "fromAmount",
+        "toAmount", "amount_from", "destination", "destinationAddress", "sourceAddress", "targetAddress",
+        "depositAddress", "inboundAddress", "inbound_address", "refundAddress", "refund_address", "fromAddress",
+        "from_address", "toAddress", "to_address", "vaultAddress", "memo"
     )
 
     /** Headers that carry a credential. [HttpLoggingInterceptor.redactHeader] takes each of them. */
@@ -76,7 +96,17 @@ object CredentialRedactor {
         RegexOption.IGNORE_CASE
     )
     private val jsonValue = jsonValue(SECRET_KEYS)
-    private val redemptionJsonValue = jsonValue(REDEMPTION_KEYS)
+    private val privateJsonValue = Regex(
+        "\"(${alternation(REDEMPTION_KEYS + SWAP_KEYS)})\"\\s*:\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\d[\\d.]{3,})",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** A gift card value in a data class's text or a `name: value` list. */
+    private val redemptionTextValue = Regex(
+        "\\b(cardNumber|cardPin|claimCode|claimPin|barcodeContent|barcodeValue)(\\s*[=:]\\s*)" +
+            "(?!null\\b|N/A)[^,)\\s\"]+",
+        RegexOption.IGNORE_CASE
+    )
     private val formValue = Regex(
         "(?<![A-Za-z0-9_-])(${alternation(SECRET_KEYS)})=[^&\\s\"']+",
         RegexOption.IGNORE_CASE
@@ -97,8 +127,67 @@ object CredentialRedactor {
     /** An Imgur image URL whose last segment is the delete hash: `DELETE /3/image/<deletehash>`. */
     private val imgurImageUrl = Regex("(api\\.imgur\\.com/3/image/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
 
-    /** A URL, with its scheme and host as group 1 and the rest after it. */
-    private val urlPathAndQuery = Regex("(https?://[^/\\s?#]+)[^\\s]*", RegexOption.IGNORE_CASE)
+    /**
+     * A URL, its slashes escaped or not: the scheme, any `user:password@`, the
+     * host with its port, and the rest.
+     */
+    private val url = Regex(
+        "(https?:(?:\\\\?/){2})([^/\\\\\\s?#\"'@]*@)?([^/\\\\\\s?#\"'@]+)([^\\s\"']*)",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** [url], percent-encoded inside another link, as the `r=` of a payment link. */
+    private val encodedUrl = Regex(
+        "(https?%3A%2F%2F)((?:(?!%2F)[^&\\s\"'])*?(?:%40|@))?((?:(?!%2F|%3F)[^&\\s\"'])+)([^&\\s\"']*)",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** A payment link's Bluetooth address and session. */
+    private val bluetoothPaymentUrl = Regex("\\b(bt:)[0-9A-F]{12}[^\\s\"']*", RegexOption.IGNORE_CASE)
+
+    /** The gift card services, whose order path ends in the order number that support looks up. */
+    private val giftCardApiHost = Regex("(?:staging\\.)?spend\\.ctx\\.com|api\\.piggy\\.cards", RegexOption.IGNORE_CASE)
+    private val orderPath = Regex("^(/(?:dash/v1/)?(?:gift-cards|orders)/[A-Za-z0-9-]{1,64})(?=\\?|#|$)")
+
+    /**
+     * Log lines of released versions that printed private data after a fixed
+     * text: raw scanned input and links, Coinbase's tokens, gift card barcodes
+     * and numbers, and swap amounts, addresses and memos. The fixed text stays
+     * and the rest of the line is masked. The line that replaced one of these
+     * is worded differently, so it stays readable in a report.
+     */
+    private val privateLineTail = Regex(
+        "(" + listOf(
+            "lastCoinbase(?:Access|Refresh)Token [-=]+",
+            "Processing deep link:",
+            "Found deep link in key '[^']*':",
+            "problem processing",
+            "got invalid (?:bitcoin )?(?:uri|address):",
+            "cannot base64url-decode:",
+            "saving barcode for:",
+            "ScanBarcode returned null:",
+            "Failed to resize and decode barcode:",
+            "Failed to save barcode for(?! card \\d)",
+            "commitSwapTransaction\\([^,)\\s]*",
+            "\\bquote(?: =|:|\\.amount)",
+            "found an error:",
+            "setting amount:",
+            "onContinueClicked: amount(?! of )",
+            "DEX buy: (?:receive screen|continue) for asset=\\S+(?= sellAmount=)",
+            "deposit address changed on route refresh:",
+            "createBuyOrder failed:",
+            "swapkit deposit:",
+            "swapkit max sell(?:: quoting the measured max deposit| aborted:)(?=[^\\r\\n]*\\d)",
+            "swapkit fee skipped: type=\\S+(?= amount=)",
+            "swapkit track\\((?:[0-9a-fA-F]{64}(?=\\)))?(?=[^)]*\\)(?: HTTP \\d+)?:)",
+            "swapkit \\w+\\([^)]*\\):",
+            "non-Maya deposit route returned a memo; not encoding it:",
+            "maya swap deposit \\S+ failed shape verification:",
+            "maya swap deposit \\S+: broadcasting(?= \\()"
+        ).joinToString("|") + ")[^\\r\\n]+"
+    )
+
+    private const val REDACTED_TAIL = " $MASK"
 
     /** The exchangerate-api.com URL, whose first path segment after `/v6/` is the API key. */
     private val exchangeRateApiKey = Regex("(exchangerate-api\\.com/v6/)[A-Za-z0-9]+", RegexOption.IGNORE_CASE)
@@ -106,38 +195,58 @@ object CredentialRedactor {
 
     /** A credential's JSON key ending a line, its value on the next. */
     private val danglingJsonKey =
-        Regex("\"(${alternation(SECRET_KEYS + REDEMPTION_KEYS)})\"\\s*:\\s*$", RegexOption.IGNORE_CASE)
+        Regex("\"(${alternation(SECRET_KEYS + REDEMPTION_KEYS + SWAP_KEYS)})\"\\s*:\\s*$", RegexOption.IGNORE_CASE)
     private val firstJsonString = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
-        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|imgur|osk|pk|" +
-            "signup|aggcode|exchangerate|" +
-            "number|pin|claim|barcode|redeem",
+        "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|osk|pk|signup|aggcode|" +
+            "https?[:%]|\\bbt:|number|pin|claim|barcode|redeem|amount|address|destination|memo|quote|swap|" +
+            "deep link|problem processing|got invalid|found an error|createBuyOrder",
         RegexOption.IGNORE_CASE
     )
 
     /**
-     * Returns [text] with every credential value replaced by [MASK], and every
-     * gift card redemption value too unless [maskRedemptionValues] is false
-     * (a live log on a test network, see [LogPrivacy.fullDetail]).
+     * Returns [text] with its private data replaced by [MASK] and its URLs cut
+     * to their host. With [credentialsOnly], for a live log on a test network
+     * (see [LogPrivacy.fullDetail]), only credentials are masked.
      */
     @JvmStatic
     @JvmOverloads
-    fun redact(text: String, maskRedemptionValues: Boolean = true): String {
+    fun redact(text: String, credentialsOnly: Boolean = false): String {
         if (!mayContainSecret.containsMatchIn(text)) {
             return text
         }
-        var result = jsonValue.replace(text) { "\"${it.groupValues[1]}\":\"$MASK\"" }
-        if (maskRedemptionValues) {
-            result = redemptionJsonValue.replace(result) { "\"${it.groupValues[1]}\":\"$MASK\"" }
-        }
+        var result = if (credentialsOnly) dropUrlUsers(text) else redactPrivateData(text)
+        result = jsonValue.replace(result) { "\"${it.groupValues[1]}\":\"$MASK\"" }
         result = headerValue.replace(result) { "${it.groupValues[1]}: $MASK" }
         result = formValue.replace(result) { "${it.groupValues[1]}=$MASK" }
         result = encodedFormValue.replace(result) { "${it.groupValues[1]}%3D$MASK" }
         result = imgurImageUrl.replace(result) { "${it.groupValues[1]}$MASK" }
         result = exchangeRateApiKey.replace(result) { "${it.groupValues[1]}$MASK" }
         return bearerValue.replace(result) { "Bearer $MASK" }
+    }
+
+    /** What rule 6.1 keeps off a mainnet log besides credentials. */
+    private fun redactPrivateData(text: String): String {
+        var result = privateLineTail.replace(text) { it.groupValues[1] + REDACTED_TAIL }
+        result = privateJsonValue.replace(result) { "\"${it.groupValues[1]}\":\"$MASK\"" }
+        result = redemptionTextValue.replace(result) { "${it.groupValues[1]}${it.groupValues[2]}$MASK" }
+        result = bluetoothPaymentUrl.replace(result) { "${it.groupValues[1]}$MASK" }
+        result = encodedUrl.replace(result) { it.groupValues[1] + it.groupValues[3] }
+        return hostOnlyUrls(result)
+    }
+
+    /** Cuts every URL to its scheme and host; a gift card order's path stays, for its order number. */
+    private fun hostOnlyUrls(text: String) = url.replace(text) {
+        val (scheme, _, host, rest) = it.destructured
+        val order = if (giftCardApiHost.matches(host)) orderPath.find(rest)?.value.orEmpty() else ""
+        scheme + host + order
+    }
+
+    private fun dropUrlUsers(text: String): String {
+        val plain = url.replace(text) { it.groupValues[1] + it.groupValues[3] + it.groupValues[4] }
+        return encodedUrl.replace(plain) { it.groupValues[1] + it.groupValues[3] + it.groupValues[4] }
     }
 
     /**
@@ -168,35 +277,53 @@ object CredentialRedactor {
     /**
      * The HTTP logger every client in the app uses: one policy (rule 6.10).
      *
-     * Full bodies when [fullDetail], which a caller passes only for a service
-     * whose test backend it is talking to on a test network
-     * ([LogPrivacy.fullDetail]), or when a developer sets `httpBodyLogging=true`
-     * in local.properties ([developerOverride], debug builds only). Otherwise
-     * request lines only (method, URL, status, timing). Never decided by
-     * `BuildConfig.DEBUG`: `prodDebug` is mainnet on the live services.
+     * A call logs its method, the server's scheme and host, and the status and time, or the
+     * failure's type. Never a path, query, header, body or the server's reason phrase.
      *
-     * Credentials are masked in every case, and gift card redemption values
-     * unless bodies are logged in full. [hostOnlyUrls] logs each URL as its
-     * scheme and host, for a client whose paths are private, such as payment
-     * invoices. [sink] is the caller's slf4j logger, so every client writes to
-     * both wallet.log and logcat.
+     * Full bodies only in a debug build ([debugBuild]) for a caller that passes [fullDetail],
+     * because it talks to a service's test backend on a test network ([LogPrivacy.fullDetail]);
+     * or when a developer sets `httpBodyLogging=true` in local.properties ([developerOverride],
+     * debug builds only). With the override alone, which may be mainnet, [redact] masks everything
+     * private; on a test backend it masks credentials only.
+     *
+     * [sink] is the caller's slf4j logger, so every client writes to both wallet.log and logcat.
      */
     @JvmStatic
     @JvmOverloads
     fun httpLoggingInterceptor(
         fullDetail: Boolean,
-        hostOnlyUrls: Boolean = false,
+        debugBuild: Boolean = BuildConfig.DEBUG,
         developerOverride: Boolean = BuildConfig.HTTP_BODY_LOGGING,
         sink: HttpLoggingInterceptor.Logger
-    ): HttpLoggingInterceptor {
-        val bodies = fullDetail || developerOverride
-        val shortenUrls = hostOnlyUrls && !bodies
+    ): Interceptor {
+        val testBackend = fullDetail && debugBuild
+        if (!testBackend && !developerOverride) {
+            return HostAndResultLogger(sink)
+        }
         return HttpLoggingInterceptor { message ->
-            val text = if (shortenUrls) urlPathAndQuery.replace(message) { it.groupValues[1] } else message
-            sink.log(redact(text, maskRedemptionValues = !bodies))
+            sink.log(redact(message, credentialsOnly = testBackend))
         }.apply {
-            level = if (bodies) HttpLoggingInterceptor.Level.BODY else HttpLoggingInterceptor.Level.BASIC
+            level = HttpLoggingInterceptor.Level.BODY
             SECRET_HEADERS.forEach { redactHeader(it) }
+        }
+    }
+
+    /** Logs the server and the outcome of each call, nothing else. */
+    private class HostAndResultLogger(private val sink: HttpLoggingInterceptor.Logger) : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val request = chain.request()
+            val call = "${request.method} ${request.url.scheme}://${request.url.host}"
+            sink.log("--> $call")
+            val start = System.nanoTime()
+            fun elapsed() = "${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)}ms"
+            val response = try {
+                chain.proceed(request)
+            } catch (e: Exception) {
+                sink.log("<-- FAILED $call (${elapsed()}): ${e.javaClass.simpleName}")
+                throw e
+            }
+            sink.log("<-- ${response.code} $call (${elapsed()})")
+            return response
         }
     }
 }

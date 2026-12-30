@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.more
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService
+import de.schildbach.wallet.util.LogFiles
 import de.schildbach.wallet.service.platform.sdk.ReportParityBreakdown
 import de.schildbach.wallet.service.platform.sdk.StoredParityBreakdown
 import de.schildbach.wallet.service.platform.sdk.parityBreakdownReportSection
@@ -306,6 +307,45 @@ class ContactSupportViewModelTest {
         }
     }
 
+    /** A full or broken cache costs the attachments, never the text sections. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun anUnusableCache_keepsTheTextSections_andRedactsThem() {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        try {
+            val application = mockk<WalletApplication>(relaxed = true) {
+                every { isSafeModeRetryInProgress } returns false
+                every { isWalletLoadDegraded } returns false
+                every { wallet } returns null
+                // A file where the cache directory should be: nothing can be created under it.
+                every { cacheDir } returns tmp.newFile("not-a-directory")
+                every { filesDir } returns tmp.root
+                every { noBackupFilesDir } returns tmp.root
+            }
+            val viewModel = viewModel(application)
+            viewModel.stackTrace = "java.io.IOException: GET https://u:p@pay.example/i/private?token=t1"
+
+            val (text, attachments) = runBlocking {
+                viewModel.createReportOrFallback(
+                    "My password=typed by me",
+                    collectDeviceInfo = false,
+                    collectInstalledPackages = false,
+                    collectApplicationLog = true,
+                    collectWalletDump = false
+                )
+            }
+
+            assertTrue(text, text.startsWith("My password=typed by me\n"))
+            assertTrue(text, text.contains("[report directory not collected: "))
+            assertTrue(text, text.contains("=== stack trace ===\n\njava.io.IOException: GET https://pay.example\n"))
+            assertTrue(text, text.contains("=== launch breadcrumbs ==="))
+            assertFalse(text, text.contains("report generation failed"))
+            assertTrue(attachments.isEmpty())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
     /** The backstop: createReport failing outright still yields a report to send. */
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
@@ -313,10 +353,10 @@ class ContactSupportViewModelTest {
         Dispatchers.setMain(Dispatchers.Unconfined)
         try {
             val application = mockk<WalletApplication>(relaxed = true) {
-                every { isSafeModeRetryInProgress } returns false
+                // The view model's own read, then the report's.
+                every { isSafeModeRetryInProgress } returns false andThenThrows SecurityException("refused")
                 every { isWalletLoadDegraded } returns false
                 every { wallet } returns null
-                every { cacheDir } throws SecurityException("no cache dir")
             }
             val viewModel = viewModel(application)
 
@@ -345,10 +385,9 @@ class ContactSupportViewModelTest {
         Dispatchers.setMain(Dispatchers.Unconfined)
         try {
             val application = mockk<WalletApplication>(relaxed = true) {
-                every { isSafeModeRetryInProgress } returns false
+                every { isSafeModeRetryInProgress } returns false andThenThrows OutOfMemoryError("heap")
                 every { isWalletLoadDegraded } returns false
                 every { wallet } returns null
-                every { cacheDir } throws OutOfMemoryError("heap")
             }
             val viewModel = viewModel(application)
 
@@ -405,6 +444,28 @@ class ContactSupportViewModelTest {
         // The cut lands inside line1, whose remainder is dropped.
         assertEquals(dest, copyTail(source, dest, maxBytes = 8))
         assertEquals("line2\n", dest.readText())
+    }
+
+    @Test
+    fun copyTail_keepsALineThatFitsExactly() {
+        val source = tmp.newFile("exact.log").apply { writeText("line1\nline2\n") }
+        val dest = File(tmp.root, "sdk-exact.log")
+
+        // The cut lands on line2's first byte.
+        copyTail(source, dest, maxBytes = 6)
+
+        assertEquals("line2\n", dest.readText())
+    }
+
+    @Test
+    fun copyTail_staysWithinTheLimit_whenMaskingMakesTheTextLonger() {
+        val source = tmp.newFile("grows.log").apply { writeText("otp=1\n".repeat(100)) }
+        val dest = File(tmp.root, "sdk-grows.log")
+
+        copyTail(source, dest, maxBytes = 300)
+
+        assertTrue("${dest.length()} bytes", dest.length() in 1..300)
+        assertTrue(dest.readLines().all { it == "otp=$MASK" })
     }
 
     @Test
@@ -477,6 +538,58 @@ class ContactSupportViewModelTest {
         assertFalse(expired.exists())
         assertFalse(legacy.exists())
         assertTrue(recent.exists())
+    }
+
+    @Test
+    fun pruneReportDirs_removesExpiredReports_withoutANewOne() {
+        val root = File(tmp.root, "report")
+        val expired = newReportDir(root).also { File(it, "wallet.log").writeText("old") }
+        val recent = newReportDir(root)
+        expired.setLastModified(System.currentTimeMillis() - REPORT_RETENTION_MS - 1_000)
+
+        pruneReportDirs(root)
+
+        assertEquals(listOf(recent), root.listFiles()?.toList())
+        pruneReportDirs(File(tmp.root, "never-created"))
+    }
+
+    @Test
+    fun reportLogFiles_takesBothDirectories_newestFirst_withDistinctNames() {
+        val live = tmp.newFolder("live")
+        val legacy = tmp.newFolder("legacy")
+        val old = File(legacy, "wallet.log").apply { writeText("old"); setLastModified(1_000_000) }
+        val new = File(live, "wallet.log").apply { writeText("new"); setLastModified(2_000_000) }
+        File(live, "empty.log").createNewFile()
+
+        assertEquals(listOf(new to "wallet.log", old to "older-wallet.log"), reportLogFiles(live, legacy))
+        assertEquals(listOf(new to "wallet.log"), reportLogFiles(live, File(tmp.root, "gone")))
+    }
+
+    @Test
+    fun legacyLogs_areDeletedOnceAsOldAsTheOldestArchive() {
+        val legacy = tmp.newFolder("legacy-log")
+        val now = System.currentTimeMillis()
+        val day = 24L * 60 * 60 * 1000
+        val expired = File(legacy, "wallet.0.log.gz").apply { writeText("a") }
+        expired.setLastModified(now - (LogFiles.MAX_HISTORY_DAYS + 1) * day)
+        val kept = File(legacy, "wallet.log").apply { writeText("b") }
+        kept.setLastModified(now - day)
+
+        LogFiles.pruneLegacy(legacy, now)
+        assertEquals(listOf(kept), legacy.listFiles()?.toList())
+
+        LogFiles.pruneLegacy(legacy, now + LogFiles.MAX_HISTORY_DAYS * day)
+        assertFalse(legacy.exists())
+    }
+
+    /** The provider may serve report copies, never the live log or an older version's. */
+    @Test
+    fun fileProvider_servesNoLogDirectory() {
+        val paths = listOf(File("res/xml/file_provider.xml"), File("wallet/res/xml/file_provider.xml"))
+            .first { it.exists() }.readText()
+
+        assertTrue(paths.contains("path=\"report/\""))
+        assertFalse(paths.contains("<files-path") || paths.contains("<root-path") || paths.contains("log"))
     }
 
     @Test

@@ -98,6 +98,7 @@ import org.dash.wallet.common.services.ReceiveAddressUnavailableException;
 import org.dash.wallet.common.services.TransactionMetadataProvider;
 import org.dash.wallet.common.services.analytics.AnalyticsService;
 import org.dash.wallet.common.transactions.TransactionWrapperFactory;
+import de.schildbach.wallet.service.work.ReportCleanupWorker;
 import de.schildbach.wallet.transactions.WalletTransactionFilter;
 import org.dash.wallet.common.transactions.TransactionWrapper;
 import org.dash.wallet.features.exploredash.ExploreSyncWorker;
@@ -183,6 +184,7 @@ import de.schildbach.wallet.util.AtomicFileWriter;
 import de.schildbach.wallet.util.CrashReporter;
 import de.schildbach.wallet.util.DeferredWalletLoad;
 import de.schildbach.wallet.util.FriendKeyChainLookahead;
+import de.schildbach.wallet.util.LogFiles;
 import de.schildbach.wallet.util.LogMarkerFilter;
 import de.schildbach.wallet.util.MnemonicCodeExt;
 import de.schildbach.wallet.util.ProcessExitReasons;
@@ -560,6 +562,7 @@ public class WalletApplication extends MultiDexApplication
         StartupBreadcrumbs.init(getFilesDir(), ProcessExitReasons.previousExitOrNull(this));
 
         runStartupStage(StartupBreadcrumbs.STAGE_LOGGING_INITIALIZED, "LOGGING_INITIALIZED", this::initLogging);
+        ReportCleanupWorker.cleanUpAtStart(this);
         // WHY THE PREVIOUS PROCESS DIED (LMK / ANR / crash / user) — asked of the
         // system as soon as the log file appender exists, answered on a daemon
         // thread. A reaped process leaves NOTHING in its own log; this is the only
@@ -1752,17 +1755,19 @@ public class WalletApplication extends MultiDexApplication
 
     @SuppressWarnings("ResultOfMethodCallIgnored")
     private void initLogging() {
-        // create log dir
-        final File logDir = new File(getFilesDir(), "log");
-        logDir.mkdir();
+        // The live log is private to the app: see LogFiles.
+        final File logDir = LogFiles.liveDir(this);
+        logDir.mkdirs();
 
-        // migrate old logs
+        // Logs of very old versions join those of the version before this one.
+        final File legacyLogDir = LogFiles.legacyDir(this);
         final File oldLogDir = getDir("log", MODE_PRIVATE);
         if (oldLogDir.exists()) {
+            legacyLogDir.mkdir();
             //noinspection ConstantConditions
             for (final File logFile : oldLogDir.listFiles())
                 if (logFile.isFile() && logFile.length() > 0)
-                    logFile.renameTo(new File(logDir, logFile.getName()));
+                    logFile.renameTo(new File(legacyLogDir, logFile.getName()));
             oldLogDir.delete();
         }
 
@@ -1785,7 +1790,7 @@ public class WalletApplication extends MultiDexApplication
         rollingPolicy.setContext(context);
         rollingPolicy.setParent(fileAppender);
         rollingPolicy.setFileNamePattern(logDir.getAbsolutePath() + "/wallet.%i.%d{yyyy-MM-dd,UTC}.log.gz");
-        rollingPolicy.setMaxHistory(20);
+        rollingPolicy.setMaxHistory(LogFiles.MAX_HISTORY_DAYS);
         rollingPolicy.setMaxFileSize(FileSize.valueOf("10MB"));
         rollingPolicy.setTotalSizeCap(FileSize.valueOf("200MB"));
         rollingPolicy.start();

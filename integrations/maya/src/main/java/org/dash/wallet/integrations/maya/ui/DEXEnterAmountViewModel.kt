@@ -38,6 +38,7 @@ import org.dash.wallet.common.ui.enter_amount.processAmountKeyInput
 import org.dash.wallet.common.util.Constants
 import org.dash.wallet.integrations.maya.R
 import org.dash.wallet.integrations.maya.api.SwapProvider
+import org.dash.wallet.integrations.maya.api.swapErrorForLog
 import org.dash.wallet.integrations.maya.model.Amount
 import org.dash.wallet.integrations.maya.model.CurrencyInputType
 import org.dash.wallet.integrations.maya.payments.MayaCurrencyList
@@ -341,12 +342,7 @@ class DEXEnterAmountViewModel @Inject constructor(
                 }
                 is ResponseResource.Failure -> {
                     val error = result.throwable.message
-                    log.info(
-                        "onContinueClicked: amount {} {} rejected: {}",
-                        sellAmount,
-                        asset,
-                        error
-                    )
+                    log.info("onContinueClicked: amount of {} rejected: {}", asset, swapErrorForLog(error))
                     // A below-minimum rejection is the one reason we can name: the provider says so
                     // explicitly (SwapKit's per-provider `…AmountTooSmall`), so show the backend's
                     // own below-minimum copy — the user's fix is to raise the amount. Every other

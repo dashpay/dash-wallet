@@ -47,7 +47,7 @@ class RemoteDataSource @Inject constructor() {
             .callTimeout(20.seconds.toJavaDuration())
             .readTimeout(20.seconds.toJavaDuration())
             .also { client ->
-                // Maya and the rate services are live on every network: request lines only (rule 6.10).
+                // Maya and the rate services are live on every network: server and result only (rule 6.10).
                 client.addInterceptor(CredentialRedactor.httpLoggingInterceptor(fullDetail = false) { log.info(it) })
             }.build()
     }

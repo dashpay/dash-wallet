@@ -90,7 +90,7 @@ abstract class MayaModule {
                 .callTimeout(20.seconds.toJavaDuration())
                 .readTimeout(20.seconds.toJavaDuration())
                 .addInterceptor(SwapKitAuthInterceptor(SwapKitConstants.API_KEY))
-                // SwapKit is live on every network, and quotes carry addresses: request lines only (rule 6.10).
+                // SwapKit is live on every network, and quotes carry addresses: server and result only (rule 6.10).
                 .addInterceptor(
                     CredentialRedactor.httpLoggingInterceptor(fullDetail = false) {
                         LoggerFactory.getLogger("SwapKitEndpoint").info(it)

@@ -100,8 +100,14 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val logFullDetail: Boolean
         get() = LogPrivacy.fullDetail(walletData.networkId)
 
+    @Volatile
+    private var lastOrderStatusLogged: String? = null
+
     companion object {
         private val log = LoggerFactory.getLogger(GiftCardDetailsViewModel::class.java)
+
+        internal fun orderStatusLine(service: String, orderId: String?, txid: String, status: GiftCardStatus?) =
+            "$service order $orderId for tx $txid: ${status ?: "no card returned"}"
     }
 
     lateinit var transactionId: String
@@ -214,6 +220,18 @@ class GiftCardDetailsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Logs the order number with its transaction and status, which support needs to look a purchase
+     * up with the provider. The screen polls, so only a change is logged.
+     */
+    private fun logOrderStatus(service: String, orderId: String?, txid: String, status: GiftCardStatus?) {
+        val line = orderStatusLine(service, orderId, txid, status)
+        if (line != lastOrderStatusLogged) {
+            lastOrderStatusLogged = line
+            log.info(line)
+        }
+    }
+
     private suspend fun fetchGiftCardInfo(txid: String) = withContext(Dispatchers.IO) {
         val metadata = metadataProvider.getTransactionMetadata(txid)
         when (metadata?.service) {
@@ -231,14 +249,18 @@ class GiftCardDetailsViewModel @Inject constructor(
                     return@withContext
                 }
 
+                var orderId: String? = null
                 try {
-                    val orderId = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).firstOrNull()?.note
+                    orderId = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).firstOrNull()?.note
                     val giftCards = if (orderId != null) {
                         ctxSpendRepository.getGiftCard(orderId)
                     } else {
                         ctxSpendRepository.getGiftCardByTxId(TxIds.toBase58(txid))
                     }
                     val giftCard = giftCards.firstOrNull()
+                    // A card restored from the network has no order number of its own.
+                    orderId = orderId ?: giftCard?.id
+                    logOrderStatus(ServiceName.CTXSpend, orderId, txid, giftCard?.status)
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -325,7 +347,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             GiftCardStatus.REJECTED, GiftCardStatus.EXPIRED -> {
                                 val expired = giftCard.status == GiftCardStatus.EXPIRED
                                 val outcome = if (expired) "expired" else "rejected"
-                                log.error("CTXSpend returned error: $outcome")
+                                log.error("CTX order {} for tx {} is {}", giftCard.id, txid, outcome)
                                 analyticsService.logError(
                                     CTXSpendException("CTXSpend returned error: $outcome", giftCard, ""),
                                     "CTX returned error: $outcome ${
@@ -367,7 +389,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             return@withContext
                         }
                         cancelTicker()
-                        log.error("CTXSpend returned null gift card")
+                        log.error("CTX returned no gift card for order {}, tx {}", orderId, txid)
                         uiState.value.copy(
                             queries = uiState.value.queries + 1,
                             error = CTXSpendException(
@@ -390,7 +412,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                         return@withContext
                     }
                     cancelTicker()
-                    log.error("Failed to fetch gift card info", ex)
+                    log.error("Failed to fetch gift card info for order {}, tx {}", orderId, txid, ex)
                     _uiState.update { it.copy(error = ex) }
                 }
             }
@@ -422,6 +444,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 try {
                     val giftCards = piggyCardsRepository.getGiftCard(orderId)
                     val giftCard = giftCards.firstOrNull()
+                    logOrderStatus(ServiceName.PiggyCards, orderId, txid, giftCard?.status)
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -541,7 +564,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             }
 
                             GiftCardStatus.REJECTED -> {
-                                log.error("PiggyCards returned error: rejected")
+                                log.error("PiggyCards order {} for tx {} is rejected", orderId, txid)
                                 analyticsService.logError(
                                     CTXSpendException("PiggyCards returned error: rejected", giftCard, ""),
                                     "PiggyCards returned error: rejected ${
@@ -583,7 +606,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             return@withContext
                         }
                         cancelTicker()
-                        log.error("PiggyCards returned null gift card")
+                        log.error("PiggyCards returned no gift card for order {}, tx {}", orderId, txid)
                         uiState.value.copy(
                             queries = uiState.value.queries + 1,
                             error = CTXSpendException(
@@ -606,7 +629,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                         return@withContext
                     }
                     cancelTicker()
-                    log.error("Failed to fetch gift card info", ex)
+                    log.error("Failed to fetch gift card info for order {}, tx {}", orderId, txid, ex)
                     _uiState.update { it.copy(error = ex) }
                 }
             }

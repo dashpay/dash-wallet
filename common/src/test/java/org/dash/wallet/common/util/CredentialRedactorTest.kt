@@ -27,11 +27,19 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.dash.wallet.common.util.CredentialRedactor.MASK
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class CredentialRedactorTest {
+    private val txId = "3f".repeat(32)
+
+    /** As a support report and a mainnet log are redacted. */
     private fun redact(text: String) = CredentialRedactor.redact(text)
+
+    /** As a live log on a test network is redacted. */
+    private fun live(text: String) = CredentialRedactor.redact(text, credentialsOnly = true)
 
     @Test
     fun jsonTokens_areMasked_forEveryServicesSpelling() {
@@ -68,7 +76,8 @@ class CredentialRedactorTest {
     @Test
     fun loginCodes_areMasked_inFormQueryAndJson_butANumericStatusIsNot() {
         assertEquals("code=$MASK&grant_type=authorization_code", redact("code=c1&grant_type=authorization_code"))
-        assertEquals("--> GET https://x.test/cb?code=$MASK&state=9", redact("--> GET https://x.test/cb?code=c1&state=9"))
+        assertEquals("--> GET https://x.test", redact("--> GET https://x.test/cb?code=c1&state=9"))
+        assertEquals("--> GET https://x.test/cb?code=$MASK&state=9", live("--> GET https://x.test/cb?code=c1&state=9"))
         // CTX's email verification.
         assertEquals(
             "{\"email\":\"a@b.c\",\"code\":\"$MASK\"}",
@@ -84,7 +93,7 @@ class CredentialRedactorTest {
         assertEquals("{\"deletehash\":\"$MASK\"}", redact("{\"deletehash\":\"dh1\"}"))
         assertEquals(
             "imgur: response: ImgurImg(id=i1, deletehash=$MASK link=https://i.imgur.com/i1.png)",
-            redact("imgur: response: ImgurImg(id=i1, deletehash=dh1, link=https://i.imgur.com/i1.png)")
+            live("imgur: response: ImgurImg(id=i1, deletehash=dh1, link=https://i.imgur.com/i1.png)")
         )
     }
 
@@ -92,7 +101,7 @@ class CredentialRedactorTest {
     fun imgurDeleteUrl_isMasked() {
         assertEquals(
             "imgur: delete failed (https://api.imgur.com/3/image/$MASK): timeout",
-            redact("imgur: delete failed (https://api.imgur.com/3/image/dh1AbC): timeout")
+            live("imgur: delete failed (https://api.imgur.com/3/image/dh1AbC): timeout")
         )
     }
 
@@ -113,7 +122,7 @@ class CredentialRedactorTest {
         )
         assertEquals(
             "https://x.onelink.me/a?af_dp=dashpay%3A%2F%2Finvite%3Fdu%3Dbob%26osk%3D$MASK%26bh%3D12",
-            redact("https://x.onelink.me/a?af_dp=dashpay%3A%2F%2Finvite%3Fdu%3Dbob%26osk%3D00aa11bb%26bh%3D12")
+            live("https://x.onelink.me/a?af_dp=dashpay%3A%2F%2Finvite%3Fdu%3Dbob%26osk%3D00aa11bb%26bh%3D12")
         )
     }
 
@@ -149,7 +158,7 @@ class CredentialRedactorTest {
         // A test network's live log keeps them, but never a credential.
         assertEquals(
             "{\"number\":\"6006-1234\",\"accessToken\":\"$MASK\"}",
-            CredentialRedactor.redact("{\"number\":\"6006-1234\",\"accessToken\":\"a1\"}", maskRedemptionValues = false)
+            live("{\"number\":\"6006-1234\",\"accessToken\":\"a1\"}")
         )
     }
 
@@ -181,7 +190,7 @@ class CredentialRedactorTest {
     @Test
     fun textWithoutCredentials_isUnchanged() {
         val lines = listOf(
-            "--> POST https://api.ctx.com/api/gift-cards (120-byte body)",
+            "--> POST https://spend.ctx.com (120-byte body)",
             "{\"tokens\":[{\"symbol\":\"DASH\"}],\"token_type\":\"Bearer\"}",
             "SDK balance 12345 duffs, source=sdk",
             ""
@@ -193,7 +202,11 @@ class CredentialRedactorTest {
     fun httpLoggingInterceptor_masksBodiesAndHeaders_beforeTheSinkSeesThem() {
         val logged = mutableListOf<String>()
         val client = OkHttpClient.Builder()
-            .addInterceptor(CredentialRedactor.httpLoggingInterceptor(fullDetail = true, developerOverride = false) { logged += it })
+            .addInterceptor(
+                CredentialRedactor.httpLoggingInterceptor(true, debugBuild = true, developerOverride = false) {
+                    logged += it
+                }
+            )
             .addInterceptor { chain ->
                 // Stands in for the server: answers a refresh with new tokens.
                 Response.Builder()
@@ -231,7 +244,7 @@ class CredentialRedactorTest {
         val logged = mutableListOf<String>()
         val client = OkHttpClient.Builder()
             .addInterceptor(
-                CredentialRedactor.httpLoggingInterceptor(fullDetail = true, developerOverride = false) {
+                CredentialRedactor.httpLoggingInterceptor(true, debugBuild = true, developerOverride = false) {
                     logged += it
                 }
             )
@@ -308,50 +321,211 @@ class CredentialRedactorTest {
             .execute().use { it.body?.string() }
     }
 
-    @Test
-    fun httpLoggingInterceptor_onMainnet_logsTheRequestLine_andNoBody() {
+    /** The text [logOneCall] leaves in the log under one combination of the policy's inputs. */
+    private fun loggedText(fullDetail: Boolean, debugBuild: Boolean, developerOverride: Boolean): String {
         val logged = mutableListOf<String>()
-
-        logOneCall(CredentialRedactor.httpLoggingInterceptor(fullDetail = false, developerOverride = false) { logged += it })
-
-        val text = logged.joinToString("\n")
-        assertTrue(text, text.contains("--> GET https://api.example.test/gift-cards/g1"))
-        assertTrue(text, text.contains("<-- 200"))
-        assertFalse(text, text.contains("6006-1234"))
-        assertFalse(text, text.contains("accessToken"))
+        logOneCall(
+            CredentialRedactor.httpLoggingInterceptor(fullDetail, debugBuild, developerOverride) { logged += it }
+        )
+        return logged.joinToString("\n")
     }
 
     @Test
-    fun httpLoggingInterceptor_developerOverride_logsBodies_butStillMasksCredentials() {
+    fun httpLoggingInterceptor_logsOnlyTheServerAndTheResult_byDefault() {
+        // Mainnet in any build, and a test network in a release build.
+        listOf(
+            loggedText(fullDetail = false, debugBuild = true, developerOverride = false),
+            loggedText(fullDetail = false, debugBuild = false, developerOverride = false),
+            loggedText(fullDetail = true, debugBuild = false, developerOverride = false)
+        ).forEach { text ->
+            val lines = text.lines()
+            assertEquals(text, 2, lines.size)
+            assertEquals("--> GET https://api.example.test", lines[0])
+            assertTrue(text, lines[1].matches(Regex("<-- 200 GET https://api\\.example\\.test \\(\\d+ms\\)")))
+        }
+    }
+
+    @Test
+    fun httpLoggingInterceptor_logsAFailuresTypeOnly_andRethrowsIt() {
         val logged = mutableListOf<String>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(CredentialRedactor.httpLoggingInterceptor(false, false, false) { logged += it })
+            .addInterceptor { throw IOException("no route to /invoice/private") }
+            .build()
 
-        logOneCall(CredentialRedactor.httpLoggingInterceptor(fullDetail = false, developerOverride = true) { logged += it })
+        val thrown = assertThrows(IOException::class.java) {
+            client.newCall(Request.Builder().url("https://u:p@pay.example.test/invoice/private").build()).execute()
+        }
 
+        assertEquals("no route to /invoice/private", thrown.message)
         val text = logged.joinToString("\n")
-        assertTrue(text, text.contains("6006-1234"))
-        assertFalse(text, text.contains("\"a1\""))
+        assertTrue(text, text.contains("<-- FAILED GET https://pay.example.test"))
+        assertTrue(text, text.contains("IOException"))
+        assertFalse(text, text.contains("private") || text.contains("u:p"))
+    }
+
+    @Test
+    fun httpLoggingInterceptor_developerOverrideOnMainnet_logsBodies_withPrivateValuesMasked() {
+        val text = loggedText(fullDetail = false, debugBuild = true, developerOverride = true)
+
+        assertTrue(text, text.contains("\"number\":\"$MASK\""))
+        assertFalse(text, text.contains("6006-1234") || text.contains("\"a1\""))
+        assertFalse("URLs stay host-only: $text", text.contains("/gift-cards"))
     }
 
     @Test
     fun exchangeRateApiKey_isMaskedInAUrl() {
         assertEquals(
             "--> GET https://v6.exchangerate-api.com/v6/$MASK/latest/USD",
-            redact("--> GET https://v6.exchangerate-api.com/v6/cb83a189f4780ccfde2883d6/latest/USD")
+            live("--> GET https://v6.exchangerate-api.com/v6/cb83a189f4780ccfde2883d6/latest/USD")
         )
     }
 
     @Test
-    fun httpLoggingInterceptor_hostOnlyUrls_dropsThePathAndQuery() {
-        val logged = mutableListOf<String>()
+    fun orderNumbers_andTransactionIds_surviveRedaction_whileTheCardNextToThemIsMasked() {
+        // The app's own lines, for both providers.
+        listOf(
+            "CTXSpendRepository - CTX order 8f1c2d3e-1111-4a5b-9c8d-1234567890ab created: unpaid",
+            "PiggyCardsRepository - PiggyCards order 104233 created",
+            "GiftCardDetailsViewModel - CTXSpend order 8f1c2d3e-1111-4a5b-9c8d-1234567890ab for tx $txId: PAID",
+            "PiggyCards returned no gift card for order 104233, tx $txId",
+            "saving 2 gift cards for tx $txId, order [104233]"
+        ).forEach { assertEquals(it, redact(it)) }
 
-        logOneCall(
-            CredentialRedactor.httpLoggingInterceptor(fullDetail = false, hostOnlyUrls = true, developerOverride = false) {
-                logged += it
-            }
+        assertEquals(
+            "{\"id\":\"104233\",\"number\":\"$MASK\",\"pin\":\"$MASK\"}",
+            redact("{\"id\":\"104233\",\"number\":\"6006491234567890\",\"pin\":\"4321\"}")
         )
+        // 12.1.1's request lines named the order in the path.
+        assertEquals(
+            "--> GET https://spend.ctx.com/gift-cards/8f1c2d3e-1111",
+            redact("--> GET https://spend.ctx.com/gift-cards/8f1c2d3e-1111?x=1")
+        )
+        assertEquals(
+            "<-- 200 https://api.piggy.cards/dash/v1/orders/104233 (90ms)",
+            redact("<-- 200 https://api.piggy.cards/dash/v1/orders/104233 (90ms)")
+        )
+    }
 
-        val text = logged.joinToString("\n")
-        assertTrue(text, text.contains("--> GET https://api.example.test"))
-        assertFalse(text, text.contains("gift-cards"))
+    @Test
+    fun aUrlUnderAnOrder_isNotAnOrderNumber() {
+        assertEquals("https://spend.ctx.com", redact("https://spend.ctx.com/gift-cards/8f1c2d3e/barcode"))
+        assertEquals("https://evil.example", redact("https://evil.example/gift-cards/8f1c2d3e"))
+    }
+
+    @Test
+    fun giftCardValues_ofOlderLogs_areMasked() {
+        assertEquals("{\"barcodeContent\":\"$MASK\"}", redact("{\"barcodeContent\":\"6006491234567890\"}"))
+        assertEquals("cardNumber: $MASK", redact("cardNumber: 6006491234567890"))
+        assertEquals("cardPin: N/A", redact("cardPin: N/A"))
+        listOf(
+            "CTXSpend: saving barcode for: https://b.example/6006491234567890.png",
+            "PiggyCards: saving barcode for: https://b.example/6006491234567890.png",
+            "ScanBarcode returned null: https://b.example/6006491234567890.png",
+            "Failed to resize and decode barcode: https://b.example/6006491234567890.png",
+            "Failed to save barcode for 6006491234567890"
+        ).forEach { assertFalse(redact(it), redact(it).contains("600649")) }
+        assertEquals("Failed to save barcode for card 0", redact("Failed to save barcode for card 0"))
+    }
+
+    @Test
+    fun urls_areCutToTheirHost_andNeverKeepAUserAndPassword() {
+        assertEquals("send tx to https://pay.example", redact("send tx to https://u:p@pay.example/i/ab12"))
+        assertEquals("host https://1.2.3.4:1443 up", redact("host https://1.2.3.4:1443 up"))
+        assertEquals("(submitted to https://pay.example", redact("(submitted to https://pay.example/i/ab12)"))
+        assertEquals("a https:\\/\\/pay.example", redact("a https:\\/\\/pay.example\\/i\\/ab12"))
+        assertEquals("zenledger: https://app.zenledger.io", redact("zenledger: https://app.zenledger.io/import/ab12"))
+        assertEquals("invite = https://dashpay.onelink.me", redact("invite = https://dashpay.onelink.me/Xy12/ab"))
+        assertEquals("trying to send tx to bt:$MASK", redact("trying to send tx to bt:AABBCCDDEEFF/invoice/1234"))
+        // CryptoId's balance request carried an API key.
+        assertEquals("GET https://cryptoid.info", redact("GET https://cryptoid.info/dash/api.dws?q=x&key=k1"))
+        // A payment link percent-encodes its invoice.
+        assertEquals(
+            "dash:?r=https%3A%2F%2Fpay.example&x=1",
+            redact("dash:?r=https%3A%2F%2Fu%3Ap%40pay.example%2Fi%2Fab12&x=1")
+        )
+        // On a test network the URL stays, without its user and password.
+        assertEquals("GET https://pay.example/i/ab12", live("GET https://u:p@pay.example/i/ab12"))
+        assertEquals("r=https%3A%2F%2Fpay.example%2Fi", live("r=https%3A%2F%2Fu%3Ap%40pay.example%2Fi"))
+    }
+
+    @Test
+    fun rawScannedInput_andLinks_ofOlderLogs_areMasked() {
+        listOf(
+            "problem processing private-input",
+            "got invalid bitcoin uri: 'private-input'",
+            "got invalid uri: 'private-input'",
+            "got invalid address: 'private-input'",
+            "cannot base64url-decode: private-input",
+            "Processing deep link: private-input",
+            "Found deep link in key 'af_dp': private-input"
+        ).forEach { line ->
+            val out = redact(line)
+            assertFalse(out, out.contains("private-input"))
+            assertTrue(out, out.endsWith(MASK))
+        }
+        assertEquals("got invalid address", redact("got invalid address"))
+    }
+
+    @Test
+    fun coinbaseTokens_ofOlderLogs_areMasked() {
+        assertEquals(" --- lastCoinbaseAccessToken --- $MASK", redact(" --- lastCoinbaseAccessToken --- abc.def"))
+        assertEquals(" === lastCoinbaseRefreshToken === $MASK", redact(" === lastCoinbaseRefreshToken === r-1"))
+    }
+
+    @Test
+    fun swapAmounts_andDestinations_ofOlderLogs_areMasked() {
+        val address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+        listOf(
+            "commitSwapTransaction(t-1, SwapTradeUIModel(amount=1.2345, destinationAddress=$address)",
+            "quote = SwapQuote(expectedAmountOut=1.2345, memo==:BTC.BTC:$address)",
+            "quote: SwapQuote(expectedAmountOut=1.2345, destination=$address)",
+            "quote.amount 1.2345 vs 1.2345 $address",
+            "setting amount: 1.2345 DASH: $address",
+            "swapkit deposit: 1.2345 DASH to $address",
+            "swapkit max sell: quoting the measured max deposit 1.2345 (balance 1.2345) $address",
+            "swapkit max sell aborted: 1.2345 now depositable < quoted 1.2345 $address",
+            "onContinueClicked: amount 1.2345 BTC.BTC rejected: $address",
+            "DEX buy: receive screen for asset=BTC.BTC sellAmount=1.2345 deposit=$address",
+            "DEX buy: continue for asset=BTC.BTC sellAmount=1.2345 $address",
+            "deposit address changed on route refresh: $address -> $address 1.2345",
+            "createBuyOrder failed: cannot send 1.2345 to $address",
+            "found an error: 1.2345 is too low for $address",
+            "swapkit track($address) HTTP 500: {\"message\":\"1.2345\"}",
+            "swapkit track($address): java.io.IOException: 1.2345",
+            "swapkit postSwap(r-1): java.lang.IllegalStateException: 1.2345 $address",
+            "swapkit fee skipped: type=network amount=1.2345 asset=$address",
+            "non-Maya deposit route returned a memo; not encoding it: 1.2345 $address",
+            "maya swap deposit $txId failed shape verification: VOUT0 pays $address 1.2345",
+            "maya swap deposit $txId: broadcasting (1.2345 $address)",
+            "--> GET https://mayanode.mayachain.info/mayachain/quote/swap?amount=1.2345&destination=$address",
+            "maya: response: Response{code=200, url=https://mayanode.example/q?amount=1.2345&destination=$address}",
+            "{\"sellAmount\":\"1.2345\",\"destinationAddress\":\"$address\"}",
+            "{\"expected_amount_out\":1.2345,\"memo\":\"=:BTC.BTC:$address\"}"
+        ).forEach { line ->
+            val out = redact(line)
+            assertFalse(out, out.contains(address) || out.contains("1.2345"))
+            assertTrue(out, !line.contains(txId) || out.contains(txId))
+        }
+        assertEquals("swapkit track($txId $MASK", redact("swapkit track($txId) HTTP 500: {}"))
+    }
+
+    @Test
+    fun swapLines_ofThisVersion_stayReadable() {
+        listOf(
+            "commitSwapTransaction t-1: DASH -> BTC.BTC",
+            "maya: quote received, error: null",
+            "maya: response: HTTP 200",
+            "maya swap deposit $txId: broadcasting",
+            "maya swap deposit $txId has the wrong shape: VOUT0 pays $MASK",
+            "swapkit deposit started: DASH for BTC.BTC",
+            "swapkit max sell: quoting the measured max deposit",
+            "swapkit max sell aborted: less is depositable now than was quoted",
+            "swapkit track $txId HTTP 500, error: internalServerError",
+            "swapkit postSwap(r-1) failed: java.net.SocketTimeoutException: timeout",
+            "onContinueClicked: amount of BTC.BTC rejected: noRoutesFound",
+            "createBuyOrder failed, provider error: noRoutesFound",
+            "DEX buy: continue for asset=BTC.BTC"
+        ).forEach { assertEquals(it, redact(it)) }
     }
 }

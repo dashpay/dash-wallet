@@ -23,15 +23,17 @@ import java.net.URISyntaxException
 
 /**
  * How a log line may show the material rule 6.1 of docs/code-knowledge/06-security-and-logging.md
- * covers: gift card numbers and PINs, payment URLs, invitation material.
+ * covers.
  *
- * In full only on a test network (testnet, staging, devnet), where it has no value; on mainnet only
- * its length, or a URL's scheme and host. Service credentials (tokens, passwords, one-time codes,
- * API keys) are never logged on any network, and do not go through here.
+ * Gift card numbers, PINs and barcode links are shown in full only on a test network (testnet,
+ * staging, devnet), where they have no value; on mainnet only their length, or a link's scheme and
+ * host. A link that gives access to something (payment, invitation) is shortened on every network:
+ * the network of a scanned invoice is not known until it has been fetched. Service credentials
+ * (tokens, passwords, one-time codes, API keys) are never logged, and do not go through here.
  */
 object LogPrivacy {
     /**
-     * Whether 6.1 material may be logged in full on [networkId]: only on a known Dash test network,
+     * Whether gift card values may be logged in full on [networkId]: only on a known Dash test network,
      * testnet (which staging builds use too) or a devnet (`org.dash.dev`, `org.dash.dev.<name>`).
      * Any other id, unknown or mainnet, is treated as mainnet. Never decided by `BuildConfig.DEBUG`:
      * a mainnet debug build (`prodDebug`) uses the live services.
@@ -49,9 +51,13 @@ object LogPrivacy {
         else -> "<${value.length} chars>"
     }
 
-    /** [url] as a log line may show it: in full when [fullDetail], otherwise its scheme and host. */
+    /**
+     * [url] as a log line may show it: its scheme and host, without any `user:password@`. In full
+     * only for a gift card's link when [fullDetail].
+     */
     @JvmStatic
-    fun url(url: String?, fullDetail: Boolean): String {
+    @JvmOverloads
+    fun url(url: String?, fullDetail: Boolean = false): String {
         if (url == null) return "null"
         if (fullDetail) return url
         return try {

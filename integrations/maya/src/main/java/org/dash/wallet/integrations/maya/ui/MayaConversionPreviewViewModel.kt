@@ -261,11 +261,7 @@ class MayaConversionPreviewViewModel @Inject constructor(
                     // the explorer link point at an intent that never receives funds (MO-983).
                     val committedTrade = result.value
                     if (committedTrade.vaultAddress != swapTradeUIModel.vaultAddress) {
-                        log.info(
-                            "deposit address changed on route refresh: {} -> {}",
-                            swapTradeUIModel.vaultAddress,
-                            committedTrade.vaultAddress
-                        )
+                        log.info("deposit address changed on route refresh")
                     }
                     commitSwapTradeSuccessState.value = SendTransactionToWalletParams(
                         committedTrade.amount,

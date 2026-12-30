@@ -523,7 +523,6 @@ class ConvertViewViewModel @Inject constructor(
         _enteredAmount.value = amount
         setAmount(amount, selectedPickerCurrency, isLocalized)
         savedStateHandle[KEY_AMOUNT] = this.amount.copy()
-        log.info("setting amount: {} {}: {}", amount, selectedPickerCurrency, this.amount)
     }
 
     fun getAmountValue(currency: CurrencyInputType): String = amount.getValue(currency).toString()

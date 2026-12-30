@@ -29,6 +29,7 @@ import de.schildbach.wallet.database.dao.BlockchainStateDao
 import de.schildbach.wallet.database.entity.BlockchainIdentityConfig
 import de.schildbach.wallet.database.entity.IdentityCreationState
 import de.schildbach.wallet.service.DashjDiagnosticSyncState
+import de.schildbach.wallet.service.work.ReportCleanupWorker
 import de.schildbach.wallet.transactions.TaxBitExporter
 import de.schildbach.wallet.ui.more.connections.ConnectAvailability
 import de.schildbach.wallet.ui.more.connections.DashConnectRepository
@@ -233,9 +234,9 @@ class ToolsViewModel @Inject constructor(
                     val csvContent = exporter.exportString()
                     // Its own directory per export, like a support report: an app
                     // that received an earlier export keeps its grant to that URI,
-                    // and must not read a later export through it. newReportDir
-                    // removes directories older than a day, so the cache cannot fill.
-                    val reportDir = newReportDir(File(cacheDir, "report"))
+                    // and must not read a later export through it. Deleted after a day.
+                    val reportDir = newReportDir(ReportCleanupWorker.reportsRoot(cacheDir))
+                    ReportCleanupWorker.schedule(walletApplication)
                     // Deterministic, human-readable name ENDING in .csv. The old
                     // createTempFile put random digits before the suffix
                     // (`transaction-history.867…4894.csv`), and share-sheet

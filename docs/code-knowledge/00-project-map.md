@@ -517,7 +517,8 @@ file's naming, comment density, and idiom").
 - SLF4J API + `logback-android` (`wallet/build.gradle:102-105`); 362 `LoggerFactory.getLogger(X::class.java)` in a
   `companion object { private val log = … }`; 12 `android.util.Log` stragglers.
 - Configured in code, `WalletApplication.initLogging()` (`WalletApplication.java:1504-1600`): root **INFO** (debug
-  lines are dropped), rolling `files/log/wallet.log` (10 MB, 20 days, 200 MB cap), logcat appender,
+  lines are dropped), rolling `no_backup/log/wallet.log` (`LogFiles`; private, never shared; 10 MB, 20 days,
+  200 MB cap), logcat appender,
   `LogMarkerFilter`, noisy dashj quorum/InstantSend loggers forced to WARN, `PeerTimeoutDumpThrottle` turbo filter,
   and `NativeLogBridge` copying the Rust `DashSDK` logcat tag into `wallet.log` so support reports include it.
 - Level use in `wallet/src`: info 1,274, warn 859, error 342, debug 71. Use `{}` placeholders.
