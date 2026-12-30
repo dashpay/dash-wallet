@@ -126,7 +126,8 @@ class ConnectionsFragment : Fragment() {
             host != null && !host.walletLocked.value && !host.lockScreenDisplayed && foreground.isDeviceAvailable()
         }
         viewModel.bindWalletLockState(host?.walletLocked ?: kotlinx.coroutines.flow.MutableStateFlow(true)) {
-            host?.walletLockGeneration ?: -1L
+            // Also a lock that came up on another screen of the app.
+            host?.let { it.walletLockGeneration + it.lockCount } ?: -1L
         }
 
         if (savedInstanceState == null) {

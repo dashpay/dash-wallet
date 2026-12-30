@@ -27,26 +27,33 @@ import de.schildbach.wallet.ui.payments.send.externalSendRequiresPin
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.ui.LockScreenHost
 
 /**
  * Asks for the PIN or biometrics before a `connect` or `sign` request is approved, as a payment does under
  * Advanced Security: biometrics only below the user's limit, and with Spending Confirmation off, no second
- * time on the same sheet. One instance for each sheet.
+ * time on the same sheet until the wallet locks. One instance for each sheet.
  */
 class ConnectAuthenticator(private val authentication: AuthenticationManager, private val config: Configuration) {
-    private var wasAuthenticated = false
+    /** The [LockScreenHost.lockCount] of the last authentication: a lock since then ends it. */
+    private var authenticatedAt: Long? = null
     private var wasPinOnly = false
 
     /** Whether the user may go on. [alwaysPin] asks for the PIN whatever the settings and what came before. */
     suspend fun authenticate(activity: FragmentActivity, amount: Dash, alwaysPin: Boolean = false): Boolean {
+        val locks = (activity as? LockScreenHost)?.lockCount
         val pinOnly = alwaysPin || externalSendRequiresPin(amount, config.biometricLimit)
-        val covered = wasAuthenticated && !alwaysPin && (wasPinOnly || !pinOnly)
+        val covered = isCurrent(activity) && !alwaysPin && (wasPinOnly || !pinOnly)
         if (covered && !config.spendingConfirmationEnabled) return true
         if (authentication.authenticate(activity, pinOnly) == null) return false
-        wasAuthenticated = true
+        authenticatedAt = locks
         wasPinOnly = pinOnly
-        return true
+        return isCurrent(activity)
     }
+
+    /** Whether the wallet has not locked, in any activity, since the user last authenticated here. */
+    fun isCurrent(activity: FragmentActivity): Boolean =
+        authenticatedAt != null && authenticatedAt == (activity as? LockScreenHost)?.lockCount
 
     @EntryPoint
     @InstallIn(SingletonComponent::class)

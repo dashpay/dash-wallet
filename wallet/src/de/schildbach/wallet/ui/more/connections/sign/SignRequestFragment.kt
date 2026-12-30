@@ -100,10 +100,12 @@ class SignRequestFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        // Read now: the view model it creates is what keeps another request out.
+        val uiState = viewModel.uiState
         val host = host ?: return
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                combine(viewModel.uiState, host.walletLocked) { state, _ -> state }.collect { state ->
+                combine(uiState, host.walletLocked) { state, _ -> state }.collect { state ->
                     if (!isUnlocked) {
                         dialog()?.dismissAllowingStateLoss()
                         return@collect
@@ -123,7 +125,7 @@ class SignRequestFragment : Fragment() {
         }
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                combine(viewModel.uiState, host.walletLocked) { state, locked ->
+                combine(uiState, host.walletLocked) { state, locked ->
                     state.declinedReturnUrl?.takeUnless { locked }
                 }.distinctUntilChanged().collectLatest { url ->
                     if (url != null && isUnlocked) askToReturn(host, url)
@@ -153,7 +155,11 @@ class SignRequestFragment : Fragment() {
             val needed = viewModel.approval() ?: return@launch
             if (!authenticator.authenticate(host, needed.amount, needed.needsPin)) return@launch
             // What was authenticated is what is approved: the sheet can change behind the prompt.
-            if (viewModel.approval() == needed) viewModel.approve { !host.isDestroyed && host.isUnlocked() }
+            if (viewModel.approval() == needed) {
+                viewModel.approve {
+                    !host.isDestroyed && host.isUnlocked() && authenticator.isCurrent(host)
+                }
+            }
         }
     }
 

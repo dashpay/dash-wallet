@@ -25,20 +25,25 @@ import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.money.Dash
 import org.dash.wallet.common.services.AuthenticationManager
+import org.dash.wallet.common.ui.LockScreenHost
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectAuthenticatorTest {
-    private val activity = mockk<FragmentActivity>()
+    private var locks = 5L
+    private val activity = mockk<FragmentActivity>(moreInterfaces = arrayOf(LockScreenHost::class)) {
+        every { (this@mockk as LockScreenHost).lockCount } answers { locks }
+    }
 
     /** Whether each prompt accepted only the PIN. */
     private val prompts = mutableListOf<Boolean>()
     private var answer: String? = "1234"
     private val authentication = mockk<AuthenticationManager> {
-        coEvery { authenticate(activity, capture(prompts)) } answers { answer }
+        coEvery { authenticate(activity, capture(prompts)) } answers { duringPrompt(); answer }
     }
+    private var duringPrompt: () -> Unit = {}
     private var confirmsSpending = true
     private val config = mockk<Configuration> {
         every { biometricLimit } returns 0.5f
@@ -62,6 +67,21 @@ class ConnectAuthenticatorTest {
         confirmsSpending = false
         assertFalse(authenticator.authenticate(activity, Dash(0)))
         assertEquals(2, prompts.size)
+    }
+
+    @Test
+    fun `a lock ends what was authenticated before or during it`() = runTest {
+        confirmsSpending = false
+        assertFalse(authenticator.isCurrent(activity))
+        assertTrue(authenticator.authenticate(activity, Dash(0)))
+        assertTrue(authenticator.isCurrent(activity))
+        locks++
+        assertFalse(authenticator.isCurrent(activity))
+        duringPrompt = { locks++ }
+        assertFalse("locked behind the prompt", authenticator.authenticate(activity, Dash(0)))
+        duringPrompt = {}
+        assertTrue(authenticator.authenticate(activity, Dash(0)))
+        assertEquals("each asked again", 3, prompts.size)
     }
 
     @Test
