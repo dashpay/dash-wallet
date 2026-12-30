@@ -86,21 +86,22 @@ class ProfilePictureHelper {
         }
 
         /**
-         * The RAW bytes of the avatar at [pictureUrl] — the same file
-         * [avatarHashAndFingerprint] hashes, so a SHA-256 of the result equals
-         * the profile's `avatarHash`. Needed by the Kotlin-SDK profile write,
-         * which computes the avatar hash + perceptual fingerprint Rust-side
-         * from the raw image instead of taking the app's precomputed pair.
+         * The RAW bytes of the avatar a profile names with [pictureUrl]. Needed
+         * by the Kotlin-SDK profile write, which computes the avatar hash +
+         * perceptual fingerprint Rust-side from the raw image instead of taking
+         * the app's precomputed pair.
+         *
+         * The image is fetched from [avatarSourceUri], the address every screen
+         * that shows the picture loads it from.
          *
          * BLOCKING (Glide's future) and bounded by [AVATAR_FETCH_TIMEOUT_SECONDS]
          * — background threads only. Returns null on any failure/timeout; the
-         * caller then falls back to the dashj profile path, which carries the
-         * precomputed digest instead.
+         * profile write then does not publish the picture.
          */
         fun avatarBytesBlocking(context: Context, pictureUrl: Uri): ByteArray? = try {
             Glide.with(context)
                 .asFile()
-                .load(pictureUrl)
+                .load(avatarSourceUri(pictureUrl))
                 .submit()
                 .get(AVATAR_FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .readBytes()
@@ -108,6 +109,15 @@ class ProfilePictureHelper {
             log.warn("failed to fetch raw avatar bytes", e)
             null
         }
+
+        /**
+         * Where the image of a profile picture is fetched from: [pictureUrl]
+         * without the crop rectangle the app keeps in it ([setPicZoomParameter]).
+         * That parameter is the wallet's own note, not part of the image's
+         * address, and a server that refuses unknown query parameters would
+         * refuse the download with it.
+         */
+        fun avatarSourceUri(pictureUrl: Uri): Uri = removePicZoomParameter(pictureUrl)
 
         fun setPicZoomParameter(uri: Uri, newValue: String): Uri {
             return setUriParameter(uri, ZOOM_PARAM_KEY, newValue)
