@@ -342,9 +342,12 @@ Several classifications **message-match** SDK error text because the SDK lacks t
 - **Writes:** `SdkDashPayWrites` (contact requests, profiles), called from `PlatformDocumentBroadcastService`
   (`service/platform/PlatformBroadcastService.kt`). Both have **no legacy route and no flag**
   (`USE_KOTLIN_SDK_DASHPAY_WRITES` now only counts towards the binder's eligibility). The profile write:
-  `NotBroadcast` throws `ProfileNotSentException` (nothing was submitted; `UpdateProfileWorker` reports the failure
-  and the edit screen offers the retry), `Ambiguous` throws the SDK's error, and after a confirmed write nothing may
-  fail it: the profile is read back under the 30 s cap, and one that could not be read is left to the contact sync.
+  `NotBroadcast` throws `ProfileNotSentException` (nothing was submitted), which `UpdateProfileWorker` writes again
+  up to 5 times, 10 s apart, inside one run (`retryingWhileNotSent`; the More screen's retry has no profile to
+  send, and retrying the work would upload a picture again). `Ambiguous` throws the SDK's error and is never
+  retried. After a confirmed write nothing may fail it: the profile is read back under the 30 s cap, and one that
+  could not be read is left to the contact sync. A row with no `createdAt` is "not seen", not "none published":
+  Platform is asked, and the profile is created only when it says there is none (unknown is not sent).
   A text or picture passed as null is **kept as published** by an update (the SDK lays the set fields over the
   published document), so an update cannot remove one. A picture goes out only with its image bytes, which the SDK
   computes both digests from: without them the update of a profile that already publishes the same picture URL names

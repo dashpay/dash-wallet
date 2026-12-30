@@ -35,9 +35,11 @@ import de.schildbach.wallet.ui.dashpay.utils.GoogleDriveService
 import de.schildbach.wallet.ui.dashpay.utils.preferDisplayLabel
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
+import de.schildbach.wallet.service.platform.ProfileNotSentException
 import de.schildbach.wallet.service.work.BaseWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.bitcoinj.crypto.KeyCrypterException
 import org.bouncycastle.crypto.params.KeyParameter
@@ -76,6 +78,45 @@ class UpdateProfileWorker @AssistedInject constructor(
         const val KEY_CREATED_AT = "UpdateProfileRequestWorker.CREATED_AT"
         const val KEY_LOCAL_AVATAR_URL_TO_UPLOAD = "UpdateProfileRequestWorker.AVATAR_URL_TO_UPLOAD"
         const val KEY_UPLOAD_SERVICE = "UpdateProfileRequestWorker.UPLOAD_SERVICE"
+
+        /** How often a profile that was not sent is written again within one run of the work. */
+        const val MAX_NOT_SENT_RETRIES = 5
+
+        /** The pause before a profile that was not sent is written again. */
+        const val NOT_SENT_RETRY_DELAY_MS = 10_000L
+
+        /**
+         * Runs [attempt], and again after [delayMs] each time it reports that the profile was
+         * not sent ([ProfileNotSentException]), [maxRetries] times at most; the last such
+         * failure is thrown.
+         *
+         * Nothing was submitted by an attempt that ends that way, so writing again is safe, and
+         * its usual causes pass on their own: the SDK wallet's bind and identity scan are
+         * started by the attempt that was refused, and a picture that could not be downloaded
+         * is fetched again. Nothing else would make the write again: the retry on the More
+         * screen has no profile to send. Any other failure may have submitted the profile and
+         * is thrown at once.
+         *
+         * The attempts stay inside one run of the work, so a picture the run uploaded is not
+         * uploaded again, as it would be if the work itself were retried.
+         */
+        internal suspend fun <T> retryingWhileNotSent(
+            maxRetries: Int = MAX_NOT_SENT_RETRIES,
+            delayMs: Long = NOT_SENT_RETRY_DELAY_MS,
+            attempt: suspend () -> T
+        ): T {
+            var retries = 0
+            while (true) {
+                try {
+                    return attempt()
+                } catch (e: ProfileNotSentException) {
+                    if (retries >= maxRetries) throw e
+                    retries++
+                    log.info("profile not sent ({}); writing it again, retry {} of {}", e.reason, retries, maxRetries)
+                    delay(delayMs)
+                }
+            }
+        }
     }
 
     override suspend fun doWorkWithBaseProgress(): Result {
@@ -167,17 +208,6 @@ class UpdateProfileWorker @AssistedInject constructor(
             Pair(avatarHash, avatarFingerprint)
         }
 
-        // Nothing was uploaded from a local file, so pull the raw image from the
-        // avatar URL itself, the file the SDK's Rust-side digests are computed
-        // over. A failure leaves avatarBytes null: broadcastUpdatedProfile then
-        // writes the profile only if it is an update that keeps the published
-        // picture, and reports it as not sent otherwise.
-        if (avatarBytes == null && avatarUrl.isNotEmpty()) {
-            avatarBytes = withContext(Dispatchers.IO) {
-                ProfilePictureHelper.avatarBytesBlocking(applicationContext, avatarUrl.toUri())
-            }
-        }
-
         // getUniqueUsername() is the first key of the wrapper's usernameStatuses
         // map, which recoverUsernames() keys on the DPNS NORMALIZED label —
         // persisting it here replaced the profile's DISPLAY username with the
@@ -202,8 +232,20 @@ class UpdateProfileWorker @AssistedInject constructor(
         )
 
         return try {
-            val profileRequestResult =
+            val profileRequestResult = retryingWhileNotSent {
+                // Nothing was uploaded from a local file, so pull the raw image from the
+                // avatar URL itself, the file the SDK's Rust-side digests are computed
+                // over. A failure leaves avatarBytes null: broadcastUpdatedProfile then
+                // writes the profile only if it is an update that keeps the published
+                // picture, and reports it as not sent otherwise. Every attempt that still
+                // has no image fetches it again.
+                if (avatarBytes == null && avatarUrl.isNotEmpty()) {
+                    avatarBytes = withContext(Dispatchers.IO) {
+                        ProfilePictureHelper.avatarBytesBlocking(applicationContext, avatarUrl.toUri())
+                    }
+                }
                 platformBroadcastService.broadcastUpdatedProfile(dashPayProfile, encryptionKey, avatarBytes)
+            }
             Result.success(workDataOf(
                     KEY_USER_ID to profileRequestResult.userId
             ))

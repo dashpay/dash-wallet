@@ -24,6 +24,7 @@ import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.CastVoteResult
 import de.schildbach.wallet.service.platform.sdk.PlatformContactRequest
+import de.schildbach.wallet.service.platform.sdk.PlatformProfile
 import de.schildbach.wallet.service.platform.sdk.PublishedVerificationLink
 import de.schildbach.wallet.service.platform.sdk.SdkContactRequestQueries
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
@@ -49,6 +50,7 @@ import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dashj.platform.dashpay.callback.WalletSignerCallback
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import java.util.Optional
 import javax.inject.Inject
 
 interface PlatformBroadcastService {
@@ -60,8 +62,10 @@ interface PlatformBroadcastService {
      * on dashj.
      */
     /**
-     * Creates the DashPay profile of the wallet's identity (a [dashPayProfile] with no
-     * `createdAt`) or updates it, through the Kotlin SDK only. One attempt.
+     * Creates the DashPay profile of the wallet's identity or updates it, through the Kotlin SDK
+     * only. One attempt. A [dashPayProfile] with a `createdAt` is an update. One without is a
+     * profile the wallet has not seen: Platform is asked whether the identity has one, and it is
+     * created only when Platform says there is none.
      *
      * A text that is empty is not written: a new profile leaves it out, and an update leaves it
      * as published. [avatarBytes] is the image at the profile's `avatarUrl`; the SDK computes
@@ -386,13 +390,34 @@ class PlatformDocumentBroadcastService @Inject constructor(
 
         val displayName = dashPayProfile.displayName.ifEmpty { null }
         val publicMessage = dashPayProfile.publicMessage.ifEmpty { null }
-        val doCreate = dashPayProfile.createdAt == 0L
 
         // Opportunistic background (re)bind while the decrypt key is in scope, see
         // sendContactRequest. Whatever the Kotlin-SDK flags say: this write has no other client.
         sdkWalletBinder.bindForSdkOnlyWriteInBackground(WalletUnlock.EncryptionKey(encryptionKey))
 
-        val picture = pictureToWrite(ownUserId, dashPayProfile.avatarUrl.ifEmpty { null }, avatarBytes, doCreate)
+        // What Platform publishes for this identity. Read once at most, and only when the write
+        // depends on it. Null is unknown, not "no profile".
+        var publishedWasRead = false
+        var publishedProfile: Optional<PlatformProfile>? = null
+        val published: suspend () -> Optional<PlatformProfile>? = {
+            if (!publishedWasRead) {
+                publishedProfile = sdkProfileQueries.profileOfIdentityOrNull(ownUserId)
+                publishedWasRead = true
+            }
+            publishedProfile
+        }
+
+        // A row with no creation time is one the wallet has not seen a profile for. That is not
+        // "none is published": the profile may have been created a moment ago and not read
+        // back, or on another device. Creating it again would be refused, so Platform is asked.
+        val doCreate = dashPayProfile.createdAt == 0L && run {
+            val known = published() ?: throw ProfileNotSentException(
+                "the wallet has not seen a profile for the identity, and the published profile could not be read"
+            )
+            !known.isPresent
+        }
+
+        val picture = pictureToWrite(dashPayProfile.avatarUrl.ifEmpty { null }, avatarBytes, doCreate, published)
 
         // The Kotlin SDK is the only writer.
         val timer = AnalyticsTimer(
@@ -479,24 +504,25 @@ class PlatformDocumentBroadcastService @Inject constructor(
      * a profile whose published picture is the same URL: nothing about the picture is being
      * changed then. In every other such case, a new profile, a different or no published
      * picture, or a published profile that could not be read, nothing is written and
-     * [ProfileNotSentException] is thrown.
+     * [ProfileNotSentException] is thrown. [published] is what Platform publishes for the
+     * identity, null when that is unknown.
      */
     private suspend fun pictureToWrite(
-        ownUserId: String,
         avatarUrl: String?,
         avatarBytes: ByteArray?,
-        doCreate: Boolean
+        doCreate: Boolean,
+        published: suspend () -> Optional<PlatformProfile>?
     ): ProfilePicture? {
         if (avatarUrl == null) return null
         if (avatarBytes != null) return ProfilePicture(avatarUrl, avatarBytes)
         if (doCreate) throw ProfileNotSentException("the picture could not be downloaded")
 
         // Null is unknown, not "no profile": the published picture is not known to be this one.
-        val published = sdkProfileQueries.profileOfIdentityOrNull(ownUserId)
+        val publishedProfile = published()
             ?: throw ProfileNotSentException(
                 "the picture could not be downloaded, and the published profile could not be read"
             )
-        if (published.orElse(null)?.avatarUrl != avatarUrl) {
+        if (publishedProfile.orElse(null)?.avatarUrl != avatarUrl) {
             throw ProfileNotSentException("the picture could not be downloaded")
         }
         log.info("the picture could not be downloaded; it is the published one, so the update leaves it as it is")

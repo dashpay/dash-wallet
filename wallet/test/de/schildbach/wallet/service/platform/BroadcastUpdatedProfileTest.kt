@@ -143,19 +143,59 @@ class BroadcastUpdatedProfileTest {
         }
         // Stored here, so there is nothing to leave to the contact sync.
         verify(exactly = 0) { platformSyncService.requestContactUpdate() }
+        // A row with a creation time is an update: what is published is not asked for first.
+        coVerify(exactly = 1) { profiles.profileOfIdentityOrNull(ownUserId) }
+    }
+
+    // ── Create or update ─────────────────────────────────────────────────
+
+    /** A row with no creation time: the wallet has not seen a profile for the identity. */
+    private val notSeen = DashPayProfile(ownUserId, "alice", displayName = "Alice", publicMessage = "hello")
+
+    @Test
+    fun aProfileTheWalletHasNotSeen_isCreated_whenPlatformPublishesNone() = runTest {
+        coEvery { profiles.profileOfIdentityOrNull(ownUserId) } returnsMany listOf(
+            Optional.empty(), // what is published, before the write
+            Optional.of(committed) // the read-back
+        )
+
+        service().broadcastUpdatedProfile(notSeen, key, null)
+
+        coVerifyOrder {
+            profiles.profileOfIdentityOrNull(ownUserId)
+            writes.createOrUpdateProfile(ownUserId, "Alice", "hello", null, null, true)
+        }
     }
 
     @Test
-    fun aProfileWithNoCreationTime_isCreated_andOneWithItIsUpdated() = runTest {
-        val first = DashPayProfile(ownUserId, "alice", displayName = "Alice", publicMessage = "hello")
+    fun aProfileTheWalletHasNotSeen_isUpdated_whenPlatformPublishesOne() = runTest {
+        // Created a moment ago and not read back, or on another device: creating it again
+        // would be refused.
+        coEvery { profiles.profileOfIdentityOrNull(ownUserId) } returnsMany listOf(
+            Optional.of(published("")),
+            Optional.of(committed)
+        )
 
-        service().broadcastUpdatedProfile(first, key, null)
-        service().broadcastUpdatedProfile(edited, key, null)
+        service().broadcastUpdatedProfile(notSeen, key, null)
 
-        coVerifyOrder {
-            writes.createOrUpdateProfile(ownUserId, "Alice", "hello", null, null, true)
-            writes.createOrUpdateProfile(ownUserId, "Alice A.", null, null, null, false)
+        coVerify(exactly = 1) { writes.createOrUpdateProfile(ownUserId, "Alice", "hello", null, null, false) }
+    }
+
+    @Test
+    fun aProfileTheWalletHasNotSeen_isNotSent_whenWhatIsPublishedIsUnknown() = runTest {
+        // Unknown is neither "none published" (create) nor "one published" (update).
+        coEvery { profiles.profileOfIdentityOrNull(ownUserId) } returns null
+
+        try {
+            service().broadcastUpdatedProfile(notSeen, key, null)
+            fail("an unknown published profile decides neither create nor update")
+        } catch (e: ProfileNotSentException) {
+            assertEquals(
+                "the wallet has not seen a profile for the identity, and the published profile could not be read",
+                e.reason
+            )
         }
+        assertNothingWritten()
     }
 
     @Test
@@ -172,16 +212,41 @@ class BroadcastUpdatedProfileTest {
 
     @Test
     fun aPictureWithItsImage_isWrittenWithBoth_withoutAskingWhatIsPublished() = runTest {
-        for (createdAt in listOf(0L, 1700000000000L)) {
-            val profile = DashPayProfile(ownUserId, "alice", avatarUrl = pictureUrl, createdAt = createdAt)
+        val profile = DashPayProfile(ownUserId, "alice", avatarUrl = pictureUrl, createdAt = 1700000000000L)
 
-            service().broadcastUpdatedProfile(profile, key, image)
+        service().broadcastUpdatedProfile(profile, key, image)
 
-            coVerify(exactly = 1) {
-                writes.createOrUpdateProfile(ownUserId, null, null, pictureUrl, image, createdAt == 0L)
-            }
-        }
-        // One read per write: the read-back. The published profile was not asked for first.
+        coVerify(exactly = 1) { writes.createOrUpdateProfile(ownUserId, null, null, pictureUrl, image, false) }
+        // One read: the read-back. The published profile was not asked for first.
+        coVerify(exactly = 1) { profiles.profileOfIdentityOrNull(ownUserId) }
+    }
+
+    @Test
+    fun aNewProfile_withAPictureAndItsImage_isCreatedWithBoth() = runTest {
+        val profile = DashPayProfile(ownUserId, "alice", avatarUrl = pictureUrl)
+        coEvery { profiles.profileOfIdentityOrNull(ownUserId) } returnsMany listOf(
+            Optional.empty(),
+            Optional.of(committed)
+        )
+
+        service().broadcastUpdatedProfile(profile, key, image)
+
+        coVerify(exactly = 1) { writes.createOrUpdateProfile(ownUserId, null, null, pictureUrl, image, true) }
+    }
+
+    @Test
+    fun whatIsPublished_isReadOnceAtMostBeforeTheWrite() = runTest {
+        // A row with no creation time and a picture without its image both ask what is
+        // published. One answer serves both, so they cannot disagree.
+        val profile = DashPayProfile(ownUserId, "alice", avatarUrl = pictureUrl)
+        coEvery { profiles.profileOfIdentityOrNull(ownUserId) } returnsMany listOf(
+            Optional.of(published(pictureUrl)), // before the write
+            Optional.of(committed) // the read-back
+        )
+
+        service().broadcastUpdatedProfile(profile, key, null)
+
+        coVerify(exactly = 1) { writes.createOrUpdateProfile(ownUserId, null, null, null, null, false) }
         coVerify(exactly = 2) { profiles.profileOfIdentityOrNull(ownUserId) }
     }
 
@@ -247,8 +312,9 @@ class BroadcastUpdatedProfileTest {
     }
 
     @Test
-    fun aNewProfile_withAPictureButNoImage_isNotSent_withoutAskingWhatIsPublished() = runTest {
+    fun aNewProfile_withAPictureButNoImage_isNotSent() = runTest {
         val profile = DashPayProfile(ownUserId, "alice", avatarUrl = pictureUrl)
+        coEvery { profiles.profileOfIdentityOrNull(ownUserId) } returns Optional.empty()
 
         try {
             service().broadcastUpdatedProfile(profile, key, null)
@@ -256,7 +322,6 @@ class BroadcastUpdatedProfileTest {
         } catch (e: ProfileNotSentException) {
             assertEquals("the picture could not be downloaded", e.reason)
         }
-        coVerify(exactly = 0) { profiles.profileOfIdentityOrNull(any()) }
         assertNothingWritten()
     }
 
