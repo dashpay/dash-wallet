@@ -113,7 +113,7 @@
     <string name="dashpay_sign_master_title">This changes who controls your identity.</string>
     <string name="dashpay_sign_master_message">Whoever holds a master key can take over your identity.</string>
     <string name="dashpay_sign_risk_adds_master">It adds a master key. Whoever holds it can lock you out of your identity for good.</string>
-    <string name="dashpay_sign_risk_adds_unlimited">It adds a key with no limits. Whoever holds it can spend your identity’s credits or tokens and act as you.</string>
+    <string name="dashpay_sign_risk_adds_unlimited">It adds a key that works with every contract. Whoever holds it can spend your identity’s credits or tokens and act as you.</string>
     <string name="dashpay_sign_risk_disables_master">It turns off a master key. Without another one that you hold, nobody can change your identity’s keys again.</string>
     <string name="dashpay_sign_risk_shield">It moves credits to a shielded address that the wallet cannot see. If the address is not yours, you cannot get them back.</string>
     <string name="dashpay_sign_risk_gives_away">It gives away something you own, such as a username. You cannot take it back.</string>

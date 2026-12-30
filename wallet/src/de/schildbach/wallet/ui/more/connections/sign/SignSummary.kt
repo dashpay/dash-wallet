@@ -117,8 +117,11 @@ data class KeyDetails(
 ) {
     val isMaster: Boolean get() = securityLevel == SecurityLevel.MASTER
 
-    /** An expiry alone does not limit what the key can do until then. */
-    val isUnlimited: Boolean get() = bounds == null && budgetCredits == null
+    /**
+     * Only a contract limits what a key can do: a budget counts credits, not tokens, and can be as high as the
+     * app likes, and an expiry limits nothing until then.
+     */
+    val isUnlimited: Boolean get() = bounds == null
 
     /** A transfer key, or any key at this level, can move the identity's credits. */
     val canSpend: Boolean get() = purpose == KeyPurpose.TRANSFER || securityLevel == SecurityLevel.CRITICAL

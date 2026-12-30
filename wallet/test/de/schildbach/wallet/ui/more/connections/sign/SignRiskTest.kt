@@ -51,13 +51,15 @@ class SignRiskTest {
             SignEffect.KeyAdded(key(level = SecurityLevel.CRITICAL)),
             SignEffect.KeyAdded(key(KeyPurpose.TRANSFER, SecurityLevel.CRITICAL)),
             // Until it expires it can do as much as any other.
-            SignEffect.KeyAdded(key(level = SecurityLevel.CRITICAL, expiresAt = 5))
+            SignEffect.KeyAdded(key(level = SecurityLevel.CRITICAL, expiresAt = 5)),
+            // A budget counts no tokens, and one this high limits nothing at all.
+            SignEffect.KeyAdded(key(KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, budget = ten)),
+            SignEffect.KeyAdded(key(level = SecurityLevel.CRITICAL, budget = BigInteger.TWO.pow(64) - BigInteger.ONE))
         )
         assertRisk(
             null,
             SignEffect.KeyAdded(key()),
             SignEffect.KeyAdded(key(level = SecurityLevel.CRITICAL, bounds = KeyBounds.Contract(""))),
-            SignEffect.KeyAdded(key(KeyPurpose.TRANSFER, SecurityLevel.CRITICAL, budget = ten)),
             SignEffect.KeyDisabled(key(level = SecurityLevel.CRITICAL)),
             SignEffect.KeyLimits(5, key(), ten, null)
         )
