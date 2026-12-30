@@ -144,9 +144,9 @@ class DashPaySignUriTest {
     }
 
     @Test
-    fun `the transition may be at most 20 KiB`() {
-        assertEquals(20_480, parse(link(st = encode(ByteArray(20_480)))).transition.size)
-        refused(link(st = encode(ByteArray(20_481))))
+    fun `the transition may be at most 20410 bytes`() {
+        assertEquals(20_410, parse(link(st = encode(ByteArray(20_410)))).transition.size)
+        refused(link(st = encode(ByteArray(20_411))))
     }
 
     @Test

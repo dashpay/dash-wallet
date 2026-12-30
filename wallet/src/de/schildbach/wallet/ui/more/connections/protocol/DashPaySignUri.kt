@@ -137,7 +137,9 @@ class SignUriException(
 object DashPaySignUri {
     const val VERB = "sign"
     private const val VERSION = "2"
-    private const val MAX_TRANSITION_BYTES = 20_480
+
+    /** The signed transition may have 20,480 bytes, of which this leaves 70 for the signature (DIP-0036). */
+    private const val MAX_TRANSITION_BYTES = 20_410
     private const val MAX_TRANSITION_CHARS = (MAX_TRANSITION_BYTES * 4 + 2) / 3
     private const val MAX_EXP_DIGITS = 11
     private const val MAX_ID_CHARS = 45
