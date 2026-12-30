@@ -57,6 +57,26 @@ suspend fun WalletDataProvider.freshReceiveAddressStringOffMain(): String =
 suspend fun WalletDataProvider.currentReceiveAddressStringOffMain(): String =
     withContext(Dispatchers.IO) { currentReceiveAddressStringLive() }
 
+/** [WalletDataProvider.reserveRefundAddressString] OFF the calling thread. */
+suspend fun WalletDataProvider.reserveRefundAddressStringOffMain(reservationId: String): String =
+    withContext(Dispatchers.IO) { reserveRefundAddressString(reservationId) }
+
+/** [WalletDataProvider.assignRefundAddress] OFF the calling thread. */
+suspend fun WalletDataProvider.assignRefundAddressOffMain(reservationId: String, orderId: String): Boolean =
+    withContext(Dispatchers.IO) { assignRefundAddress(reservationId, orderId) }
+
+/** [WalletDataProvider.cancelRefundAddress] OFF the calling thread. */
+suspend fun WalletDataProvider.cancelRefundAddressOffMain(reservationId: String) =
+    withContext(Dispatchers.IO) { cancelRefundAddress(reservationId) }
+
+/** [WalletDataProvider.holdRefundAddress] OFF the calling thread. */
+suspend fun WalletDataProvider.holdRefundAddressOffMain(address: String, orderId: String) =
+    withContext(Dispatchers.IO) { holdRefundAddress(address, orderId) }
+
+/** [WalletDataProvider.releaseRefundAddress] OFF the calling thread. */
+suspend fun WalletDataProvider.releaseRefundAddressOffMain(address: String, orderId: String) =
+    withContext(Dispatchers.IO) { releaseRefundAddress(address, orderId) }
+
 /** [WalletDataProvider.observeTotalBalance] as neutral [Dash] amounts. */
 fun WalletDataProvider.observeTotalDashBalance(): Flow<Dash> = observeTotalBalance()
 

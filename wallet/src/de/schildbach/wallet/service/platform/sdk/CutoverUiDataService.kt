@@ -79,6 +79,7 @@ import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.WalletUIConfig
 import org.dash.wallet.common.services.NotificationService
 import org.slf4j.LoggerFactory
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -2092,6 +2093,13 @@ interface CutoverUiSource {
     fun nextChangeAddressOrNull(walletIdHex: String, accountIndex: Int = 0): String? = null
 
     /**
+     * The BIP-44 external addresses of account 0 the SDK has stored, or null when they cannot be read.
+     * The engine's own answer ([nextReceiveAddressOrNull]) decides where the unused ones start; this
+     * list only names the addresses after it. Blocking (a database read). Default null: no core wallet.
+     */
+    fun externalReceivePoolOrNull(walletIdHex: String): List<ReceivePoolAddress>? = null
+
+    /**
      * ONE-SHOT count of the wallet's own transaction RECORDS — the distinct
      * txids the wallet's TXOs fund or spend, i.e. the cardinality of the set
      * [observeWalletTxRecords] / [forEachWalletTxRecordPage] enumerate. This
@@ -2324,6 +2332,28 @@ internal fun nextDeferredBuildObservation(
 }
 
 /**
+ * The external addresses of [walletId]'s BIP-44 account 0, by index. An address counts as used when its
+ * row says so or a stored output pays it: the row can lag. Blocking.
+ */
+internal fun readExternalReceivePool(
+    db: org.dashfoundation.dashsdk.persistence.DashDatabase,
+    walletId: ByteArray
+): List<ReceivePoolAddress> = db.openHelper.readableDatabase.query(
+    androidx.sqlite.db.SimpleSQLiteQuery(
+        "SELECT ca.address, ca.addressIndex, (ca.isUsed OR ca.address IN (SELECT address FROM txos)) " +
+            "FROM core_addresses ca JOIN accounts a ON a.id = ca.accountId " +
+            // Standard account, BIP-44, account 0; pool 0 is the external chain
+            "WHERE a.walletId = ? AND a.accountType = 0 AND a.standardTag = 0 AND a.accountIndex = 0 " +
+            "AND ca.poolTypeTag = 0 ORDER BY ca.addressIndex",
+        arrayOf<Any?>(walletId)
+    )
+).use { c ->
+    buildList {
+        while (c.moveToNext()) add(ReceivePoolAddress(c.getString(0), c.getInt(1), c.getInt(2) != 0))
+    }
+}
+
+/**
  * Production [CutoverUiSource]: the live SDK Room DB, reactive.
  *
  * @param onStoredNetsRepaired handed to every [SdkTxStoreWalker] this source
@@ -2420,6 +2450,17 @@ internal class DashSdkCutoverUiSource(
                 "engine next-change-address read failed for account {} on {}…: {}",
                 accountIndex, walletIdHex.take(8), e.message
             )
+            null
+        }
+    }
+
+    override fun externalReceivePoolOrNull(walletIdHex: String): List<ReceivePoolAddress>? {
+        val walletId = walletIdFromHex(walletIdHex) ?: return null
+        val db = service.databaseOrNull() ?: return null
+        return try {
+            readExternalReceivePool(db, walletId)
+        } catch (e: Exception) {
+            log.warn("external address pool read failed on {}…", walletIdHex.take(8), e)
             null
         }
     }
@@ -3211,7 +3252,9 @@ class CutoverUiDataService internal constructor(
      * then not read as this wallet's. Default trusted for the snapshot tests.
      */
     private val lastKnownBalanceTrusted: () -> Boolean = { true },
-    private val receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
+    private val receiveRefreshDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
+    /** The addresses given to gift card orders for their refunds ([reserveRefundAddressBlocking]). */
+    private val refundReservations: RefundReservationStore = InMemoryRefundReservationStore()
 ) {
     @Inject
     constructor(
@@ -3319,6 +3362,7 @@ class CutoverUiDataService internal constructor(
             txids.chunked(500).flatMapTo(mutableSetOf()) { instantSendLockDao.getLockedTxIds(it) }
         },
         resolveString = { resId -> context.getString(resId) },
+        refundReservations = PrefsRefundReservationStore(context),
         onLastKnownBalanceSaved = { configuration.clearStoredBalanceUntrusted() },
         lastKnownBalanceTrusted = { !configuration.isStoredBalanceUntrusted },
         notifyCoinsReceived = { duffs ->
@@ -4469,9 +4513,7 @@ class CutoverUiDataService internal constructor(
         // The ticket is stamped WITH the snapshot, not here: ordering that is
         // established before the read says nothing about which read saw the
         // newer engine state ([receiveEngineReadLock]).
-        val (ticket, address) = readReceiveAddressOrdered {
-            source.nextReceiveAddressOrNull(walletIdHex)
-        }
+        val (ticket, address) = readReceiveAddressOrdered { advertisedAddressOrNull(walletIdHex) }
         liveReceivePublishBarrier()
         // A failed read leaves the last known value in place rather than clearing
         // it (an empty cache sends the synchronous overlay back to the frozen
@@ -4487,6 +4529,153 @@ class CutoverUiDataService internal constructor(
             val answer = completeReceiveRead(generation, ticket, address)
             answer.address?.takeIf { answer.revalidated }
         }
+    }
+
+    /** The engine's next unused address, or the one after it when gift card orders hold that one. */
+    private fun advertisedAddressOrNull(walletIdHex: String): String? {
+        val engineNext = source.nextReceiveAddressOrNull(walletIdHex) ?: return null
+        val reservations = refundReservations.load(walletIdHex)
+        // the pool is read only when it is needed: this runs on every wallet event
+        if (reservations.none { it.address == engineNext }) return engineNext
+        // unreadable: the last known address stays, rather than one that an order has
+        val pool = source.externalReceivePoolOrNull(walletIdHex) ?: return null
+        return RefundAddressPolicy.advertised(engineNext, pool, reservations)
+    }
+
+    /**
+     * Reserve a refund address for a new gift card order: an unused external address that no other
+     * open order has and the Receive screen does not show ([RefundAddressPolicy]). It is saved before
+     * it is returned, under [reservationId]. Tie it to its order with [assignRefundAddress], or give it
+     * back with [cancelRefundAddress] when the order was refused.
+     *
+     * Null, so that no order is placed, when the engine cannot answer, its stored addresses cannot be
+     * read, the wallet changed meanwhile, or the reservation could not be saved: after a restart the
+     * address would look free while the order still has it.
+     *
+     * BLOCKS on the FFI, the database and the disk: off-main only.
+     */
+    fun reserveRefundAddressBlocking(reservationId: String): BoundEngineAddress? {
+        val (generation, walletIdHex) = beginReceiveReadAwaitingBinding() ?: return null
+        // the lock the receive reads take, so none of them can pick the address being reserved
+        return synchronized(receiveEngineReadLock) {
+            val engineNext = source.nextReceiveAddressOrNull(walletIdHex)
+            val pool = source.externalReceivePoolOrNull(walletIdHex)
+            val reservations = refundReservations.load(walletIdHex)
+            val picked = if (engineNext != null && pool != null) {
+                RefundAddressPolicy.pick(engineNext, pool, reservations)
+            } else {
+                null
+            }
+            when {
+                !receiveBindingStillCurrent(generation) -> null
+                pool == null || picked == null -> {
+                    log.warn("no refund address to reserve ({} stored); no address is given out", pool?.size)
+                    null
+                }
+                else -> {
+                    refundReservationsOfThisRun.add(reservationId)
+                    val updated =
+                        RefundAddressPolicy.reserve(RefundReservation(picked, reservationId), pool, reservations)
+                    if (refundReservations.save(walletIdHex, updated)) {
+                        BoundEngineAddress(picked, generation)
+                    } else {
+                        log.warn("the refund address reservation was not written to disk; no address is given out")
+                        null
+                    }
+                }
+            }
+        }
+    }
+
+    /** Reservations made since the app started: tells them from an address dashj issued before the cutover. */
+    private val refundReservationsOfThisRun: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Record that the address reserved as [reservationId] belongs to [orderId]. False when that could not be
+     * saved: the order must not be paid then, as nothing would tell its address from a free one later.
+     * Blocking (disk).
+     */
+    fun assignRefundAddress(reservationId: String, orderId: String): Boolean {
+        if (reservationId !in refundReservationsOfThisRun) return true // nothing was reserved: dashj's own key
+        var found = false
+        val saved = updateRefundReservations { reservations, _ ->
+            found = reservations.any { it.id == reservationId }
+            reservations.map { if (it.id == reservationId) it.copy(orderId = orderId) else it }
+        }
+        return found && saved
+    }
+
+    /** No order was created for [reservationId]: another order may use its address. Blocking (disk). */
+    fun cancelRefundAddress(reservationId: String) {
+        updateRefundReservations { reservations, _ ->
+            reservations.map { if (it.id == reservationId && it.orderId == null) it.copy(released = true) else it }
+        }
+    }
+
+    /**
+     * [orderId] ended with its card delivered and no longer needs [address] for a refund. Another order may
+     * use it once no other claim on it is open. Blocking (disk).
+     */
+    fun releaseRefundAddress(address: String, orderId: String) {
+        updateRefundReservations { reservations, _ ->
+            reservations.map { if (it.address == address && it.orderId == orderId) it.copy(released = true) else it }
+        }
+    }
+
+    /**
+     * [orderId] may still be refunded to [address]: reserve it for that order, next to any other order's
+     * claim. This rebuilds what a reinstall or a wallet reset lost, once the order is looked up again. An
+     * address already used on the chain needs none. Blocking (database and disk).
+     */
+    fun holdRefundAddress(address: String, orderId: String) {
+        // orders are looked up at startup, maybe before the engine has its wallet: wait for it, as reads do
+        beginReceiveReadAwaitingBinding() ?: return
+        var changed = false
+        updateRefundReservations { reservations, walletIdHex ->
+            val own = reservations.find { it.address == address && it.orderId == orderId }
+            // the pool is read only for an order without a claim: an open order is polled every half second
+            val updated = when {
+                own != null && !own.released -> reservations
+                own != null -> reservations.map { if (it === own) it.copy(released = false) else it }
+                else -> {
+                    // unreadable, or not filled yet after a restore: a missing address may still be this
+                    // wallet's, and a claim on one that is not changes nothing
+                    val pool = source.externalReceivePoolOrNull(walletIdHex).orEmpty()
+                    if (pool.any { it.address == address && it.isUsed }) {
+                        reservations
+                    } else {
+                        RefundAddressPolicy.reserve(RefundReservation(address, orderId = orderId), pool, reservations)
+                    }
+                }
+            }
+            changed = updated != reservations
+            updated
+        }
+        // the Receive screen may be showing the address: publish the one that takes its place
+        if (changed) sdkReceiveAddressLiveBlockingOrNull()
+    }
+
+    /**
+     * False when there is no wallet or the change could not be saved, which keeps it for this run only.
+     * After a restart the address is then still reserved, which keeps it from other orders for longer than
+     * needed but never gives it out too early, except for [holdRefundAddress], which the next lookup of the
+     * order repeats, and [assignRefundAddress], whose caller does not pay the order.
+     */
+    private fun updateRefundReservations(
+        change: (reservations: List<RefundReservation>, walletIdHex: String) -> List<RefundReservation>
+    ): Boolean = synchronized(receiveEngineReadLock) {
+        val walletIdHex = beginReceiveRead()?.second ?: return false
+        val reservations = refundReservations.load(walletIdHex)
+        val updated = change(reservations, walletIdHex)
+        val saved = updated == reservations || refundReservations.save(walletIdHex, updated)
+        if (!saved) log.warn("the refund address reservation was not written to disk")
+        saved
+    }
+
+    /** Forget the wiped wallet's refund addresses. Call after [stopForWalletWipe]. */
+    fun clearRefundReservationsForWalletWipe() {
+        val cleared = synchronized(receiveEngineReadLock) { refundReservations.clear() }
+        if (!cleared) throw java.io.IOException("the refund address reservations could not be removed")
     }
 
     /**
@@ -5438,7 +5627,7 @@ class CutoverUiDataService internal constructor(
             // let a queued refresh obtain a NEWER snapshot under an OLDER ticket
             // and then be rejected by its own fence ([receiveEngineReadLock]).
             val (ticket, nextReceive) = kotlinx.coroutines.withContext(receiveRefreshDispatcher) {
-                readReceiveAddressOrdered { source.nextReceiveAddressOrNull(boundWalletIdHex) }
+                readReceiveAddressOrdered { advertisedAddressOrNull(boundWalletIdHex) }
             }
             // The CACHE answer, not the revalidation verdict: this read feeds the
             // synchronous overlay, which is exactly the caller the hold exists

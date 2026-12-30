@@ -17,11 +17,14 @@
 package org.dash.wallet.features.exploredash
 
 import com.google.zxing.BarcodeFormat
+import io.mockk.clearMocks
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import org.dash.wallet.common.WalletDataProvider
 import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.common.services.ReceiveAddressUnavailableException
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayCard
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
@@ -42,6 +45,8 @@ import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardOrderItem
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.utils.CardsRelayConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -113,14 +118,15 @@ class CardsRelayRepositoryTest {
         refundAddress = refundAddress
     )
 
+    private val walletData = mockk<WalletDataProvider>(relaxed = true) {
+        every { reserveRefundAddressString(any()) } returns refundAddress
+        every { assignRefundAddress(any(), any()) } returns true
+        // the ones the Receive screen shows: an order must not use them
+        every { freshReceiveAddressStringLive() } returns "yPGtdByWxvB7rhNRgBuD4GkqtFZAFCTWMp"
+        every { currentReceiveAddressStringLive() } returns "yPGtdByWxvB7rhNRgBuD4GkqtFZAFCTWMp"
+    }
+
     private fun repository(api: FakeApi): CardsRelayRepository {
-        val walletData = mockk<WalletDataProvider> {
-            every { freshReceiveAddressStringLive() } returns refundAddress
-            // the repository asks for a fresh address. Kept different from the current one here so the test
-            // tells them apart; in production they differ before the SDK cutover and coincide after it, until
-            // that address receives a payment (per-order issuance would belong in the wallet/SDK layer)
-            every { currentReceiveAddressStringLive() } returns "yPGtdByWxvB7rhNRgBuD4GkqtFZAFCTWMp"
-        }
         return CardsRelayRepository(
             api,
             mockk<CardsRelayConfig>(relaxed = true),
@@ -382,6 +388,103 @@ class CardsRelayRepositoryTest {
         assertEquals(2, api.requests.size)
         assertEquals(1, api.requests.map { it.first }.distinct().size)
         assertEquals(listOf(refundAddress, refundAddress), api.requests.map { it.second.refundAddress })
+    }
+
+    @Test
+    fun `an order reserves one refund address and ties it to its id`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        api.orderFailures.add(SocketTimeoutException("timeout"))
+
+        repository(api).orderGiftcard("DASH", "USD", tenDollarCart(), fixedId)
+
+        val key = api.requests.map { it.first }.distinct().single()
+        verify(exactly = 1) { walletData.reserveRefundAddressString(key) }
+        verify(exactly = 1) { walletData.assignRefundAddress(key, unpaidOrder().id!!) }
+        verify(exactly = 0) { walletData.cancelRefundAddress(any()) }
+        verify(exactly = 0) { walletData.releaseRefundAddress(any(), any()) }
+    }
+
+    @Test
+    fun `the refund address is freed only when the order delivered all its cards`() = runTest {
+        val card = CardsRelayCard(number = "1", pin = "2")
+        val delivered = unpaidOrder().copy(status = "fulfilled", cards = listOf(card))
+        val api = FakeApi(emptyMap(), unpaidOrder())
+        val repo = repository(api)
+
+        listOf(
+            unpaidOrder(),
+            unpaidOrder().copy(status = "paid"),
+            unpaidOrder().copy(status = "fulfilled"),
+            unpaidOrder().copy(status = "rejected", reason = "REFUND_PENDING"),
+            unpaidOrder().copy(status = "rejected", reason = "QUOTE_EXPIRED"),
+            delivered.copy(partialRefund = CardsRelayPartialRefund(1, "REFUND_PENDING"))
+        ).forEach {
+            api.order = it
+            repo.getGiftCard("x")
+            repo.getGiftCardByTxId("y")
+        }
+        verify(exactly = 0) { walletData.releaseRefundAddress(any(), any()) }
+        // each may still be refunded: the address is kept for the order, also after a reinstall
+        verify(exactly = 12) { walletData.holdRefundAddress(refundAddress, delivered.id!!) }
+
+        // an ID that names no transaction proves no refund, and a real one is checked against the chain by the wallet
+        listOf("", "3f2a", "ab".repeat(32)).forEach {
+            api.order = unpaidOrder().copy(status = "rejected", reason = "REFUNDED", refund = CardsRelayRefund(it))
+            repo.getGiftCard("x")
+        }
+        verify(exactly = 15) { walletData.holdRefundAddress(refundAddress, delivered.id!!) }
+
+        api.order = delivered
+        repo.getGiftCard("x")
+        verify(exactly = 1) { walletData.releaseRefundAddress(refundAddress, delivered.id!!) }
+    }
+
+    /** Whether the address was given back after an order that failed with [failures], in turn. */
+    private suspend fun addressIsFreedAfter(vararg failures: IOException): Boolean {
+        clearMocks(walletData, answers = false)
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        api.orderFailures.addAll(failures)
+        assertNotNull(failureOf { repository(api).orderGiftcard("DASH", "USD", tenDollarCart(), fixedId) })
+        val cancelled = mutableListOf<String>()
+        verify(atLeast = 0) { walletData.cancelRefundAddress(capture(cancelled)) }
+        verify(exactly = 0) { walletData.assignRefundAddress(any(), any()) }
+        return cancelled == listOf(api.requests.first().first)
+    }
+
+    @Test
+    fun `a refused order gives its refund address back, one that may exist keeps it`() = runTest {
+        val refused = cardsRelayError(403, """{"code":"ORDER_REFUSED","message":"x"}""")
+        val inProgress = cardsRelayError(409, """{"code":"REQUEST_IN_PROGRESS","message":"x","retryAfter":1}""")
+        val lost = SocketTimeoutException("timeout")
+
+        assertTrue(addressIsFreedAfter(refused))
+
+        assertFalse("the first try may have created it", addressIsFreedAfter(lost, refused))
+        assertFalse(addressIsFreedAfter(inProgress, refused))
+        assertFalse(addressIsFreedAfter(lost, lost, lost))
+        assertFalse(addressIsFreedAfter(inProgress, inProgress, inProgress))
+        assertFalse(addressIsFreedAfter(cardsRelayError(503, """{"code":"UNAVAILABLE","message":"x"}""")))
+        assertFalse(addressIsFreedAfter(cardsRelayError(409, """{"code":"IDEMPOTENCY_CONFLICT","message":"x"}""")))
+        assertFalse(addressIsFreedAfter(cardsRelayError(403, "<html>blocked</html>")))
+    }
+
+    @Test
+    fun `an order whose refund address was not saved is not offered for payment`() = runTest {
+        every { walletData.assignRefundAddress(any(), any()) } returns false
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+
+        assertNotNull(failureOf { repository(api).orderGiftcard("DASH", "USD", tenDollarCart(), fixedId) })
+        verify(exactly = 0) { walletData.cancelRefundAddress(any()) }
+    }
+
+    @Test
+    fun `no order is sent without a refund address`() = runTest {
+        val api = FakeApi(mapOf(fixedId to fixed), unpaidOrder())
+        every { walletData.reserveRefundAddressString(any()) } throws ReceiveAddressUnavailableException("x")
+
+        assertNotNull(failureOf { repository(api).orderGiftcard("DASH", "USD", tenDollarCart(), fixedId) })
+
+        assertTrue(api.requests.isEmpty())
     }
 
     @Test

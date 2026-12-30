@@ -59,6 +59,42 @@ interface WalletDataProvider {
     fun freshReceiveAddressStringLive(): String = freshReceiveAddressString()
     fun currentReceiveAddressStringLive(): String = currentReceiveAddressString()
 
+    /**
+     * A regular address for the refund of a new gift card order: no other open order has it, and the
+     * Receive screen does not show it. [reservationId] is the caller's own, new for each order: name it to
+     * [assignRefundAddress] once the order exists, or to [cancelRefundAddress] when it was refused.
+     *
+     * It may be shared after all when the wallet cannot list its addresses, or when so many orders are
+     * open that the oldest reservation is taken again.
+     *
+     * BLOCKING, like the ones that follow: use the `OffMain` extensions.
+     *
+     * @throws org.dash.wallet.common.services.ReceiveAddressUnavailableException when there is no address
+     *   to give, or its reservation could not be saved. Do not place the order then.
+     */
+    fun reserveRefundAddressString(reservationId: String): String = freshReceiveAddressStringLive()
+
+    /**
+     * [orderId] was created with the address reserved as [reservationId]. False when that could not be saved:
+     * do not pay the order then, as its address could be given to another one after a restart.
+     */
+    fun assignRefundAddress(reservationId: String, orderId: String): Boolean = true
+
+    /** The order was refused, so its address may be used again. Not for an order that may exist after all. */
+    fun cancelRefundAddress(reservationId: String) {}
+
+    /**
+     * [orderId], placed with [address], may still be refunded: keep the address for it. Needed after a
+     * reinstall, which loses the reservations; does nothing when the order has it reserved already.
+     */
+    fun holdRefundAddress(address: String, orderId: String) {}
+
+    /**
+     * [orderId] delivered its card, so no refund is due: another order may use [address]. Does nothing
+     * when the address belongs to another order by now, so it is safe to call again for an old order.
+     */
+    fun releaseRefundAddress(address: String, orderId: String) {}
+
     /** Estimated wallet balance. */
     fun getWalletBalance(): Dash
 

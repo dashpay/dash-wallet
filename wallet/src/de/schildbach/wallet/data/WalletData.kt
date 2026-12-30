@@ -105,6 +105,17 @@ interface WalletData {
      */
     fun unadvertisedDestinationLive(): Address = freshReceiveAddress()
 
+    /**
+     * A refund address for a new gift card order, which no other open order has and the Receive screen
+     * does not show. See [org.dash.wallet.common.WalletDataProvider.reserveRefundAddressString].
+     * BLOCKING: off-main callers only.
+     */
+    fun reserveRefundAddress(reservationId: String): Address = freshReceiveAddressLive()
+    fun assignRefundAddress(reservationId: String, orderId: String): Boolean = true
+    fun cancelRefundAddress(reservationId: String) {}
+    fun holdRefundAddress(address: String, orderId: String) {}
+    fun releaseRefundAddress(address: String, orderId: String) {}
+
     val networkId: String
         get() = networkParameters.id
     fun freshReceiveAddressString(): String = freshReceiveAddress().toBase58()

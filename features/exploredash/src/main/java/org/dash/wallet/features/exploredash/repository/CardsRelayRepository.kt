@@ -20,8 +20,12 @@ import com.google.zxing.BarcodeFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.assignRefundAddressOffMain
+import org.dash.wallet.common.cancelRefundAddressOffMain
 import org.dash.wallet.common.data.ServiceName
-import org.dash.wallet.common.freshReceiveAddressStringOffMain
+import org.dash.wallet.common.holdRefundAddressOffMain
+import org.dash.wallet.common.releaseRefundAddressOffMain
+import org.dash.wallet.common.reserveRefundAddressStringOffMain
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayMerchantResponse
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderItem
 import org.dash.wallet.features.exploredash.data.dashspend.cardsrelay.model.CardsRelayOrderRequest
@@ -166,11 +170,11 @@ class CardsRelayRepository(
             val inStock = merchant.stockByDenomination(listOf(item.value))[item.value] ?: 0
             require(item.quantity <= inStock) { "only $inStock of ${item.value} in stock at $merchantId" }
         }
-        // a fresh regular (P2PKH) address of this wallet: CardsRelay never refunds to a shielded one, and the
-        // order keeps it for good. Taken once, so a retry of this order sends the same one. After the SDK cutover
-        // this is the next unused address, not a reserved one: orders share it until it receives a payment
-        // (https://github.com/dashpay/dash-wallet/issues/1885, https://github.com/dashpay/platform/issues/5276).
-        val refundAddress = walletDataProvider.freshReceiveAddressStringOffMain()
+        // a regular (P2PKH) address of this wallet: CardsRelay never refunds to a shielded one, and the order
+        // keeps it for good. One key per purchase attempt, for the retries of this order and for the address it
+        // reserved, which is freed when the order is refused or delivers its card (updateRefundAddress).
+        val idempotencyKey = UUID.randomUUID().toString()
+        val refundAddress = walletDataProvider.reserveRefundAddressStringOffMain(idempotencyKey)
         val request = if (isRange) {
             require(item.quantity == 1) { "a CardsRelay range card is ordered one at a time" }
             CardsRelayOrderRequest(
@@ -189,9 +193,12 @@ class CardsRelayRepository(
                 items = listOf(CardsRelayOrderItem(merchant.denominationString(item.value), item.quantity))
             )
         }
-        // one key per purchase attempt, kept with the refund address for the retries of this order
-        val response = createOrder(UUID.randomUUID().toString(), request)
+        val response = createOrder(idempotencyKey, request)
         val orderId = response.requireId()
+        if (!walletDataProvider.assignRefundAddressOffMain(idempotencyKey, orderId)) {
+            // before the payment: an order without a saved refund address is left to expire unpaid
+            throw CTXSpendException("refund address of order $orderId not saved", ServiceName.CardsRelay)
+        }
         log.info("CardsRelay order {} created: status {}, expires {}", orderId, response.status, response.expiresAt)
 
         if (response.paymentUrls?.get(DASH_PAYMENT_KEY).isNullOrEmpty()) {
@@ -220,10 +227,12 @@ class CardsRelayRepository(
      * [request], so a retry can only return the order already created, never a second one: when no
      * response came back (the order may exist), and on REQUEST_IN_PROGRESS after its `retryAfter`, when that
      * is at most [MAX_RETRY_AFTER_SECONDS]: a longer wait is never cut short, the refusal is thrown instead.
-     * Any other answer is CardsRelay's verdict and is thrown as it is.
+     * Any other answer is CardsRelay's verdict and is thrown as it is. A refusal that leaves no order behind
+     * frees the refund address; after a lost answer or REQUEST_IN_PROGRESS the order may exist, so it is kept.
      */
     private suspend fun createOrder(idempotencyKey: String, request: CardsRelayOrderRequest): CardsRelayOrderResponse {
         var retries = 0
+        var orderMayExist = false
         while (true) {
             try {
                 return api.createOrder(idempotencyKey, request)
@@ -233,14 +242,19 @@ class CardsRelayRepository(
                 if (error?.code != REQUEST_IN_PROGRESS || retries >= MAX_ORDER_RETRIES ||
                     wait > MAX_RETRY_AFTER_SECONDS
                 ) {
+                    if (!orderMayExist && e.isOrderRefusal()) {
+                        walletDataProvider.cancelRefundAddressOffMain(idempotencyKey)
+                    }
                     throw e
                 }
+                orderMayExist = true
                 log.info("CardsRelay order still in progress: retrying in {} s with the same key", wait)
                 delay(wait.seconds)
             } catch (e: IOException) {
                 if (retries >= MAX_ORDER_RETRIES) {
                     throw e
                 }
+                orderMayExist = true
                 log.warn("no answer to the CardsRelay order: retrying with the same key", e)
                 delay(NO_RESPONSE_RETRY_DELAY)
             }
@@ -248,12 +262,36 @@ class CardsRelayRepository(
         }
     }
 
+    /** CardsRelay named a reason not to create the order. A 5xx or an unreadable body proves nothing. */
+    private fun CTXSpendException.isOrderRefusal(): Boolean {
+        val code = cardsRelayError?.code
+        return errorCode in 400..499 && !code.isNullOrBlank() && code != REQUEST_IN_PROGRESS &&
+            code != CardsRelayOrderError.CODE_IDEMPOTENCY_CONFLICT
+    }
+
     override suspend fun getGiftCard(giftCardId: String): List<GiftCardInfo> =
-        api.getOrder(giftCardId).toGiftCardInfoList()
+        api.getOrder(giftCardId).also { updateRefundAddress(it) }.toGiftCardInfoList()
 
     /** [txId] is the 64 hex character transaction id. */
     override suspend fun getGiftCardByTxId(txId: String): List<GiftCardInfo> =
-        api.getOrderByTxId(txId).toGiftCardInfoList()
+        api.getOrderByTxId(txId).also { updateRefundAddress(it) }.toGiftCardInfoList()
+
+    /**
+     * An order that delivered all its cards is owed no refund, so another order may use its refund address.
+     * Any other keeps it, also after a reinstall lost the reservation. That includes one that names its refund:
+     * the wallet ignores the address once the refund has reached it.
+     */
+    private suspend fun updateRefundAddress(order: CardsRelayOrderResponse) {
+        val orderId = order.id?.takeIf { it.isNotBlank() } ?: return
+        val address = order.refundAddress?.takeIf { it.isNotBlank() } ?: return
+        val delivered = order.giftCardStatus() == GiftCardStatus.FULFILLED && !order.cards.isNullOrEmpty() &&
+            order.refund == null && order.partialRefund == null
+        if (delivered) {
+            walletDataProvider.releaseRefundAddressOffMain(address, orderId)
+        } else {
+            walletDataProvider.holdRefundAddressOffMain(address, orderId)
+        }
+    }
 
     override fun getGiftCardDiscount(merchantId: String, denomination: Double): Double {
         val merchant = merchantMap[merchantId] ?: return 0.0

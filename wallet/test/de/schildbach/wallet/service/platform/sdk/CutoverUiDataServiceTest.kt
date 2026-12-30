@@ -2006,6 +2006,11 @@ class CutoverUiDataServiceTest {
         @Volatile
         var captureAnswerAfterGate = false
 
+        /** The stored external addresses (null = read failed). */
+        var receivePool: List<ReceivePoolAddress>? = null
+
+        override fun externalReceivePoolOrNull(walletIdHex: String) = receivePool
+
         override fun nextReceiveAddressOrNull(walletIdHex: String, accountIndex: Int): String? {
             nextReceiveAddressReads++
             val gate = gatedReadThreadName
@@ -2223,7 +2228,8 @@ class CutoverUiDataServiceTest {
         assetLockStatus: (suspend (String) -> Int?)? = null,
         shieldRecipient: (suspend (String) -> String?)? = null,
         onLastKnownBalanceSaved: () -> Unit = {},
-        lastKnownBalanceTrusted: () -> Boolean = { true }
+        lastKnownBalanceTrusted: () -> Boolean = { true },
+        refundReservations: RefundReservationStore = InMemoryRefundReservationStore()
     ) = CutoverUiDataService(
         source = source,
         dashPayConfig = dashPayConfig,
@@ -2257,6 +2263,7 @@ class CutoverUiDataServiceTest {
         onLastKnownBalanceSaved = onLastKnownBalanceSaved,
         lastKnownBalanceTrusted = lastKnownBalanceTrusted,
         receiveRefreshDispatcher = receiveRefreshDispatcher,
+        refundReservations = refundReservations,
         resolveAssetLockKind = assetLockKind,
         resolveAssetLockStatus = assetLockStatus,
         resolveShieldRecipient = shieldRecipient
@@ -4647,6 +4654,244 @@ class CutoverUiDataServiceTest {
         assertEquals("yENGINEliveAddress", service.sdkReceiveAddressLiveOrNull())
         // …and publishes what it read, so the synchronous overlay follows.
         assertEquals("yENGINEliveAddress", service.sdkReceiveAddressOrNull())
+    }
+
+    /** Addresses a0..a29 of which the first [used] are paid; the engine's next one follows them. */
+    private fun FakeSource.setPaidAddresses(used: Int) {
+        receivePool = (0 until 30).map { ReceivePoolAddress("a$it", it, isUsed = it < used) }
+        nextReceiveAddress = "a$used"
+    }
+
+    @Test
+    fun refundAddress_isItsOwnPerOrder_andNeverTheReceiveScreens() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+
+        assertEquals("a6", service.reserveRefundAddressBlocking("r1")?.address)
+        assertEquals("a7", service.reserveRefundAddressBlocking("r2")?.address)
+        assertEquals("a5", service.sdkReceiveAddressLiveOrNull())
+
+        // a payment on a5 moves the engine to a6, which an order has: Receive skips both
+        source.setPaidAddresses(6)
+        assertEquals("a8", service.sdkReceiveAddressLiveOrNull())
+        assertEquals("a8", service.sdkReceiveAddressOrNull())
+        assertEquals("a9", service.reserveRefundAddressBlocking("r3")?.address)
+    }
+
+    @Test
+    fun refundAddress_ofADeliveredOrder_isUsedAgain_butNotTakenFromItsNextOrder() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        val first = service.reserveRefundAddressBlocking("r4")!!.address
+        service.assignRefundAddress("r4", "order-1")
+        service.releaseRefundAddress(first, "order-1")
+
+        assertEquals("a delivered order's address is free", first, service.reserveRefundAddressBlocking("r5")?.address)
+        // order 1 is opened again before and after the address is tied to order 2
+        service.releaseRefundAddress(first, "order-1")
+        service.assignRefundAddress("r5", "order-2")
+        service.releaseRefundAddress(first, "order-1")
+
+        assertEquals("order 2 still has it", "a7", service.reserveRefundAddressBlocking("r6")?.address)
+    }
+
+    @Test
+    fun refundAddress_sharedInAFullWindow_isFreeOnlyWhenBothOrdersAreDone() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        // the window holds 18 reservations; the 19th shares the oldest one's address
+        val addresses = (1..18).map { i ->
+            service.reserveRefundAddressBlocking("r$i")!!.address.also {
+                assertTrue(service.assignRefundAddress("r$i", "order-$i"))
+            }
+        }
+        assertEquals(addresses[0], service.reserveRefundAddressBlocking("r19")?.address)
+        assertTrue(service.assignRefundAddress("r19", "order-19"))
+
+        service.releaseRefundAddress(addresses[0], "order-19")
+        assertEquals("order 1 still has the first", addresses[1], service.reserveRefundAddressBlocking("r20")?.address)
+        service.releaseRefundAddress(addresses[0], "order-1")
+        assertEquals(addresses[0], service.reserveRefundAddressBlocking("r21")?.address)
+    }
+
+    @Test
+    fun refundAddress_ofARefusedOrder_isUsedAgain_butNotOnceAnOrderHasIt() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+
+        assertEquals("a6", service.reserveRefundAddressBlocking("r1")?.address)
+        service.cancelRefundAddress("r1")
+        assertEquals("a6", service.reserveRefundAddressBlocking("r2")?.address)
+        service.assignRefundAddress("r2", "order-2")
+        service.cancelRefundAddress("r2")
+        assertEquals("a7", service.reserveRefundAddressBlocking("r3")?.address)
+    }
+
+    @Test
+    fun refundAddress_ofAnOrderFoundAfterAReinstall_isReservedAgain() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val store = InMemoryRefundReservationStore()
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+
+        service.holdRefundAddress("a6", "old-order")
+        service.holdRefundAddress("a5", "older-order") // the address the Receive screen shows
+        service.holdRefundAddress("a2", "paid") // used already
+
+        assertEquals(listOf("a6", "a5"), store.load("cd".repeat(32)).map { it.address })
+        assertEquals("shown at once, without another read", "a7", service.sdkReceiveAddressOrNull())
+        assertEquals("a7", service.sdkReceiveAddressLiveOrNull())
+        assertEquals("a8", service.reserveRefundAddressBlocking("r1")?.address)
+        service.releaseRefundAddress("a6", "old-order")
+        assertEquals("a6", service.reserveRefundAddressBlocking("r2")?.address)
+    }
+
+    @Test
+    fun refundAddress_whoseOrderIsUnknownAfterARestart_isNotFreedByAnotherOrder() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val store = InMemoryRefundReservationStore()
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+        service.reserveRefundAddressBlocking("r1")
+        service.assignRefundAddress("r1", "order-1")
+        service.releaseRefundAddress("a6", "order-1")
+        // the answer to the next order is lost
+        assertEquals("a6", service.reserveRefundAddressBlocking("r2")?.address)
+
+        val restarted = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        restarted.start()
+        runCurrent()
+        restarted.releaseRefundAddress("a6", "order-1")
+        restarted.holdRefundAddress("a6", "order-0")
+        restarted.releaseRefundAddress("a6", "order-0")
+
+        assertEquals("a7", restarted.reserveRefundAddressBlocking("r3")?.address)
+    }
+
+    @Test
+    fun refundAddress_ofTwoRestoredOrders_isFreeOnlyWhenBothAreDone() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        service.holdRefundAddress("a6", "order-1")
+        service.holdRefundAddress("a6", "order-2")
+
+        service.releaseRefundAddress("a6", "order-1")
+        assertEquals("a7", service.reserveRefundAddressBlocking("r1")?.address)
+        service.releaseRefundAddress("a6", "order-2")
+        assertEquals("a6", service.reserveRefundAddressBlocking("r2")?.address)
+    }
+
+    @Test
+    fun refundAddress_ofARestoredOrder_isReservedWhileTheStoredAddressesAreMissing() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        val pool = source.receivePool
+        source.receivePool = null
+        service.holdRefundAddress("a6", "old-order")
+        // readable, but the SDK has not stored its addresses yet
+        source.receivePool = emptyList()
+        service.holdRefundAddress("a7", "older-order")
+        service.holdRefundAddress("elsewhere", "not ours")
+        source.receivePool = pool
+
+        assertEquals("a8", service.reserveRefundAddressBlocking("r1")?.address)
+        service.releaseRefundAddress("a6", "old-order")
+        assertEquals("a6", service.reserveRefundAddressBlocking("r2")?.address)
+    }
+
+    @Test
+    fun refundAddress_whoseOrderCannotBeSaved_isReported() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        var writable = true
+        val saved = InMemoryRefundReservationStore()
+        val store = object : RefundReservationStore by saved {
+            override fun save(walletIdHex: String, reservations: List<RefundReservation>) =
+                writable && saved.save(walletIdHex, reservations)
+        }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+        service.reserveRefundAddressBlocking("r1")
+
+        writable = false
+        assertFalse(service.assignRefundAddress("r1", "order-1"))
+        assertTrue("dashj issued the address: nothing to save", service.assignRefundAddress("dashj", "order-2"))
+        writable = true
+        assertTrue(service.assignRefundAddress("r1", "order-1"))
+    }
+
+    @Test
+    fun refundAddress_thatCannotBeSaved_isNotGivenOut() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val full = object : RefundReservationStore by InMemoryRefundReservationStore() {
+            override fun save(walletIdHex: String, reservations: List<RefundReservation>) = false
+        }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = full)
+        service.start()
+        runCurrent()
+
+        assertNull(service.reserveRefundAddressBlocking("r1"))
+    }
+
+    @Test
+    fun refundAddress_isNeitherGivenOutNorShownWhenTheStoredAddressesCannotBeRead() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val store = InMemoryRefundReservationStore()
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+        service.reserveRefundAddressBlocking("r1")
+        source.receivePool = null
+
+        assertNull(service.reserveRefundAddressBlocking("r2"))
+        assertEquals("nothing more is reserved", 1, store.load("cd".repeat(32)).size)
+        assertEquals("a5 is no order's", "a5", service.sdkReceiveAddressLiveOrNull())
+        source.nextReceiveAddress = "a6"
+        assertNull("an order has a6", service.sdkReceiveAddressLiveOrNull())
+    }
+
+    @Test
+    fun refundAddress_isNotAnsweredWithoutTheEngineOrBeforeTheCutover() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope)
+        service.start()
+        runCurrent()
+        source.nextReceiveAddress = null
+        assertNull(service.reserveRefundAddressBlocking("r8"))
+
+        val before = buildService(FakeSource(), configWithState("DUAL_RUNNING"), backgroundScope)
+        before.start()
+        runCurrent()
+        assertNull(before.reserveRefundAddressBlocking("r9"))
+    }
+
+    @Test
+    fun refundAddress_ofAWipedWallet_isForgotten() = runTest {
+        val source = FakeSource().apply { setPaidAddresses(5) }
+        val store = InMemoryRefundReservationStore()
+        val service = buildService(source, configWithState("CUT_OVER"), backgroundScope, refundReservations = store)
+        service.start()
+        runCurrent()
+        service.reserveRefundAddressBlocking("r10")
+        assertEquals(1, store.load("cd".repeat(32)).size)
+
+        service.clearRefundReservationsForWalletWipe()
+
+        assertTrue(store.load("cd".repeat(32)).isEmpty())
     }
 
     @Test
