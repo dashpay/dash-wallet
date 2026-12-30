@@ -39,6 +39,7 @@ import kotlinx.coroutines.test.setMain
 import org.bitcoinj.core.Base58
 import org.dash.wallet.common.money.Dash
 import org.dashfoundation.dashsdk.identity.ParsedDataContract
+import org.dashfoundation.dashsdk.identity.ParsedStateTransition
 import org.dashfoundation.dashsdk.identity.ParsedStateTransitionKind
 import org.dashfoundation.dashsdk.identity.SecurityLevel
 import org.junit.After
@@ -195,7 +196,7 @@ class SignRequestViewModelTest {
         viewModel.switchIdentity()
         runCurrent()
         assertEquals(OWNER, wallet.active)
-        assertEquals(listOf(OWNER), missingKeys.requested)
+        assertTrue("an update of the keys would take the request's nonce", missingKeys.requested.isEmpty())
         assertNotNull(viewModel.state.review)
         assertNull(viewModel.state.end)
         viewModel.dismiss()
@@ -350,7 +351,7 @@ class SignRequestViewModelTest {
         val offer = review.topUp!!
         assertEquals(Dash(8_000), offer.shortfall)
         assertEquals(SendBalance.CORE, review.source)
-        assertEquals("what it spends and the top-up", 100_000_000 + offer.amount.duffs, review.approval.amount.duffs)
+        assertEquals("with its fee and the top-up", 100_008_000 + offer.amount.duffs, review.approval.amount.duffs)
         viewModel.selectSource(SendBalance.PLATFORM)
         assertEquals("one that cannot pay cannot be selected", SendBalance.CORE, viewModel.state.review!!.source)
         viewModel.selectSource(SendBalance.SHIELDED)
@@ -529,7 +530,7 @@ class SignRequestViewModelTest {
         assertEquals("https://a.example/?ac=failed", viewModel.returnUrl())
         assertEquals(
             "the request and the new top-up",
-            SignApproval(Dash(100_000_000 + end.topUp!!.amount.duffs), needsPin = false),
+            SignApproval(Dash(100_008_000 + end.topUp!!.amount.duffs), needsPin = false),
             viewModel.approval()
         )
         viewModel.selectSource(SendBalance.SHIELDED)
@@ -622,7 +623,7 @@ class SignRequestViewModelTest {
     @Test
     fun `an ordinary request may use biometrics by its amount, a risky one always needs the PIN`() = test {
         val ordinary = reviewing()
-        assertEquals(SignApproval(Dash(100_000_000), needsPin = false), ordinary.approval())
+        assertEquals("with its fee", SignApproval(Dash(100_008_000), needsPin = false), ordinary.approval())
         ordinary.dismiss()
         assertNull("nothing is left to approve", ordinary.approval())
         signer.transition = parsed(
@@ -644,12 +645,27 @@ class SignRequestViewModelTest {
     }
 
     @Test
+    fun `a fee the app raised counts for the biometric limit, also when nothing is spent`() = test {
+        fun amount(transition: ParsedStateTransition): Dash {
+            signer.transition = transition
+            val viewModel = reviewing()
+            return viewModel.approval()!!.amount.also { viewModel.dismiss() }
+        }
+        assertEquals("twice the usual fee", Dash(100_016_000), amount(transfer(feeIncrease = 100)))
+        val contract = ParsedDataContract(ByteArray(32), ByteArray(32), emptyList())
+        val update = ParsedStateTransitionKind.DataContractUpdate(contract)
+        assertEquals("spends nothing", Dash(0), amount(parsed(update)))
+        assertTrue(amount(parsed(update, feeIncrease = 65_535)).duffs > 0)
+    }
+
+    @Test
     fun `the open sheet holds the gate until its view model is cleared`() = test {
         val store = ViewModelStore()
         val viewModel = viewModel()
         store.put("sign", viewModel)
         assertFalse(ConnectRequestGate.admits())
         assertTrue(ConnectRequestGate.refused.value)
+        ConnectRequestGate.onSheetShown()
         store.clear()
         assertFalse(ConnectRequestGate.refused.value)
         assertTrue(ConnectRequestGate.admits())

@@ -143,9 +143,12 @@ data class SignApproval(val amount: Dash, val needsPin: Boolean)
 
 private fun TopUpOffer?.offers(source: SendBalance): Boolean = this?.sources.orEmpty().any { it.balance == source }
 
+/** The app can raise the fee without limit, so it counts too, except the usual one of a request that spends nothing. */
 private fun SignSummary.approval(topUp: TopUpOffer?): SignApproval {
     val toppedUp = topUp?.let { creditsOf(it.amount) } ?: BigInteger.ZERO
-    return SignApproval(Dash(ceilToDuffs(cost.spent + toppedUp)), isRisky)
+    val isFree = cost.spent.signum() == 0 && feeIncreasePercent == 0
+    val own = if (isFree) BigInteger.ZERO else cost.total
+    return SignApproval(Dash(ceilToDuffs(own + toppedUp)), isRisky)
 }
 
 enum class SignStep { REVIEW, TOPPING_UP, SIGNING, SENDING }
@@ -566,7 +569,6 @@ class SignRequestViewModel @Inject constructor(
         if (job?.isActive == true) return
         launchWork {
             wallet.switchTo(end.requestedId)
-            missingKeys.request(end.requestedId)
             startOver()
         }
     }
