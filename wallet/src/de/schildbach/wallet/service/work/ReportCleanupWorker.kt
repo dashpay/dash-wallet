@@ -18,6 +18,7 @@
 package de.schildbach.wallet.service.work
 
 import android.content.Context
+import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
@@ -33,41 +34,52 @@ import kotlin.concurrent.thread
 /**
  * Deletes a support report's or CSV export's files a day after they were made.
  *
- * Each report schedules its own run, so its files go even if no later report is
- * made and the app is not opened. [cleanUpAtStart] covers a run that never came,
- * because a wallet wipe cancels all scheduled work.
+ * Each report has its own run, so its files go even if no later report is made
+ * and the app is not opened. A wallet wipe cancels all scheduled work but leaves
+ * the reports, and an older version's reports never had a run: [cleanUp] deletes
+ * what has expired and schedules what has not, at app start and after a wipe.
  */
 class ReportCleanupWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
     companion object {
         private val log = LoggerFactory.getLogger(ReportCleanupWorker::class.java)
+        private const val WORK_NAME = "ReportCleanupWorker."
 
-        /** Past the retention, so the report that scheduled the run has expired when it comes. */
+        /** Past the retention, so the report has expired when its run comes. */
         private const val MARGIN_MS = 10L * 60 * 1000
 
         /** The directory that holds one directory per report. */
         fun reportsRoot(cacheDir: File) = File(cacheDir, "report")
 
-        /** Schedules the cleanup of a report made now. A failure is logged and never costs the report. */
-        fun schedule(context: Context) {
+        /** How long from [now] until [report]'s run. */
+        internal fun delayFor(report: File, now: Long = System.currentTimeMillis()): Long =
+            (report.lastModified() + REPORT_RETENTION_MS + MARGIN_MS - now)
+                .coerceIn(0, REPORT_RETENTION_MS + MARGIN_MS)
+
+        /** Schedules [report]'s cleanup, once. A failure is logged and never costs the report. */
+        fun schedule(context: Context, report: File) {
             try {
                 val work = OneTimeWorkRequestBuilder<ReportCleanupWorker>()
-                    .setInitialDelay(REPORT_RETENTION_MS + MARGIN_MS, TimeUnit.MILLISECONDS)
+                    .setInitialDelay(delayFor(report), TimeUnit.MILLISECONDS)
                     .build()
-                WorkManager.getInstance(context).enqueue(work)
+                WorkManager.getInstance(context)
+                    .enqueueUniqueWork(WORK_NAME + report.name, ExistingWorkPolicy.KEEP, work)
             } catch (e: Exception) {
                 log.warn("could not schedule the report cleanup: {}", e.javaClass.simpleName)
             }
         }
 
-        /** Removes expired reports, and expired logs of older versions, off the caller's thread. */
+        /** [cleanUp], off the caller's thread. Call after anything that cancels all scheduled work, too. */
         @JvmStatic
-        fun cleanUpAtStart(context: Context) {
+        fun cleanUpAsync(context: Context) {
             thread(name = "report-cleanup", isDaemon = true) { cleanUp(context) }
         }
 
+        /** Removes expired reports and expired logs of older versions, and schedules the reports that remain. */
         private fun cleanUp(context: Context) {
             try {
-                pruneReportDirs(reportsRoot(context.cacheDir))
+                val root = reportsRoot(context.cacheDir)
+                pruneReportDirs(root)
+                root.listFiles()?.forEach { schedule(context, it) }
                 LogFiles.pruneLegacy(LogFiles.legacyDir(context))
             } catch (e: Exception) {
                 log.warn("report cleanup failed: {}", e.javaClass.simpleName)

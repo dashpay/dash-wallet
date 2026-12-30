@@ -275,7 +275,7 @@ open class MayaWebApi @Inject constructor(
                     null
                 )
 
-            log.info("maya: quote received, error: {}", quote.error)
+            log.info("maya: quote received, error: {}", quote.error?.let { swapErrorForLog(it) })
             if (quote.error == null) {
                 val newAmount = swapRequest.amount.copy()
                 val feeAmount = swapRequest.amount.copy()

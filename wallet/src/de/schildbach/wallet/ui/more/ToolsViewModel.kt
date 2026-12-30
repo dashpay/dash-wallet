@@ -236,7 +236,7 @@ class ToolsViewModel @Inject constructor(
                     // that received an earlier export keeps its grant to that URI,
                     // and must not read a later export through it. Deleted after a day.
                     val reportDir = newReportDir(ReportCleanupWorker.reportsRoot(cacheDir))
-                    ReportCleanupWorker.schedule(walletApplication)
+                    ReportCleanupWorker.schedule(walletApplication, reportDir)
                     // Deterministic, human-readable name ENDING in .csv. The old
                     // createTempFile put random digits before the suffix
                     // (`transaction-history.867…4894.csv`), and share-sheet

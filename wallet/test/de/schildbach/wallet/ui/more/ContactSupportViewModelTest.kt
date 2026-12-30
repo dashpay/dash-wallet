@@ -20,6 +20,7 @@ package de.schildbach.wallet.ui.more
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService
+import de.schildbach.wallet.service.work.ReportCleanupWorker
 import de.schildbach.wallet.util.LogFiles
 import de.schildbach.wallet.service.platform.sdk.ReportParityBreakdown
 import de.schildbach.wallet.service.platform.sdk.StoredParityBreakdown
@@ -551,6 +552,19 @@ class ContactSupportViewModelTest {
 
         assertEquals(listOf(recent), root.listFiles()?.toList())
         pruneReportDirs(File(tmp.root, "never-created"))
+    }
+
+    @Test
+    fun aReportsCleanup_runsOnceItHasExpired() {
+        val report = newReportDir(File(tmp.root, "report"))
+        val made = report.lastModified()
+
+        assertTrue(ReportCleanupWorker.delayFor(report, made) > REPORT_RETENTION_MS)
+        // Scheduled again half a day later, after a wipe cancelled it: still a day after it was made.
+        val half = REPORT_RETENTION_MS / 2
+        val full = ReportCleanupWorker.delayFor(report, made)
+        assertEquals(full - half, ReportCleanupWorker.delayFor(report, made + half))
+        assertEquals(0L, ReportCleanupWorker.delayFor(report, made + 2 * REPORT_RETENTION_MS))
     }
 
     @Test

@@ -562,7 +562,7 @@ public class WalletApplication extends MultiDexApplication
         StartupBreadcrumbs.init(getFilesDir(), ProcessExitReasons.previousExitOrNull(this));
 
         runStartupStage(StartupBreadcrumbs.STAGE_LOGGING_INITIALIZED, "LOGGING_INITIALIZED", this::initLogging);
-        ReportCleanupWorker.cleanUpAtStart(this);
+        ReportCleanupWorker.cleanUpAsync(this);
         // WHY THE PREVIOUS PROCESS DIED (LMK / ANR / crash / user) — asked of the
         // system as soon as the log file appender exists, answered on a daemon
         // thread. A reaped process leaves NOTHING in its own log; this is the only
@@ -3168,6 +3168,8 @@ public class WalletApplication extends MultiDexApplication
     public void destroyWalletFiles() {
         cancelScheduledStartBlockchainService();
         WorkManager.getInstance(this.getApplicationContext()).cancelAllWork();
+        // Shared reports outlive the wallet for their day: schedule their deletion again.
+        ReportCleanupWorker.cleanUpAsync(this);
         shutdownAndDeleteWallet();
         cleanupFiles();
         // The analytics opt-out is the user's privacy choice, not wallet state:

@@ -261,12 +261,6 @@ internal fun redactingCopy(input: InputStream, out: OutputStream, maxBytes: Long
     return written
 }
 
-/** [text], redacted line by line as the attached logs are ([redactingCopy]). */
-internal fun redactedText(text: String): String {
-    val redactor = CredentialRedactor.LineRedactor()
-    return text.lineSequence().joinToString("\n") { redactor.redact(it) }
-}
-
 /**
  * The app's log files, newest first, each with the name its copy gets in a
  * report. [legacyDir] is what an older version left ([LogFiles]); its files can
@@ -552,7 +546,7 @@ class ContactSupportViewModel @Inject constructor(
             }
         ) {
             newReportDir(ReportCleanupWorker.reportsRoot(application.cacheDir))
-                .also { ReportCleanupWorker.schedule(application) }
+                .also { ReportCleanupWorker.schedule(application, it) }
         }
         fun reportDir(): File = createdReportDir ?: throw IOException("no report directory")
 
@@ -817,7 +811,8 @@ class ContactSupportViewModel @Inject constructor(
         _status.value = ReportGenerationStatus.Finishing
         // The user's own words go as they are. The rest can carry a provider's
         // error text or an old crash trace, so it is redacted like the logs.
-        return@withContext Pair(userIssueDescription + "\n" + redactedText(text.toString()), attachments)
+        val redactedText = CredentialRedactor.redactLines(text.toString())
+        return@withContext Pair(userIssueDescription + "\n" + redactedText, attachments)
     }
 
     /**

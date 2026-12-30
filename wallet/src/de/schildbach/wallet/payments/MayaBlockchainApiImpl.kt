@@ -239,11 +239,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                     null
                 )
             }
-            log.info(
-                "maya max sell: re-quoting at the measured max deposit {} (was {})",
-                maxDeposit.toFriendlyString(),
-                swapTradeUIModel.amount.dash
-            )
+            log.info("maya max sell: re-quoting at the measured max deposit")
             swapTradeUIModel.amount.copy().apply { dash = maxDeposit.toBigDecimal() }
         } else {
             swapTradeUIModel.amount
@@ -290,8 +286,8 @@ class MayaBlockchainApiImpl @Inject constructor(
             // past the limit — fail with a real error the UI can surface.
             if (memoBytes.size > SdkL1SendService.MAX_MAYA_MEMO_BYTES) {
                 log.error(
-                    "maya swap memo too long: {} bytes (max {}): {}",
-                    memoBytes.size, SdkL1SendService.MAX_MAYA_MEMO_BYTES, memo
+                    "maya swap memo too long: {} bytes (max {})",
+                    memoBytes.size, SdkL1SendService.MAX_MAYA_MEMO_BYTES
                 )
                 return ResponseResource.Failure(
                     MayaException(
@@ -303,7 +299,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                     null
                 )
             }
-            log.info("memo: {}", memo)
+            log.info("maya swap memo of {} bytes", memoBytes.size)
 
             // Vault amount per https://docs.mayaprotocol.com/mayachain-dev-docs/concepts/sending-transactions:
             // the swap fee rides on top of the sell amount for a normal
@@ -336,10 +332,7 @@ class MayaBlockchainApiImpl @Inject constructor(
             if (swapTradeUIModel.maximum) {
                 val maxDeposit = sdkL1SendService.maxMayaDepositDuffs(memoBytes.size)
                 if (vaultDuffs > maxDeposit) {
-                    log.warn(
-                        "maya max sell aborted: quoted {} duffs exceeds the {} duffs now depositable",
-                        vaultDuffs, maxDeposit
-                    )
+                    log.warn("maya max sell aborted: less is depositable now than was quoted")
                     return ResponseResource.Failure(
                         MayaException(
                             "wallet balance changed; the deposit would fall below the quoted " +
@@ -396,7 +389,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                 log.error("maya swap deposit {} has the wrong shape: {}", payment.txidHex, swapErrorForLog(shapeError))
                 sdkL1SendService.releaseDeferredPayment(payment)
                 return ResponseResource.Failure(
-                    MayaException("swap deposit failed pre-broadcast verification: $shapeError"),
+                    MayaException("swap deposit failed pre-broadcast verification: ${swapErrorForLog(shapeError)}"),
                     false,
                     0,
                     null

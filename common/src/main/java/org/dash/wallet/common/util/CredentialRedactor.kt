@@ -145,6 +145,12 @@ object CredentialRedactor {
     /** A payment link's Bluetooth address and session. */
     private val bluetoothPaymentUrl = Regex("\\b(bt:)[0-9A-F]{12}[^\\s\"']*", RegexOption.IGNORE_CASE)
 
+    /** A payment link: its scheme, then the address, amount and invoice it carries. */
+    private val paymentUri = Regex(
+        "\\b(?:(dash|darkcoin):(?=[A-Za-z0-9]{26,}|\\?)|([a-z]{3,16}):(?=[A-Za-z0-9]{26,}\\?))[^\\s\"'<>]+",
+        RegexOption.IGNORE_CASE
+    )
+
     /** The gift card services, whose order path ends in the order number that support looks up. */
     private val giftCardApiHost = Regex("(?:staging\\.)?spend\\.ctx\\.com|api\\.piggy\\.cards", RegexOption.IGNORE_CASE)
     private val orderPath = Regex("^(/(?:dash/v1/)?(?:gift-cards|orders)/[A-Za-z0-9-]{1,64})(?=\\?|#|$)")
@@ -159,10 +165,16 @@ object CredentialRedactor {
     private val privateLineTail = Regex(
         "(" + listOf(
             "lastCoinbase(?:Access|Refresh)Token [-=]+",
+            "Amount received - DASH:",
+            "Raw values - dashInStr:",
             "Processing deep link:",
             "Found deep link in key '[^']*':",
             "problem processing",
             "got invalid (?:bitcoin )?(?:uri|address):",
+            "cannot classify[^:\\r\\n]*:(?= ')",
+            // An input parser's exception, whose message was the input or repeated it. A bare class name stays.
+            "(?:AddressFormatException|PaymentIntentParserException|PaymentURI\\$\\w+|URIParseException)[\\w$]*:" +
+                "(?! [A-Z][A-Za-z]{3,40}[\\r\\n]*$)",
             "cannot base64url-decode:",
             "saving barcode for:",
             "ScanBarcode returned null:",
@@ -172,6 +184,9 @@ object CredentialRedactor {
             "\\bquote(?: =|:|\\.amount)",
             "found an error:",
             "setting amount:",
+            "\\bmemo:",
+            "maya swap memo too long: \\d+ bytes \\(max \\d+\\):",
+            "maya max sell(?:: re-quoting at the measured max deposit| aborted:)(?=[^\\r\\n]*\\d)",
             "onContinueClicked: amount(?! of )",
             "DEX buy: (?:receive screen|continue) for asset=\\S+(?= sellAmount=)",
             "deposit address changed on route refresh:",
@@ -201,8 +216,9 @@ object CredentialRedactor {
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
     private val mayContainSecret = Regex(
         "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|osk|pk|signup|aggcode|" +
-            "https?[:%]|\\bbt:|number|pin|claim|barcode|redeem|amount|address|destination|memo|quote|swap|" +
-            "deep link|problem processing|got invalid|found an error|createBuyOrder",
+            "https?[:%]|\\bbt:|number|pin|claim|barcode|redeem|amount|address|destination|memo|quote|swap|maya|" +
+            "deep link|problem processing|got invalid|cannot classify|found an error|createBuyOrder|dash:|darkcoin:|" +
+            "Exception|Raw values",
         RegexOption.IGNORE_CASE
     )
 
@@ -233,6 +249,7 @@ object CredentialRedactor {
         result = privateJsonValue.replace(result) { "\"${it.groupValues[1]}\":\"$MASK\"" }
         result = redemptionTextValue.replace(result) { "${it.groupValues[1]}${it.groupValues[2]}$MASK" }
         result = bluetoothPaymentUrl.replace(result) { "${it.groupValues[1]}$MASK" }
+        result = paymentUri.replace(result) { "${it.groupValues[1]}${it.groupValues[2]}:$MASK" }
         result = encodedUrl.replace(result) { it.groupValues[1] + it.groupValues[3] }
         return hostOnlyUrls(result)
     }
@@ -249,22 +266,45 @@ object CredentialRedactor {
         return encodedUrl.replace(plain) { it.groupValues[1] + it.groupValues[3] + it.groupValues[4] }
     }
 
+    /** [text] redacted line by line with a [LineRedactor], for a text that can hold a stack trace or split JSON. */
+    @JvmStatic
+    fun redactLines(text: String): String {
+        val redactor = LineRedactor()
+        return text.lineSequence().joinToString("\n") { redactor.redact(it) }
+    }
+
+    /** An input parser's exception: its cause's message was the raw input. */
+    private const val PARSER_EXCEPTION = "PaymentIntentParserException"
+    private val causeMessage = Regex("(IllegalArgumentException:)[^\\r\\n]+")
+    private val stackTraceLine = Regex("\\bat [\\w.$/]+\\(|Caused by:|Wrapped by:|\\.{3} \\d+ (?:more|common)")
+
     /**
      * Redacts a log one line at a time, for text written before the HTTP
      * loggers masked it. A line-by-line [redact] would miss a credential in
      * JSON split across lines, `"refreshToken":` ending one line and its value
      * starting the next, so a key left without its value masks the first
      * string on the next non-blank line, after any timestamp or tag prefix.
-     * One instance per log: it remembers the previous line.
+     * It also follows a stack trace: below an input parser's exception, the
+     * cause's message is the raw input. One instance per log: it remembers the
+     * previous lines.
      */
     class LineRedactor {
         private var valueExpected = false
+        private var inParserTrace = false
 
         /** Returns [line], which may end with its terminator, redacted. */
         fun redact(line: String): String {
             var text = line
             if (valueExpected && text.isNotBlank()) {
                 text = firstJsonString.replaceFirst(text, "\"$MASK\"")
+            }
+            if (line.contains(PARSER_EXCEPTION)) {
+                inParserTrace = true
+            } else if (inParserTrace && !stackTraceLine.containsMatchIn(line)) {
+                inParserTrace = false
+            }
+            if (inParserTrace) {
+                text = causeMessage.replace(text) { it.groupValues[1] + REDACTED_TAIL }
             }
             text = CredentialRedactor.redact(text)
             if (text.isNotBlank()) {

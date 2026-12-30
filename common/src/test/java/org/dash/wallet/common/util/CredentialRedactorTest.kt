@@ -441,8 +441,8 @@ class CredentialRedactorTest {
         assertEquals("GET https://cryptoid.info", redact("GET https://cryptoid.info/dash/api.dws?q=x&key=k1"))
         // A payment link percent-encodes its invoice.
         assertEquals(
-            "dash:?r=https%3A%2F%2Fpay.example&x=1",
-            redact("dash:?r=https%3A%2F%2Fu%3Ap%40pay.example%2Fi%2Fab12&x=1")
+            "r=https%3A%2F%2Fpay.example&x=1",
+            redact("r=https%3A%2F%2Fu%3Ap%40pay.example%2Fi%2Fab12&x=1")
         )
         // On a test network the URL stays, without its user and password.
         assertEquals("GET https://pay.example/i/ab12", live("GET https://u:p@pay.example/i/ab12"))
@@ -482,6 +482,10 @@ class CredentialRedactorTest {
             "quote: SwapQuote(expectedAmountOut=1.2345, destination=$address)",
             "quote.amount 1.2345 vs 1.2345 $address",
             "setting amount: 1.2345 DASH: $address",
+            "MayaBlockchainApiImpl - memo: =:BTC.BTC:$address:1.2345",
+            "maya swap memo too long: 91 bytes (max 80): =:BTC.BTC:$address:1.2345",
+            "maya max sell: re-quoting at the measured max deposit 1.2345 (was 1.2345)",
+            "maya max sell aborted: quoted 1.2345 duffs exceeds the 1.2345 duffs now depositable",
             "swapkit deposit: 1.2345 DASH to $address",
             "swapkit max sell: quoting the measured max deposit 1.2345 (balance 1.2345) $address",
             "swapkit max sell aborted: 1.2345 now depositable < quoted 1.2345 $address",
@@ -515,6 +519,10 @@ class CredentialRedactorTest {
         listOf(
             "commitSwapTransaction t-1: DASH -> BTC.BTC",
             "maya: quote received, error: null",
+            "maya swap memo of 71 bytes",
+            "maya swap memo too long: 91 bytes (max 80)",
+            "maya max sell: re-quoting at the measured max deposit",
+            "maya max sell aborted: less is depositable now than was quoted",
             "maya: response: HTTP 200",
             "maya swap deposit $txId: broadcasting",
             "maya swap deposit $txId has the wrong shape: VOUT0 pays $MASK",
@@ -526,6 +534,50 @@ class CredentialRedactorTest {
             "onContinueClicked: amount of BTC.BTC rejected: noRoutesFound",
             "createBuyOrder failed, provider error: noRoutesFound",
             "DEX buy: continue for asset=BTC.BTC"
+        ).forEach { assertEquals(it, redact(it)) }
+    }
+
+    @Test
+    fun paymentLinks_areMasked_andOtherColonsAreNot() {
+        val address = "yjSvwyLB5X4dqQqVMPMu6UdrFpYZ3u9v5U"
+        assertEquals("{\"payTo\":\"dash:$MASK\"}", redact("{\"payTo\":\"dash:$address?amount=1.2345\"}"))
+        assertEquals("{\"DASH.DASH\":\"dash:$MASK\"}", redact("{\"DASH.DASH\":\"dash:?r=https://p.example/i\"}"))
+        assertEquals("opened bitcoin:$MASK", redact("opened bitcoin:$address?amount=1.2345"))
+        listOf("dash::sml::quorum synced", "dash: ready", "tx:$txId", "dash-spv:peer").forEach {
+            assertEquals(it, redact(it))
+        }
+    }
+
+    @Test
+    fun coinbaseTransferAmounts_ofOlderLogs_areMasked() {
+        assertEquals("Amount received - DASH: $MASK", redact("Amount received - DASH: '1.23', Fiat: '45', x: true"))
+        assertEquals("Raw values - dashInStr: $MASK", redact("Raw values - dashInStr: '1.23', amountFiat: '45'"))
+    }
+
+    @Test
+    fun rawInput_inAParsersLineAndTrace_isMasked() {
+        val key = "cVt4o7BGAig1UXywgGSmARhxMdzP5qvQsxKkSsc1XEkw3tDTQFpy"
+        val log = """
+            12:00:00 [main] BitcoinPaymentIntentParser - cannot classify as BTC address: '$key'
+            12:00:00 [main] MayaAddressInputFragment - problem processing $key
+            org.dash.wallet.PaymentIntentParserException: java.lang.IllegalArgumentException: $key
+            	at org.dash.wallet.X.parse(X.kt:59)
+            Caused by: java.lang.IllegalArgumentException: $key
+            	... 12 common frames omitted
+            12:00:01 [main] X - java.lang.IllegalArgumentException: Unknown network id: n1
+            org.dash.wallet.common.payments.parsers.AddressFormatException: not a valid BTC address: $key
+            org.dash.wallet.common.payments.parsers.PaymentURI${'$'}ParseException: bad token $key
+        """.trimIndent()
+
+        val out = CredentialRedactor.redactLines(log)
+
+        assertFalse(out, out.contains(key))
+        assertTrue(out, out.contains("at org.dash.wallet.X.parse(X.kt:59)"))
+        assertTrue("an unrelated exception keeps its message", out.contains("Unknown network id: n1"))
+        // This version's exception and log line carry no input.
+        listOf(
+            "org.dash.wallet.common.payments.parsers.PaymentIntentParserException: InvalidPaymentURL",
+            "cannot classify as BTC address: input of 52 chars"
         ).forEach { assertEquals(it, redact(it)) }
     }
 }

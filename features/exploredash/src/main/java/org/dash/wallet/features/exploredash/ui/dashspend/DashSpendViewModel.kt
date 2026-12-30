@@ -1176,7 +1176,7 @@ class DashSpendViewModel @Inject constructor(
             }
         }
         // The error body and the exceptions carry the provider's own text.
-        return CredentialRedactor.redact(report.toString())
+        return CredentialRedactor.redactLines(report.toString())
     }
 
     suspend fun getMerchantById(merchantId: String): Merchant? = withContext(Dispatchers.IO) {
