@@ -1387,6 +1387,24 @@ removes a doomed device wake-up and a log line that implied the opposite of what
 `DelayedServiceStartReceiver`'s guard-bypass fix stays: it is still the fallback when
 `startBlockchainServiceAfterUpgrade()` is refused on the package-replaced path.
 
+**2026-11-17, after 12.0.2 shipped: the receiver is split.** Play Console still reported
+"Restricted foreground service types" against `BlockchainServiceImpl.startForeground`, reached from
+a `BOOT_COMPLETED` receiver. Play's check is per receiver class: `BootstrapReceiver` also handled
+`MY_PACKAGE_REPLACED`, whose `startBlockchainServiceAfterUpgrade()` starts the `dataSync` service,
+and the API < 35 boot branch still called `startBlockchainService(false)`. `MY_PACKAGE_REPLACED` now
+has its own `PackageReplacedReceiver` (upgrade, direct start, alarm fallback), and
+`BootstrapReceiver` handles only `BOOT_COMPLETED` and the inactivity-notification dismiss actions. It
+starts no service on any API level; below 35 the removed call could not start one either, because
+of the same process-importance guard.
+
+**2026-12-01: the update-time start is removed too.** `MY_PACKAGE_REPLACED`'s foreground-service
+start allowance is about 20 s, and the receiver spends it waiting for the wallet load and running
+maintenance first (a slow cold load measured 21.6 s, §33.1). The `AlarmManager.set()` fallback gets no
+allowance of its own, so a refused start could not be recovered. `PackageReplacedReceiver` now
+upgrades the wallet and may show the inactivity reminder, but starts no service;
+`startBlockchainServiceAfterUpgrade()` and `DelayedServiceStartReceiver` are gone. After an update,
+as after a reboot, syncing resumes when the user opens the app.
+
 **Still open, product-side:** surfacing staleness in the UI (a "last synced" indicator), so a user
 whose phone rebooted can tell the wallet is behind rather than assuming it is current. Not
 implemented — it is a design change, not a patch.

@@ -365,6 +365,38 @@ interface DashSdkService {
     suspend fun stop()
 
     /**
+     * Counts the wallet managers this service has started: it moves every time [reloadWalletManager]
+     * replaces the running one. A long-lived collector of a manager's own flows (its sync events,
+     * its SPV tip) follows this to subscribe to the new manager; one that asks for the manager on
+     * every call needs nothing. Default: never moves, for fakes that never reload.
+     */
+    val walletManagerGeneration: kotlinx.coroutines.flow.StateFlow<Long>
+        get() = NEVER_RELOADED
+
+    /**
+     * Replace the running wallet manager with a new one loaded from the database, in place: the
+     * Rust wallets are closed and rebuilt from their stored rows, as at a process start, while the
+     * database, the secret store and the SDK handle stay open. The owed removals of unconfirmed
+     * transactions (`UnconfirmedTxRemoval.kt`) are applied in between, at the one moment no engine
+     * holds those rows in memory.
+     *
+     * For a caller that has already stopped everything running on the manager (the SPV engine,
+     * the shielded and DashPay loops): what is in memory only - reservations, pending-spend
+     * fences, an armed filter rescan, widened address windows - is gone afterwards, exactly as
+     * after a restart, and the caller re-establishes what it needs
+     * ([SdkWalletBinder.resetForRuntimeReload]).
+     *
+     * If the old manager cannot be closed, or the new one cannot be loaded, the whole runtime is
+     * torn down instead and the next [ensureStarted] starts it afresh, which applies the removals
+     * the same way.
+     *
+     * @return true when the running manager was closed, whether or not a new one is up; false
+     *   when nothing was running (the next [ensureStarted] applies the removals) or a wallet wipe
+     *   holds the runtime. Default false, for fakes.
+     */
+    suspend fun reloadWalletManager(): Boolean = false
+
+    /**
      * Reset Wallet's SDK quiescence step, run after the wallet-removal
      * cascade and BEFORE the secrets store is verified/erased
      * ([fencedSdkSecretsWipe]). Returns true only when no SDK-owned work can
@@ -947,3 +979,6 @@ interface DashSdkService {
      */
     suspend fun currentProtocolVersion(): Int? = null
 }
+
+/** [DashSdkService.walletManagerGeneration] of a service that never reloads. */
+private val NEVER_RELOADED: kotlinx.coroutines.flow.StateFlow<Long> = kotlinx.coroutines.flow.MutableStateFlow(0L)

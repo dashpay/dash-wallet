@@ -21,6 +21,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.securepreferences.SecurePreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,7 +52,7 @@ import org.dash.wallet.integrations.uphold.api.checkCapabilities
 import org.dash.wallet.integrations.uphold.api.getAccessToken
 import org.dash.wallet.integrations.uphold.api.getDashBalance
 import org.dash.wallet.integrations.uphold.api.isAuthenticated
-import org.dash.wallet.integrations.uphold.api.preferences
+import org.dash.wallet.integrations.uphold.api.loadPrefs
 import org.dash.wallet.integrations.uphold.api.revokeAccessToken
 import org.dash.wallet.integrations.uphold.data.UpholdConstants
 import org.dash.wallet.integrations.uphold.data.UpholdException
@@ -105,21 +106,60 @@ class UpholdViewModel @Inject constructor(
             }
             .launchIn(viewModelScope)
 
-        upholdClient.preferences.registerOnSharedPreferenceChangeListener { _, prefName ->
+        upholdClient.rawPreferences.registerOnSharedPreferenceChangeListener { _, prefName ->
             if (prefName == SecurePreferences.hashPrefKey(UpholdClient.UPHOLD_ACCESS_TOKEN)) {
                 _uiState.update { it.copy(isUserLoggedIn = upholdClient.isAuthenticated) }
             }
         }
+
+        // isUserLoggedIn starts from a check that only sees a token is stored
+        // (no key derivation on Main). Re-read it once the encrypted prefs are
+        // loaded off Main: a token that cannot be decrypted then no longer
+        // counts, and the load changes nothing in the file, so the listener
+        // above would not report it.
+        viewModelScope.launch { resolveLogin() }
+    }
+
+    /**
+     * Loads the encrypted prefs off Main, publishes the login state they give
+     * and returns it. Until then isUserLoggedIn may come from the check that
+     * only sees a token is stored, so the portal calls this before it acts on
+     * that state. Prefs that cannot be loaded count as logged out.
+     */
+    suspend fun resolveLogin(): Boolean {
+        val loggedIn = try {
+            upholdClient.loadPrefs()
+            upholdClient.isAuthenticated
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            log.warn("failed to load the Uphold prefs: {}", ex.javaClass.simpleName)
+            false
+        }
+        _uiState.update { it.copy(isUserLoggedIn = loggedIn) }
+        return loggedIn
     }
 
     suspend fun refreshBalance() {
         try {
             _uiState.update { it.copy(isBalanceUpdating = true) }
+            // isUserLoggedIn may still come from the check that only sees a
+            // token is stored. A token that cannot be decrypted must not send a
+            // request: its 401 would clear whatever token is stored by then.
+            if (!resolveLogin()) {
+                _uiState.update { it.copy(isBalanceUpdating = false) }
+                return
+            }
             val balance = upholdClient.getDashBalance()
             globalConfig.lastUpholdBalance = balance.toString()
             val dash = balance.toDash()
             val fiatBalance = exchangeRate?.dashToFiat(dash)
             _uiState.update { it.copy(balance = dash, fiatBalance = fiatBalance, isBalanceUpdating = false) }
+        } catch (ex: CancellationException) {
+            // Cancelled while the prefs load (the fragment's scope ended): the
+            // retained state must not keep showing a refresh that stopped.
+            _uiState.update { it.copy(isBalanceUpdating = false) }
+            throw ex
         } catch (ex: Exception) {
             log.error("Error refreshing balance: ${ex.message}")
 

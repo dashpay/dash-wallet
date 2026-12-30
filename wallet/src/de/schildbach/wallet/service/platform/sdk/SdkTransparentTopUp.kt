@@ -28,8 +28,25 @@ import org.bitcoinj.core.Sha256Hash
 import org.dashfoundation.dashsdk.wallet.TrackedAssetLock
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/**
+ * Platform's minimum asset-lock value for an identity top-up from Core, in duffs (rs-dpp
+ * `IdentityTopUpTransition::calculate_min_required_fee_v1`):
+ * `fee_version.state_transition_min_fees.identity_topup_base_cost` (500 000 credits) +
+ * `dpp_versions.state_transitions.identities.asset_locks
+ * .required_asset_lock_duff_balance_for_processing_start_for_identity_top_up` (50 000 duffs)
+ * × [CREDITS_PER_DUFF] = 50 500 000 credits. Platform rejects a top-up below it only AFTER the
+ * lock is broadcast, so a NEW lock below it is refused before it is built; resuming an earlier,
+ * already built lock is never gated by it.
+ */
+internal const val CORE_MIN_IDENTITY_TOP_UP_DUFFS = 50_500L
+
+/** The [SdkWriteResult.NotBroadcast] reason of a new Core top-up lock below [CORE_MIN_IDENTITY_TOP_UP_DUFFS]. */
+internal const val BELOW_IDENTITY_TOP_UP_MINIMUM_REASON = "below the identity top-up minimum"
 
 // ── Source seam ───────────────────────────────────────────────────────
 
@@ -231,6 +248,39 @@ internal class DashSdkTransparentTopUpSource(
 // ── Service ───────────────────────────────────────────────────────────
 
 /**
+ * [SdkTransparentTopUp.topUpReportingLockTxId]'s [SdkWriteResult.Broadcast] payload: the
+ * identity's new [creditBalance] (or [SdkTransparentTopUp.BALANCE_ALREADY_CREDITED]) and,
+ * best-effort, the top-up asset lock's DISPLAY-order txid hex.
+ *
+ * [resumedEarlier]: the resume gate found an EARLIER unresolved top-up lock for this identity and
+ * completed THAT one (its amount, not the requested one); no new asset lock was built, so the
+ * requested top-up was NOT executed.
+ */
+data class TopUpOutcome(
+    val creditBalance: Long,
+    val lockTxIdDisplayHexOrNull: String?,
+    val resumedEarlier: Boolean = false
+)
+
+/**
+ * What a Core top-up of an identity would do if it ran now ([SdkTransparentTopUp.coreTopUpRoute]):
+ * the amount pages' preflight for [CORE_MIN_IDENTITY_TOP_UP_DUFFS], which gates only a NEW lock.
+ */
+enum class CoreTopUpRoute {
+    /** No unresolved top-up lock for the identity: a new lock is built, so the minimum applies. */
+    NEW_LOCK,
+
+    /** The resume gate would complete an earlier, unresolved top-up lock: no minimum. */
+    RESUMES_LOCK,
+
+    /**
+     * Could not be told (no bound wallet, an identity the SDK does not manage, or a failed read):
+     * the amount page applies no minimum and the send decides ([SdkTransparentTopUp.topUpTransparent]).
+     */
+    UNKNOWN
+}
+
+/**
  * TRANSPARENT-funded identity TOP-UP ("Buy Credits") — the post-cutover
  * replacement for the dashj asset-lock funding path in
  * [de.schildbach.wallet.ui.send.BuyCreditsFragment] /
@@ -389,6 +439,45 @@ class SdkTransparentTopUp internal constructor(
         identityIdBase58: String,
         amountDuffs: Long,
         newUserIntent: Boolean
+    ): SdkWriteResult<Long> = topUpGuarded(identityIdBase58, amountDuffs, newUserIntent, onLockTxId = {})
+
+    /**
+     * [topUp], and on [SdkWriteResult.Broadcast] also the DISPLAY-order txid of the top-up's
+     * asset lock ([TopUpOutcome.lockTxIdDisplayHexOrNull]) — the same post-success capture that
+     * labels the lock "Topup". Best-effort: an unrecoverable txid is null and never changes the
+     * outcome. [TopUpOutcome.resumedEarlier] says the Broadcast completed an EARLIER unresolved
+     * top-up lock the resume gate found, not a new one of [amountDuffs]: the caller must not
+     * report it as this request.
+     */
+    suspend fun topUpReportingLockTxId(
+        identityIdBase58: String,
+        amountDuffs: Long,
+        newUserIntent: Boolean
+    ): SdkWriteResult<TopUpOutcome> {
+        val lockTxId = AtomicReference<String?>(null)
+        val resumedEarlier = AtomicBoolean(false)
+        return when (
+            val result = topUpGuarded(
+                identityIdBase58,
+                amountDuffs,
+                newUserIntent,
+                onLockTxId = { lockTxId.set(it) },
+                onResumedEarlier = { resumedEarlier.set(true) }
+            )
+        ) {
+            is SdkWriteResult.Broadcast ->
+                SdkWriteResult.Broadcast(TopUpOutcome(result.value, lockTxId.get(), resumedEarlier.get()))
+            is SdkWriteResult.NotBroadcast -> result
+            is SdkWriteResult.Ambiguous -> result
+        }
+    }
+
+    private suspend fun topUpGuarded(
+        identityIdBase58: String,
+        amountDuffs: Long,
+        newUserIntent: Boolean,
+        onLockTxId: (String) -> Unit,
+        onResumedEarlier: () -> Unit = {}
     ): SdkWriteResult<Long> {
         synchronized(this) {
             when (guard) {
@@ -407,7 +496,15 @@ class SdkTransparentTopUp internal constructor(
             }
         }
         val result = try {
-            withContext(ioDispatcher) { topUpTransparent(identityIdBase58, amountDuffs, newUserIntent) }
+            withContext(ioDispatcher) {
+                topUpTransparent(
+                    identityIdBase58,
+                    amountDuffs,
+                    newUserIntent,
+                    onLockTxId = onLockTxId,
+                    onResumedEarlier = onResumedEarlier
+                )
+            }
         } catch (t: Throwable) {
             // A thrown (non-cancellation) failure escaping the pipeline is, by
             // the money-path contract, treated as unconfirmed: it may have
@@ -435,6 +532,39 @@ class SdkTransparentTopUp internal constructor(
     }
 
     /**
+     * Read-only preflight for the amount pages: whether a top-up of [identityIdBase58] would now
+     * build a NEW asset lock ([CoreTopUpRoute.NEW_LOCK], refused below
+     * [CORE_MIN_IDENTITY_TOP_UP_DUFFS]) or resume the unresolved one the resume gate finds
+     * ([CoreTopUpRoute.RESUMES_LOCK], any amount). The same lookups, in the same order, as
+     * [topUpTransparent]'s resume gate: the bound wallet, the identity's registration index from
+     * the SDK's managed list, then [TransparentTopUpSource.unresolvedTopUpAssetLock].
+     *
+     * A lookup that fails, or an identity the SDK does not manage, is [CoreTopUpRoute.UNKNOWN],
+     * never NEW_LOCK: [topUpTransparent] does not read a failed lookup as "no lock" either (it
+     * refuses the send), so the page must not tell a user who may hold a resumable lock that the
+     * amount is too small. Advisory only: takes no guard, and the send re-reads everything. A lock
+     * Platform rejects as already consumed (the send's one fresh-build retry) still reads
+     * RESUMES_LOCK here; the send then applies the minimum to that fresh build.
+     */
+    suspend fun coreTopUpRoute(identityIdBase58: String): CoreTopUpRoute = try {
+        withContext(ioDispatcher) {
+            val idBase58 = identityIdBase58.trim()
+            val walletId = if (idBase58.isEmpty()) null else source.boundWalletIdOrNull()
+            val ref = walletId?.let { source.resolveManagedIdentity(it, idBase58) }
+            when {
+                walletId == null || ref == null -> CoreTopUpRoute.UNKNOWN
+                source.unresolvedTopUpAssetLock(walletId, ref.registrationIndex) != null ->
+                    CoreTopUpRoute.RESUMES_LOCK
+                else -> CoreTopUpRoute.NEW_LOCK
+            }
+        }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        log.warn("top-up preflight: lock lookup failed; unknown ({})", safeErrorSummary(t))
+        CoreTopUpRoute.UNKNOWN
+    }
+
+    /**
      * The full pipeline. One funding attempt (resume-gated); the
      * [SdkWriteResult] three-valued contract holds
      * ([SdkWriteResult.Ambiguous] is never retried by anyone).
@@ -450,7 +580,19 @@ class SdkTransparentTopUp internal constructor(
          * rejected as already-consumed (see the catch below). Non-null also
          * means "this is the retry", so it can never loop.
          */
-        skipLockOutpoint: Pair<ByteArray, Int>? = null
+        skipLockOutpoint: Pair<ByteArray, Int>? = null,
+        /**
+         * Receives the DISPLAY-order txid of the top-up's asset lock once it is known on a
+         * successful top-up (best-effort; see [topUpReportingLockTxId]). Must not throw.
+         */
+        onLockTxId: (String) -> Unit = {},
+        /**
+         * Called, on a [newUserIntent], before a [SdkWriteResult.Broadcast] that consumed an
+         * EARLIER request's unresolved top-up lock the resume gate found (its amount, not
+         * [amountDuffs]) instead of building a new one ([TopUpOutcome.resumedEarlier]). Must not
+         * throw.
+         */
+        onResumedEarlier: () -> Unit = {}
     ): SdkWriteResult<Long> {
         // Fail closed unless the cutover is committed — pre-cutover this path
         // must submit nothing (the dashj path owns funding then).
@@ -511,6 +653,12 @@ class SdkTransparentTopUp internal constructor(
             // FRESH build rather than risk a double-pay. Retry-safe: nothing
             // was spent.
             return notBroadcast("resume-gate recovery lookup failed", t)
+        }
+
+        // A fresh lock below Platform's minimum would be broadcast and then rejected: refuse it
+        // before it is built. Only a NEW lock: a resumed one is whatever was locked earlier.
+        if (existingLock == null && amountDuffs < CORE_MIN_IDENTITY_TOP_UP_DUFFS) {
+            return notBroadcast(BELOW_IDENTITY_TOP_UP_MINIMUM_REASON, null)
         }
 
         // A fresh build selects new inputs; refuse it while an uncertain payment's are exposed.
@@ -575,6 +723,7 @@ class SdkTransparentTopUp internal constructor(
                     // the attempt that actually credited died before recording.
                     try {
                         val lockTxidDisplayHex = displayHexOf(existingLock.outpointTxid)
+                        onLockTxId(lockTxidDisplayHex)
                         seedAssetLockKind(lockTxidDisplayHex, AssetLockKind.TOPUP)
                         recordTopUp(lockTxidDisplayHex, idBase58)
                     } catch (t2: Throwable) {
@@ -594,7 +743,9 @@ class SdkTransparentTopUp internal constructor(
                     identityIdBase58,
                     amountDuffs,
                     newUserIntent,
-                    skipLockOutpoint = existingLock.outpointTxid to existingLock.outpointVout
+                    skipLockOutpoint = existingLock.outpointTxid to existingLock.outpointVout,
+                    onLockTxId = onLockTxId,
+                    onResumedEarlier = onResumedEarlier
                 )
             }
             return when (val classified = classifyBroadcastFailure(t)) {
@@ -656,6 +807,7 @@ class SdkTransparentTopUp internal constructor(
                 // first feed classification already reads "Topup"; the Room
                 // insert below is the durable backstop across restarts. Same
                 // display-hex key the resolver hashes into TopUpsDao.getByTxId.
+                onLockTxId(lockTxidDisplayHex)
                 seedAssetLockKind(lockTxidDisplayHex, AssetLockKind.TOPUP)
                 recordTopUp(lockTxidDisplayHex, idBase58)
             } else {
@@ -670,6 +822,9 @@ class SdkTransparentTopUp internal constructor(
             log.warn("failed to capture/record top-up asset-lock txid", t)
         }
 
+        // On a new intent the resume branch completed an EARLIER request's lock (whatever amount
+        // it locked), not a top-up of amountDuffs. (On a rerun the lock is this request's own.)
+        if (existingLock != null && newUserIntent) onResumedEarlier()
         return SdkWriteResult.Broadcast(newBalance)
     }
 

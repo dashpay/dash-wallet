@@ -310,7 +310,7 @@ class SdkVotingQueries internal constructor(
         // cost ~1.8 min before the dashj fallback below can answer in ~0.5 s.
         // A timeout returns null here, which is the SAME "fall back to dashj"
         // signal every other failure in this class produces.
-        val payload = boundedSdkPlatformQuery("voting.contestedResourceVoteState[$normalized]") {
+        val payload = boundedSdkPlatformQuery("voting.contestedResourceVoteState") {
             source.contestedResourceVoteState(
                 contractId = contractId.toString(),
                 documentTypeName = DOCUMENT_TYPE,

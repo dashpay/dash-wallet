@@ -93,6 +93,9 @@ internal fun wipeCancelledWriteResult(
  *   [DashSdkError.PlatformWallet.ShieldedNoRecordedAnchor]) — shielded-op
  *   codes that shouldn't appear on a document transition, classified
  *   correctly in case they ever do.
+ * - [DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded] (also when wrapped):
+ *   the Platform → Shielded shield's input set cannot cover the amount plus input 0's
+ *   fee reserve, raised before anything is built.
  *
  * Also definitively pre-broadcast, message-matched because the SDK exposes no
  * typed error for them: the shielded BUILD-INPUT refusals (exit-denomination
@@ -144,7 +147,115 @@ internal const val REASON_PRE_BROADCAST_ASSET_LOCK_SELECTION =
 internal const val REASON_PRE_BROADCAST_ASSET_LOCK_SIGNING =
     "pre-broadcast asset-lock signing failure"
 
+/**
+ * [classifyBroadcastFailure] reason for
+ * [DashSdkError.PlatformWallet.ShieldedIdentityDebitPending]: an EARLIER identity-funded
+ * shield (Type 21) is still unresolved, so the SDK neither built nor broadcast this one.
+ * Nothing was submitted; the same request works once shielded sync has reconciled the
+ * earlier debit.
+ */
+internal const val REASON_SHIELDED_IDENTITY_DEBIT_PENDING =
+    "pre-broadcast: an earlier identity shield is still unresolved"
+
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded]
+ * (native code 41): a Platform → Shielded shield (Type 15) whose Platform Payment account's
+ * deterministic input set cannot cover the amount plus input 0's retained fee reserve. Raised
+ * while fetching the input nonces, before anything is built — nothing was broadcast. The SDK
+ * says to confirm a SMALLER amount, not to retry unchanged, so the UI reads it as a shortfall.
+ */
+internal const val REASON_PLATFORM_SHIELD_CAPACITY_EXCEEDED =
+    "pre-broadcast: the platform addresses cannot cover the shield amount and fee reserve"
+
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange]
+ * (native code 79): a shielded withdrawal whose gross amount is outside the protocol range for
+ * its Core fee rate. Refused before any note is reserved or anything built; another amount fits.
+ */
+internal const val REASON_SHIELDED_WITHDRAWAL_AMOUNT_OUT_OF_RANGE =
+    "pre-broadcast: the shielded withdrawal amount is outside the protocol range"
+
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes]
+ * (native code 78): the amount needs more notes than one shielded transition can spend.
+ * Refused during note selection, before any note is reserved or anything built.
+ */
+internal const val REASON_SHIELDED_SPEND_TOO_MANY_NOTES =
+    "pre-broadcast: the amount needs more shielded notes than one transition can spend"
+
+/**
+ * [classifyBroadcastFailure] reason for [DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable]
+ * (native code 88): no checkpoint of the local commitment tree covers a selected note yet.
+ * Refused while the spend is assembled, before the proof and the broadcast, with the notes
+ * released; a later shielded sync lifts it.
+ */
+internal const val REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE =
+    "pre-broadcast: no commitment-tree checkpoint covers a selected shielded note yet"
+
+/** Whether [t], or an error in its cause chain, is [DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded]. */
+private fun isPlatformShieldCapacityExceeded(t: Throwable): Boolean {
+    var cause: Throwable? = t
+    var hops = 0
+    while (cause != null && hops++ < 8) {
+        if (cause is DashSdkError.PlatformWallet.PlatformShieldCapacityExceeded) return true
+        cause = cause.cause
+    }
+    return false
+}
+
+/**
+ * Whether [t], or an SDK error in its cause chain, is a TYPED "the submission may have
+ * executed, its result is unproven" outcome: rs-sdk `StateTransitionResultUnconfirmed`
+ * (dashpay/platform#5556) as [DashSdkError.StateTransitionResultUnconfirmed] (rs-sdk-ffi
+ * code 11) or, through platform-wallet, [DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed]
+ * (code 20), and the shielded / masternode-withdrawal siblings. Their message carries the
+ * SDK's diagnostic (a node's refusal, a timeout, a consensus error) and no proof, so no
+ * message match may read one as pre-broadcast or as a terminal answer.
+ *
+ * Not [DashSdkError.PlatformWallet.PublicContactRequestUnconfirmed]: that one refuses a NEW
+ * request before signing anything, while an EARLIER one is unresolved.
+ */
+internal fun isSubmissionOutcomeUnconfirmed(t: Throwable): Boolean {
+    var cause: Throwable? = t
+    var hops = 0
+    while (cause != null && hops++ < 8) {
+        when (cause) {
+            is DashSdkError.StateTransitionResultUnconfirmed,
+            is DashSdkError.PlatformWallet.TransactionBroadcastUnconfirmed,
+            is DashSdkError.PlatformWallet.ShieldedSpendUnconfirmed,
+            is DashSdkError.PlatformWallet.ShieldedCreateUnconfirmed,
+            is DashSdkError.PlatformWallet.ShieldedClaimUnconfirmed,
+            is DashSdkError.PlatformWallet.MasternodeWithdrawalUnconfirmed -> return true
+        }
+        cause = cause.cause
+    }
+    return false
+}
+
 internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = when {
+    // FIRST, before any message arm: the SDK says the submission may have executed. Its
+    // message embeds an arbitrary diagnostic ("Insufficient funds", "no private key stored",
+    // …) that must never turn it into NotBroadcast.
+    isSubmissionOutcomeUnconfirmed(t) -> SdkWriteResult.Ambiguous(t)
+    // Raised by the Platform → Shielded shield while fetching the input nonces, before
+    // building (rs-platform-wallet `map_shield_input_fetch_error`): nothing was built or
+    // broadcast. Checked through the cause chain, but only after the unconfirmed arm above.
+    isPlatformShieldCapacityExceeded(t) ->
+        SdkWriteResult.NotBroadcast(REASON_PLATFORM_SHIELD_CAPACITY_EXCEEDED, t)
+    // Typed shielded-spend refusals, all raised before any note is reserved, the proof is
+    // built or anything is broadcast (rs-platform-wallet v5.2-dev, SDK 5.2.0-int01):
+    // - code 79: `reserve_unspent_notes` (shielded/operations.rs:5350) runs
+    //   `ensure_withdrawal_amount_in_range` (note_selection.rs:742) before reserving;
+    // - code 78: `select_notes_with_fee` (note_selection.rs:534), during selection, before
+    //   the reservation (operations.rs:5683 turns it into ShieldedPlanChanged for a plan);
+    // - code 88: `select_recorded_spends` (operations.rs:5137) and the token pool's
+    //   `spend_paths` (token_pool.rs:1253), while the spends are assembled, before the build.
+    t is DashSdkError.PlatformWallet.ShieldedWithdrawalAmountOutOfRange ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_WITHDRAWAL_AMOUNT_OUT_OF_RANGE, t)
+    t is DashSdkError.PlatformWallet.ShieldedSpendTooManyNotes ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_SPEND_TOO_MANY_NOTES, t)
+    t is DashSdkError.PlatformWallet.ShieldedMerkleWitnessUnavailable ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_MERKLE_WITNESS_UNAVAILABLE, t)
     t is DashSdkError.InvalidParameter ||
         t is DashSdkError.InvalidState ||
         t is DashSdkError.NotFound ||
@@ -244,6 +355,26 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // submitted and the selection released — retryable with a smaller
     // amount. The message arms below stay as the fallback for AAR lines
     // that still surface these as WalletOperation strings.
+    // Raised by the identity shields (Type 21) BEFORE building: an earlier identity
+    // debit is still unresolved, so this request was never built or broadcast (SDK KDoc
+    // of `ShieldedIdentityDebitPending` and of `shieldedShieldFromIdentity*`).
+    t is DashSdkError.PlatformWallet.ShieldedIdentityDebitPending ->
+        SdkWriteResult.NotBroadcast(REASON_SHIELDED_IDENTITY_DEBIT_PENDING, t)
+    // An identity whose credits cannot cover the amount plus the fee (FFI code 39). At
+    // rs-platform-wallet v5.2-dev (SDK 5.2.0-int01) every source is either before any
+    // submission or a definite refusal:
+    // - the DPNS-purchase pre-flight against the local balance, before signing;
+    // - the identity shield (Type 21) pre-flight against the proved balance, before the
+    //   redrive guard is armed or anything is broadcast (its post-submit refusals still
+    //   settle into ShieldedSpendUnconfirmed, Ambiguous);
+    // - `promote_identity_insufficient_balance`, which the identity withdrawal, identity
+    //   → addresses transfer, DPNS give-up and document-trade calls apply to Platform's
+    //   `IdentityInsufficientBalanceError`. It reads `dash_sdk::Error::consensus_error`,
+    //   which is None for an unconfirmed submission, so it only fires on a definite
+    //   CheckTx refusal; the FFI maps an unconfirmed Sdk error to code 20 first.
+    // None of these transitions is funded by an asset lock.
+    t is DashSdkError.PlatformWallet.InsufficientIdentityCredits ->
+        SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_BUILD_SHORTFALL, t)
     t is DashSdkError.PlatformWallet.CoreInsufficientFunds ->
         SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_BUILD_SHORTFALL, t)
     t is DashSdkError.PlatformWallet.AssetLockInsufficientFunds ->
@@ -254,11 +385,22 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // "Coin selection error: Insufficient funds: available N, required M").
     // Message-matched until the SDK exposes a typed InsufficientFunds error
     // (SDK issue to file). Retryable with a smaller amount.
+    //
+    // "Insufficient address balance" is dpp's `AddressNotEnoughFundsError`. The
+    // Platform-address sends (withdrawal, transfer, identity top-up from addresses)
+    // pick inputs from cached balances; rs-sdk `fetch_inputs_with_nonce`
+    // (address_inputs.rs) re-reads each input from Platform and raises it before the
+    // transition is signed. Platform raises the same error as a consensus verdict;
+    // rs-sdk returns a CheckTx refusal as is (definite: nothing executes) and turns a
+    // possibly accepted or result-wait verdict into StateTransitionResultUnconfirmed,
+    // which the first arm keeps Ambiguous. The message names the address and the
+    // balances, so the reason stays the static constant.
     t.message?.let { m ->
         m.contains("Insufficient funds") ||
             m.contains("Coin selection error") ||
             m.contains("transaction build failed") ||
-            m.contains("set_funding failed")
+            m.contains("set_funding failed") ||
+            m.contains("Insufficient address balance")
     } == true ->
         SdkWriteResult.NotBroadcast(REASON_PRE_BROADCAST_BUILD_SHORTFALL, t)
     // Shielded note selection (rs-platform-wallet note_selection.rs) runs
@@ -343,7 +485,17 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
             m.contains("platform address network mismatch") ||
             m.contains("invalid core address") ||
             m.contains("core address network mismatch") ||
-            m.contains("overflows u64")
+            m.contains("overflows u64") ||
+            // A third-party shield (Type 15 / Type 21 to a recipient) whose recipient
+            // this wallet's own shielded account recognizes: rs-platform-wallet
+            // `resolve_shield_recipient` refuses it before building anything.
+            m.contains("recipient belongs to this shielded account") ||
+            // The identity shield (Type 21) could not read the identity's nonce:
+            // rs-platform-wallet `shield_from_identity_to` (shielded/operations.rs)
+            // raises ShieldedBuildError("fetch identity nonce: …") before building,
+            // before recording the activity row and the redrive record, and before
+            // the broadcast. That is the only place this text is raised.
+            m.contains("fetch identity nonce")
     } == true ->
         SdkWriteResult.NotBroadcast("pre-broadcast shielded build-input validation failure", t)
     else -> SdkWriteResult.Ambiguous(t)

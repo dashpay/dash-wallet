@@ -218,7 +218,7 @@ class SdkIdentityVerifyQueries internal constructor(
             // Bounded per round trip: a DAPI node with an expired TLS cert
             // otherwise costs ~1.8 min before the existing dashj fallback runs.
             // A timeout takes that identical fallback path.
-            val payload = boundedSdkPlatformQuery("identityVerify.search[$username]") {
+            val payload = boundedSdkPlatformQuery("identityVerify.search") {
                 source.search(
                     whereJson = SdkIdentityVerifyQueryMapping.whereOwnerAndLabel(ownerId, username),
                     orderByJson = SdkIdentityVerifyQueryMapping.ORDER_BY_NORMALIZED_LABEL,

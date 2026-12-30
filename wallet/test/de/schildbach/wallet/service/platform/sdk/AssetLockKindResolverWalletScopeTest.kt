@@ -31,6 +31,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.bitcoinj.core.Coin
 import org.bitcoinj.core.Context
@@ -41,6 +42,7 @@ import org.bitcoinj.script.ScriptBuilder
 import org.dashfoundation.dashsdk.persistence.DashDatabase
 import org.dashfoundation.dashsdk.persistence.dao.AssetLockDao
 import org.dashfoundation.dashsdk.persistence.dao.TransactionDao
+import org.dashfoundation.dashsdk.persistence.entities.AssetLockEntity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -116,6 +118,63 @@ class AssetLockKindResolverWalletScopeTest {
         }
         accountQuery.bindTo(program)
         assertArrayEquals(walletIdFromHex(walletIdHex), binds[1] as ByteArray)
+    }
+
+    @Test
+    fun platformAddressFundingType_resolvesToPlatformWithoutTheAccountProbe() = runTest {
+        // `AssetLockFundingType::AssetLockAddressTopUp` — the Core → Platform-address send.
+        every { db.assetLockDao() } returns mockk<AssetLockDao> {
+            coEvery { fundingTypeForTxid(hex) } returns ASSET_LOCK_FUNDING_TYPE_ADDRESS_TOPUP
+        }
+        every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
+
+        assertEquals(AssetLockKind.PLATFORM, resolver().kindFor(hex))
+        // The durable funding type answered: no credit-account fallback ran.
+        verify(exactly = 0) { readable.query(any<SupportSQLiteQuery>()) }
+    }
+
+    @Test
+    fun seededPlatformKind_winsBeforeTheSdkRowLands() = runTest {
+        every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
+        val resolver = resolver()
+        resolver.seed(hex.uppercase(), AssetLockKind.PLATFORM)
+
+        assertEquals(AssetLockKind.PLATFORM, resolver.kindFor(hex))
+        coVerify(exactly = 0) { transactionDao.transactionKindForDisplayTxid(any()) }
+    }
+
+    @Test
+    fun seededExternalShieldKind_winsBeforeTheSdkRowLands() = runTest {
+        // Core → third-party Shielded send: only the authoring path knows the recipient
+        // was external, so the in-memory seed is what makes the row read as a send.
+        every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
+        val resolver = resolver()
+        resolver.seed(hex, AssetLockKind.SHIELD_EXTERNAL)
+
+        assertEquals(AssetLockKind.SHIELD_EXTERNAL, resolver.kindFor(hex))
+        coVerify(exactly = 0) { transactionDao.transactionKindForDisplayTxid(any()) }
+    }
+
+    @Test
+    fun shieldFundingType_withoutARecordedRecipient_isUndecided() = runTest {
+        // A lock the SDK recorded no recipient for (tracked before recipients were
+        // recorded): its owner cannot be told, so "Shielded transfer", never Internal.
+        every { db.assetLockDao() } returns mockk<AssetLockDao> {
+            coEvery { fundingTypeForTxid(hex) } returns 5
+            every { observeByWalletAndFundingType(any(), 5) } returns flowOf(
+                listOf(
+                    mockk<AssetLockEntity> {
+                        every { outPointHex } returns "$hex:0"
+                        every { statusRaw } returns 4
+                        every { amountDuffs } returns 100_000L
+                        every { shieldedRecipientRaw43 } returns null
+                    }
+                )
+            )
+        }
+        every { sdkService.loadedWalletIds() } returns setOf(walletIdHex)
+
+        assertEquals(AssetLockKind.SHIELD_UNDECIDED, resolver().kindFor(hex))
     }
 
     @Test

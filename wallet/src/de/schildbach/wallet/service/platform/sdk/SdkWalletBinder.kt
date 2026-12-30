@@ -617,6 +617,33 @@ class SdkWalletBinder internal constructor(
         }
 
     /**
+     * Forget everything a bind established in memory, after the SDK wallet manager was replaced
+     * in place ([DashSdkService.reloadWalletManager]). The reloaded wallet is the same one, from
+     * the same rows, but it comes up as after a process start: at the default address windows,
+     * with no rewind armed, and with nothing bound to this binder's latches. The next binding
+     * trigger therefore runs the pass a fresh process runs. Nothing durable is touched: the owed
+     * rescans stay owed and are armed again by that pass.
+     *
+     * Serialized under the binder [mutex], so a pass in flight against the old manager finishes
+     * or fails before the latches clear.
+     */
+    internal suspend fun resetForRuntimeReload() {
+        mutex.withLock {
+            log.info("binder state reset: the SDK wallet manager was reloaded, the next trigger binds again")
+            boundWalletIdHex = null
+            boundWalletFingerprint = null
+            completed = false
+            synchronized(discoveryLock) {
+                contactStoreGeneration++
+                contactDiscoveryWalletIdHex = null
+            }
+            widenedWalletIdHex = null
+            debtRecordedWalletIdHex = null
+            owedRescanArmedInProcess = null
+        }
+    }
+
+    /**
      * Forget everything a previous pass established — the shadow-state
      * recovery hook ([L1ShadowSyncService.recoverByRecreatingWallet])
      * calls this right after [DashSdkService.removeAppWallet] destroyed

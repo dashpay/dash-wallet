@@ -17,6 +17,7 @@
 
 package de.schildbach.wallet.payments
 
+import de.schildbach.wallet.service.platform.sdk.ReservationLockMirror
 import de.schildbach.wallet.service.platform.sdk.SdkDeferredPayment
 import de.schildbach.wallet.service.platform.sdk.SdkL1SendService
 import de.schildbach.wallet.service.platform.sdk.SdkWriteResult
@@ -26,6 +27,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.data.ResponseResource
 import org.dash.wallet.common.services.PaymentSubmissionPendingException
@@ -66,11 +68,14 @@ class MayaBlockchainApiImplWalletSessionTest {
     private val sdkL1SendService = mockk<SdkL1SendService>(relaxed = true)
     private val mayaWebApi = mockk<MayaWebApi>(relaxed = true)
 
+    private val lockMirror = mockk<ReservationLockMirror>(relaxed = true)
+    private val bridgeFactory = mockk<de.schildbach.wallet.service.platform.sdk.SdkBridgedTransactionFactory>(relaxed = true)
+
     private val api = MayaBlockchainApiImpl(
         sdkL1SendService,
         mayaWebApi,
-        mockk(relaxed = true),
-        mockk(relaxed = true),
+        lockMirror,
+        bridgeFactory,
         Provider { walletPayments },
         fundingSelection = de.schildbach.wallet.payments.FundingSelectionLock()
     )
@@ -153,5 +158,67 @@ class MayaBlockchainApiImplWalletSessionTest {
         } finally {
             unmockkObject(TransactionDecoder)
         }
+    }
+
+    /** A deposit the SDK broadcast, with [cutOver] as the cutover state. */
+    private fun broadcastDeposit(cutOver: Boolean?): SdkDeferredPayment {
+        val deposit = model()
+        val memo = requireNotNull(deposit.memo).toByteArray()
+        val txidHex = "cd".repeat(32)
+        val payment = mockk<SdkDeferredPayment>(relaxed = true) {
+            every { this@mockk.txidHex } returns txidHex
+        }
+        coEvery { sdkL1SendService.cutoverCommittedOrUnknown() } returns cutOver
+        coEvery { sdkL1SendService.buildDeferredMayaDeposit(any(), any(), any(), any(), any()) } returns payment
+        coEvery { sdkL1SendService.broadcastDeferredPayment(payment, any()) } returns SdkWriteResult.Broadcast(txidHex)
+        mockkObject(TransactionDecoder)
+        try {
+            every { TransactionDecoder.decode(any(), any()) } returns DecodedTransaction(
+                ByteArray(32),
+                listOf(DecodedTransaction.Input(ByteArray(32), 0, null)),
+                listOf(
+                    DecodedTransaction.Output(
+                        deposit.vaultAddress,
+                        1_000_000L,
+                        byteArrayOf(0x76, 0xa9.toByte(), 0x14) + ByteArray(20) +
+                            byteArrayOf(0x88.toByte(), 0xac.toByte())
+                    ),
+                    DecodedTransaction.Output(null, 0L, expectedOpReturnScript(memo))
+                )
+            )
+            val result = runBlocking { api.buildAndSendSwapTx(deposit, WalletSession(walletA)) }
+            assertTrue("sent: $result", result is ResponseResource.Success)
+        } finally {
+            unmockkObject(TransactionDecoder)
+        }
+        return payment
+    }
+
+    @Test
+    fun `after the cutover a sent deposit releases its locks and commits nothing to dashj`() {
+        // Nothing marks the spent outpoints spent in dashj any more: a lock left on them would make
+        // the app-lock guard refuse every later Max send and Max quote.
+        val payment = broadcastDeposit(cutOver = true)
+
+        coVerify(exactly = 1) { lockMirror.setLocks(payment, locked = false) }
+        coVerify(exactly = 0) { bridgeFactory.bridge(any(), any(), any(), any(), any()) }
+        // the send analytics the bridge logs before the cutover
+        verify(exactly = 1) { bridgeFactory.logSendInBackground("cd".repeat(32)) }
+    }
+
+    @Test
+    fun `with the cutover state unreadable a sent deposit is treated as after the cutover`() {
+        val payment = broadcastDeposit(cutOver = null)
+
+        coVerify(exactly = 1) { lockMirror.setLocks(payment, locked = false) }
+        coVerify(exactly = 0) { bridgeFactory.bridge(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `before the cutover a sent deposit is bridged and keeps its locks`() {
+        val payment = broadcastDeposit(cutOver = false)
+
+        coVerify(exactly = 1) { bridgeFactory.bridge("cd".repeat(32), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { lockMirror.setLocks(payment, locked = false) }
     }
 }

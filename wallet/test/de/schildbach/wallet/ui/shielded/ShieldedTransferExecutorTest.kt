@@ -369,11 +369,11 @@ class ShieldedTransferExecutorTest {
         // one reserve-adjusted retry inside the same operation, then Success
         assertEquals(ShieldedSubmitState.Success, executor.submitState.value)
         // first the full balance, then requested minus the estimated
-        // reserve for 7 UTXOs: (7 × 148 + 300) × 2 = 2672 duffs →
-        // 58_999_510 − 2_672 = 58_996_838
+        // reserve for 7 UTXOs: the fee of (7 × 148 + 300) × 2 = 2672 bytes at
+        // 100 duffs per byte, 267_200 duffs → 58_999_510 − 267_200 = 58_732_310
         coVerifyOrder {
             shieldedService.shieldFromWallet(maxShieldRequested)
-            shieldedService.shieldFromWallet(Dash(58_996_838L))
+            shieldedService.shieldFromWallet(Dash(58_732_310L))
         }
         coVerify(exactly = 2) { shieldedService.shieldFromWallet(any()) }
     }
@@ -404,14 +404,15 @@ class ShieldedTransferExecutorTest {
 
     @Test
     fun assetLockMaxFeeReserve_sizesFromTheUtxoCount_withTheMinimumClamp() {
-        // 0 UTXOs (or a degenerate negative) → the 1000-duff minimum
-        assertEquals(Dash(1_000L), assetLockMaxFeeReserve(0))
-        assertEquals(Dash(1_000L), assetLockMaxFeeReserve(-3))
-        // 1 UTXO: (148 + 300) × 2 = 896 — still under the clamp
-        assertEquals(Dash(1_000L), assetLockMaxFeeReserve(1))
-        // typical counts: (n × 148 + 300) × 2
-        assertEquals(Dash(2_672L), assetLockMaxFeeReserve(7))
-        assertEquals(Dash(30_200L), assetLockMaxFeeReserve(100))
+        // Priced at the SDK's Core fee rate, 100 duffs per byte.
+        // 0 UTXOs (or a degenerate negative) → the minimum, the fee of 1000 bytes
+        assertEquals(Dash(100_000L), assetLockMaxFeeReserve(0))
+        assertEquals(Dash(100_000L), assetLockMaxFeeReserve(-3))
+        // 1 UTXO: (148 + 300) × 2 = 896 bytes — still under the clamp
+        assertEquals(Dash(100_000L), assetLockMaxFeeReserve(1))
+        // typical counts: the fee of (n × 148 + 300) × 2 bytes
+        assertEquals(Dash(267_200L), assetLockMaxFeeReserve(7))
+        assertEquals(Dash(3_020_000L), assetLockMaxFeeReserve(100))
     }
 
     @Test

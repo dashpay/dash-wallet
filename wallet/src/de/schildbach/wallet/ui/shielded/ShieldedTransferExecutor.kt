@@ -172,22 +172,26 @@ internal fun isAssetLockSelectionShort(failure: SdkWriteResult.NotBroadcast): Bo
  * The L1 fee reserve to withhold from a max ("spend everything") shield
  * whose asset-lock coin selection came up short.
  *
- * Rust builds the asset lock at `DEFAULT_FEE_PER_KB = 1000` duffs/kB
- * (rs-platform-wallet asset_lock/manager.rs) — 1 duff per byte — and a max
- * spend selects (essentially) every spendable UTXO as an input. So the fee
- * is bounded by the transaction size: ~148 vbytes per input plus ~300
- * bytes for the outputs, the asset-lock payload and overhead, doubled as a
- * safety margin. Over-reserving is LOSSLESS: the builder returns any
- * excess as an L1 change output, so a too-big reserve merely leaves a few
- * duffs unshielded in the wallet. [spendableUtxoCount] comes from dashj,
- * which is a valid proxy for the SDK wallet's input count because the two
- * are kept in byte-exact UTXO parity (the dual-engine parity harness gates
- * every wallet shield). Clamped to a 1000-duff minimum so a degenerate
- * count still reserves something meaningful.
+ * Rust builds the asset lock at the SDK's Core fee rate
+ * ([de.schildbach.wallet.service.platform.sdk.L1_FEE_RATE_DUFFS_PER_KB], 100
+ * duffs per byte since dashpay/platform#6499), and a max spend selects
+ * (essentially) every spendable UTXO as an input. So the fee is bounded by the
+ * transaction size: ~148 vbytes per input plus ~300 bytes for the outputs,
+ * the asset-lock payload and overhead, doubled as a safety margin.
+ * Over-reserving is LOSSLESS: the builder returns any excess as an L1 change
+ * output, so a too-big reserve merely leaves that much unshielded in the
+ * wallet. [spendableUtxoCount] comes from dashj, which is a valid proxy for
+ * the SDK wallet's input count because the two are kept in byte-exact UTXO
+ * parity (the dual-engine parity harness gates every wallet shield). Clamped
+ * to the fee of 1000 bytes so a degenerate count still reserves something
+ * meaningful.
  */
 internal fun assetLockMaxFeeReserve(spendableUtxoCount: Int): Dash {
     val estimatedTxBytes = spendableUtxoCount.coerceAtLeast(0).toLong() * 148L + 300L
-    return Dash((estimatedTxBytes * 2L).coerceAtLeast(1000L))
+    return Dash(
+        de.schildbach.wallet.service.platform.sdk.l1FeeDuffs(estimatedTxBytes * 2L)
+            .coerceAtLeast(de.schildbach.wallet.service.platform.sdk.l1FeeDuffs(1000L))
+    )
 }
 
 /** A one-shot fee adjustment for a max shielded withdraw — see [shieldedMaxFeeAdjustment]. */
@@ -544,7 +548,11 @@ class ShieldedTransferExecutor @Inject constructor(
                                 )
                                 null
                             }
+                            // The count includes coins an asset lock cannot spend (not yet
+                            // final), so its reserve can exceed the whole amount; the reserve
+                            // of an empty count, the minimum, is tried then.
                             val reserve = utxoCount?.let(::assetLockMaxFeeReserve)
+                                ?.takeIf { amount > it } ?: utxoCount?.let { assetLockMaxFeeReserve(0) }
                             val adjusted = reserve?.let { amount - it }
                             if (reserve != null && adjusted != null && adjusted.isPositive) {
                                 log.info(

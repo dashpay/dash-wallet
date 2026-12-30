@@ -57,7 +57,11 @@ data class TransactionRowView(
     /** Pre-resolved status text from the display cache. Used when [statusRes] is -1. */
     val statusText: String? = null,
     /** Status of the DEX swap this tx funded, or null if it isn't a swap. Drives the row chip. */
-    val swapStatus: SwapOrderStatus? = null
+    val swapStatus: SwapOrderStatus? = null,
+    /** Route/context pill next to the time (e.g. "Platform → Shielded"), or null for none. */
+    val routeLabel: String? = null,
+    /** An internal move: the amount renders without a +/− sign ([value] keeps its sign). */
+    val signless: Boolean = false
 ): HistoryRowView() {
     companion object {
         /**

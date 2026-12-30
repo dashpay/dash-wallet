@@ -100,6 +100,8 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                 val isBlockchainReplaying by viewModel.isBlockchainReplaying.collectAsStateWithLifecycle()
                 val balance by viewModel.balance.asFlow().collectAsStateWithLifecycle(null)
                 val exchangeRate by viewModel.usdExchangeRate.asFlow().collectAsStateWithLifecycle(null)
+                val purchaseFunds by viewModel.purchaseFunds.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) { viewModel.refreshFeeReserve() }
 
                 // Hold the screen blank until the merchant is loaded and the Fixed/Flexible mode
                 // has been resolved. Without this gate we briefly render FlexibleSingle (the default
@@ -144,8 +146,10 @@ class PurchaseGiftCardFragmentV2 : Fragment() {
                     buildFiatBalanceText(balance, exchangeRate)
                 }
 
-                val fiatBalance = remember(balance, exchangeRate) {
-                    buildFiatBalance(balance, exchangeRate)
+                // What a purchase can cost: the balance less the network fee the payment pays,
+                // both from one snapshot so a reserve is never paired with another balance.
+                val fiatBalance = remember(purchaseFunds, exchangeRate) {
+                    buildFiatBalance(purchaseFunds.ceiling, exchangeRate)
                 }
 
                 // Total amount for multiple/fixed modes

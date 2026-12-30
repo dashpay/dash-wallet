@@ -26,7 +26,9 @@ import android.view.ViewGroup
 import android.widget.Space
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.isVisible
+import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
+import androidx.core.view.updatePaddingRelative
 import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
@@ -34,6 +36,7 @@ import androidx.recyclerview.widget.RecyclerView
 import coil.load
 import coil.transform.RoundedCornersTransformation
 import de.schildbach.wallet.Constants
+import de.schildbach.wallet.service.platform.sdk.isUnknownDateHistoryRow
 import de.schildbach.wallet.ui.transactions.TransactionGroupHeaderViewHolder
 import de.schildbach.wallet.ui.transactions.TransactionRowView
 import de.schildbach.wallet.ui.transactions.TxResourceMapper
@@ -92,6 +95,10 @@ class TransactionViewHolder(
     private val contentColor = resources.getColor(R.color.content_primary, null)
     private val colorSecondaryStatus = resources.getColor(R.color.orange, null)
 
+    // The time's trailing gap to the route/status chips, as transaction_row.xml sets it.
+    private val timePaddingEnd = binding.time.paddingEnd
+    private val timeMarginEnd = (binding.time.layoutParams as? ViewGroup.MarginLayoutParams)?.marginEnd ?: 0
+
     init {
         binding.fiatView.setApplyMarkup(false)
     }
@@ -131,9 +138,23 @@ class TransactionViewHolder(
         setPrimaryStatus(txView)
         setSecondaryStatus(txView)
         setSwapStatus(txView)
-        setValue(txView.value, txView.hasErrors)
-        setFiatValue(txView.value, txView.exchangeRate)
-        setTime(txView.time, resourceMapper.dateTimeFormat)
+        setRouteLabel(txView.routeLabel)
+        setValue(txView.value, txView.hasErrors, txView.signless)
+        // A signless internal move shows its fiat value unsigned too.
+        setFiatValue(if (txView.signless && txView.value.isNegative) txView.value.negate() else txView.value, txView.exchangeRate)
+        // An undated shielded row's time is only its sort key: show no time.
+        val undated = isUnknownDateHistoryRow(txView.id, txView.time)
+        if (undated) {
+            binding.time.text = ""
+        } else {
+            setTime(txView.time, resourceMapper.dateTimeFormat)
+        }
+        // An empty time keeps its line (the chips and comment align to it) but not its
+        // trailing gap, so the chips start where the time would.
+        binding.time.updatePaddingRelative(end = if (undated) 0 else timePaddingEnd)
+        binding.time.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+            marginEnd = if (undated) 0 else timeMarginEnd
+        }
         setDetails(txView.transactionAmount)
         setComment(txView.comment)
     }
@@ -236,6 +257,11 @@ class TransactionViewHolder(
         }
     }
 
+    private fun setRouteLabel(routeLabel: String?) {
+        binding.routeLabel.isVisible = !routeLabel.isNullOrEmpty()
+        binding.routeLabel.text = routeLabel.orEmpty()
+    }
+
     private fun setDetails(transactionAmount: Int) {
         if (transactionAmount > 1) {
             binding.details.isVisible = true
@@ -258,18 +284,15 @@ class TransactionViewHolder(
         )
     }
 
-    private fun setValue(value: org.bitcoinj.core.Coin, hasErrors: Boolean) {
-        binding.signal.isVisible = !value.isZero
-
-        if (value.isPositive) {
-            binding.signal.text = "+"
-            binding.value.text = dashFormat.format(value)
-        } else if (value.isNegative) {
-            binding.signal.text = "−"
-            binding.value.text = dashFormat.format(value.negate())
-        } else {
-            binding.value.text = dashFormat.format(org.bitcoinj.core.Coin.ZERO)
-        }
+    /**
+     * The amount with its +/− sign, or without one for a [signless] internal move (an
+     * own-balance transfer: nothing was gained or lost, whatever the stored sign).
+     */
+    private fun setValue(value: org.bitcoinj.core.Coin, hasErrors: Boolean, signless: Boolean) {
+        val sign = historyAmountSign(value, signless)
+        binding.signal.isVisible = sign != null
+        binding.signal.text = sign.orEmpty()
+        binding.value.text = dashFormat.format(if (value.isNegative) value.negate() else value)
 
         if (hasErrors) {
             binding.value.paintFlags = binding.value.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
@@ -299,6 +322,16 @@ class TransactionViewHolder(
             binding.rateNotAvailable.isVisible = false
         }
     }
+}
+
+/**
+ * The +/− shown before a history row's amount, or null for none: a zero amount and
+ * a [signless] internal move (own balances on both sides) carry no sign. Pure.
+ */
+internal fun historyAmountSign(value: Coin, signless: Boolean): String? = when {
+    signless || value.isZero -> null
+    value.isPositive -> "+"
+    else -> "−"
 }
 
 /** Shared [DiffUtil.ItemCallback] for both [TransactionAdapter] and [CacheTransactionAdapter]. */
@@ -427,8 +460,12 @@ private fun bindHistoryViewHolder(
             holder.binding.root.setOnClickListener { clickListener.invoke(item, position, false) }
         }
         is TransactionGroupHeaderViewHolder -> {
-            val date = item.localDate ?: return
-            holder.bind(date)
+            if (item.isDateUnknown) {
+                holder.bindDateUnknown()
+            } else {
+                val date = item.localDate ?: return
+                holder.bind(date)
+            }
             holder.binding.root.setOnClickListener { clickListener.invoke(item, position, false) }
         }
     }

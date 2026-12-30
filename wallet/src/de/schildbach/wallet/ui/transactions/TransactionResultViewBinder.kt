@@ -37,9 +37,16 @@ import org.dash.wallet.common.ui.components.MerchantNameIcon
 import de.schildbach.wallet.Constants
 import de.schildbach.wallet.database.entity.DashPayProfile
 import de.schildbach.wallet.service.platform.sdk.AssetLockKind
+import de.schildbach.wallet.database.entity.TxDisplayCacheEntry
 import de.schildbach.wallet.service.platform.sdk.L1TxUiStatus
+import de.schildbach.wallet.service.platform.sdk.PlatformActivityDetail
+import de.schildbach.wallet.service.platform.sdk.platformActivityTypeText
+import de.schildbach.wallet.service.platform.sdk.shortenForDetail
+import de.schildbach.wallet_test.databinding.TransactionDetailInfoRowBinding
+import org.dash.wallet.common.util.copy
 import de.schildbach.wallet.service.platform.sdk.SdkTxDetail
 import de.schildbach.wallet.service.platform.sdk.assetLockTitleRes
+import de.schildbach.wallet.service.platform.sdk.shieldSendSheet
 import de.schildbach.wallet.ui.DashPayUserActivity
 import de.schildbach.wallet_test.R
 import de.schildbach.wallet_test.databinding.TransactionResultContentBinding
@@ -90,19 +97,12 @@ class TransactionResultViewBinder(
     private lateinit var transaction: Transaction
     private var sdkDetail: SdkTxDetail? = null
 
-    /**
-     * Bug A: a direction/amount/fee/address override for a dashj-held transaction
-     * whose frozen post-cutover wallet reads `getValue(wallet) == 0` (an
-     * SDK-authored send). The held wallet doesn't recognize the SDK send's own
-     * outputs either, so `output.isMine(wallet)` is false for the change output
-     * too — [bind] also prefers this override's [SdkTxDetail.outputAddresses]
-     * (already change-filtered) and [SdkTxDetail.feeDuffs] over the dashj-derived
-     * equivalents when present. Unlike [sdkDetail] (which means "no dashj tx at
-     * all" and drives the whole [bindSdkDetail] rendering), this only corrects
-     * [bind]'s derived fields — the rest of the dashj-driven sheet is unchanged.
-     * Null except for that post-cutover case.
-     */
-    private var sdkOverride: SdkTxDetail? = null
+    /** Non-null after [bindPlatformActivityDetail]: a shielded-pool entry with no Core tx. */
+    private var platformDetail: PlatformActivityDetail? = null
+
+    /** The fiat rate of the shielded-activity row ([setPlatformActivityRate]); null = none recorded. */
+    private var platformRate: org.bitcoinj.utils.ExchangeRate? = null
+
     private var isError = false
     private var iconBitmap: Bitmap? = null
     @DrawableRes
@@ -128,34 +128,21 @@ class TransactionResultViewBinder(
     private var outputAssetLocks = listOf<String>()
     /** Non-null after [bindSdkDetail] of a Platform-funding asset lock. */
     private var sdkAssetLockKind: AssetLockKind? = null
+    /** The last (error, completed) [setSdkTopUpState] showed, re-applied by a rebind. */
+    private var sdkTopUpState: Pair<Boolean, Boolean>? = null
 
     fun bind(
         tx: Transaction,
         profile: DashPayProfile?,
         payeeName: String? = null,
-        payeeSecuredBy: String? = null,
-        sdkOverride: SdkTxDetail? = null
+        payeeSecuredBy: String? = null
     ) {
         this.transaction = tx
         this.dashPayProfile = profile
-        this.sdkOverride = sdkOverride
-        // Bug A: prefer the authoritative SDK direction/net when present — the
-        // held dashj wallet can't value an SDK-authored send (getValue==0).
-        val value = sdkOverride?.let { Coin.valueOf(it.netAmountDuffs) } ?: tx.getValue(wallet)
-        val isSent = sdkOverride?.isSent ?: (value.signum() < 0)
+        val value = tx.getValue(wallet)
+        val isSent = value.signum() < 0
 
-        if (payeeName != null) {
-            binding.paymentMemo.text = payeeName
-            binding.paymentMemoContainer.visibility = View.VISIBLE
-            binding.payeeSecuredBy.text = payeeSecuredBy
-            binding.payeeVerifiedByContainer.visibility = View.VISIBLE
-            binding.outputsContainer.visibility = View.GONE
-            binding.inputsContainer.visibility = View.GONE
-            binding.paymentMemoContainer.setOnClickListener {
-                binding.outputsContainer.isVisible = !binding.outputsContainer.isVisible
-                binding.inputsContainer.isVisible = binding.outputsContainer.isVisible
-            }
-        }
+        setPaymentMemo(payeeName, payeeSecuredBy)
 
         updateStatus()
 
@@ -167,7 +154,7 @@ class TransactionResultViewBinder(
                 tx.allOutputAddresses
             } else {
                 binding.outputAddressesLabel.setText(R.string.transaction_details_sent_to)
-                TransactionUtils.getSentToAddressesForDetail(tx, wallet, sdkOverride)
+                TransactionUtils.getToAddressOfSent(tx, wallet)
             }
             outputAssetLocks = TransactionUtils.getOpReturnsOfSent(tx, wallet)
         } else {
@@ -235,7 +222,7 @@ class TransactionResultViewBinder(
             binding.dashAmount.setAmount(value)
         }
 
-        val fee = TransactionUtils.getFeeForDetail(tx, sdkOverride)
+        val fee = tx.fee
         if (isFeeAvailable(fee)) {
             binding.transactionFee.setFormat(dashFormat)
             binding.transactionFee.setAmount(fee)
@@ -258,70 +245,374 @@ class TransactionResultViewBinder(
         } else {
             binding.fiatValue.isVisible = false
         }
+        // The addresses drawn above set their own visibility: a payment request keeps them as
+        // the user left them.
+        applyPaymentAddressVisibility()
     }
 
     /**
-     * Step B1: bind an SDK-only transaction (not present in the dashj
-     * wallet — post-cutover receives/sends served from the SDK store via
-     * the `transaction_decode` binding). Renders only honestly-derivable
-     * fields: direction/title, net amount, fee (when the SDK recorded it
-     * or Σin−Σout was computable), date, addresses and OP_RETURN
-     * presence. dashj-only affordances (confidence/peer state, error
-     * states, exchange-rate fiat value) stay absent — no fabrication.
+     * A payment request's payee and who verified it, shown in place of the addresses (tapping
+     * it shows them). Nothing changes when [payeeName] is null.
      */
-    fun bindSdkDetail(detail: SdkTxDetail) {
+    /**
+     * Whether the user has revealed a payment request's addresses ([setPaymentMemo]): an SDK
+     * sheet rebinds on every live update, and the reveal survives it.
+     */
+    private var paymentAddressesShown = false
+
+    /** Whether this sheet shows a payment request's payee ([setPaymentMemo]) over its addresses. */
+    private var paymentRequestShown = false
+
+    fun setPaymentMemo(payeeName: String?, payeeSecuredBy: String?) {
+        if (payeeName == null) return
+        paymentRequestShown = true
+        binding.paymentMemo.text = payeeName
+        binding.paymentMemoContainer.visibility = View.VISIBLE
+        binding.payeeSecuredBy.text = payeeSecuredBy
+        // No issuer: an unsecured request, so no padlock and no dangling "Secured by".
+        binding.payeeVerifiedByContainer.isVisible = !payeeSecuredBy.isNullOrBlank()
+        applyPaymentAddressVisibility()
+        binding.paymentMemoContainer.setOnClickListener {
+            paymentAddressesShown = !paymentAddressesShown
+            applyPaymentAddressVisibility()
+        }
+    }
+
+    /**
+     * A payment request's addresses as the user left them, revealed or not. Applied again after
+     * anything that draws the addresses, which sets their visibility from their content.
+     */
+    private fun applyPaymentAddressVisibility() {
+        if (!paymentRequestShown) return
+        binding.outputsContainer.isVisible = paymentAddressesShown
+        binding.inputsContainer.isVisible = paymentAddressesShown
+    }
+
+    /**
+     * Bind a transaction served from the SDK store (via the `transaction_decode` binding).
+     * Renders only honestly-derivable fields: direction/title, net amount, its fiat value at
+     * [exchangeRate] (the rate the transaction's display row records; hidden without one), fee
+     * (when the SDK recorded it or Σin−Σout was computable), date, addresses and OP_RETURN
+     * presence, and the DashPay [profile] in place of the counterparty's addresses, as [bind]
+     * shows it. dashj-only affordances (confidence/peer state, error states) stay absent — no
+     * fabrication.
+     *
+     * Safe to call again with a newer detail, rate or contact: the sheet is rebuilt in place,
+     * keeping a custom title and the last Platform-credits state ([setSdkTopUpState]).
+     */
+    fun bindSdkDetail(
+        detail: SdkTxDetail,
+        profile: DashPayProfile? = null,
+        exchangeRate: org.bitcoinj.utils.ExchangeRate? = null
+    ) {
+        val previous = sdkDetail
+        // Only a change the icon shows redraws it: redrawing restarts an animated icon.
+        val iconChanged = previous == null || previous.isSent != detail.isSent ||
+            previous.isInternal != detail.isInternal || dashPayProfile != profile
         this.sdkDetail = detail
+        this.dashPayProfile = profile
         val isSent = detail.isSent
 
-        if (isSent) {
-            binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.dash_blue))
+        // A Core → Shielded payment to an address not provably the wallet's own
+        // (dashwallet-ios parity): "Amount locked" — the lock, the shielded pool fee
+        // included, not what the recipient received — and the recipient as To.
+        val shieldSend = detail.shieldSendSheet()
+        val title = if (isSent) {
             // A Platform-funding asset lock (upgrade / top-up / invite) surfaces
             // its "…Fee" title instead of the generic "Amount Sent".
             sdkAssetLockKind = detail.assetLockKind
-            binding.transactionTitle.text = detail.assetLockKind
-                ?.let { context.getText(assetLockTitleRes(it)) }
-                ?: context.getText(R.string.transaction_details_amount_sent)
-            binding.transactionAmountSignal.text = "-"
+            if (shieldSend != null) {
+                context.getText(shieldSend.headingRes)
+            } else {
+                detail.assetLockKind
+                    ?.let { context.getText(assetLockTitleRes(it)) }
+                    ?: context.getText(R.string.transaction_details_amount_sent)
+            }
         } else {
-            binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.system_green))
-            binding.transactionTitle.text = context.getText(R.string.transaction_details_amount_received)
-            binding.transactionAmountSignal.text = "+"
+            context.getText(R.string.transaction_details_amount_received)
         }
-        binding.transactionAmountSignal.isVisible = true
-        updateIcon()
-
-        binding.dashAmount.setFormat(dashFormat)
-        binding.dashAmount.setAmount(Coin.valueOf(kotlin.math.abs(detail.netAmountDuffs)))
-        // No exchange rate is recorded for SDK-only transactions.
-        binding.fiatValue.isVisible = false
-
-        val fee = detail.feeDuffs?.let { Coin.valueOf(it) }
-        binding.feeContainer.isVisible = isFeeAvailable(fee)
-        if (isFeeAvailable(fee)) {
-            binding.transactionFee.setFormat(dashFormat)
-            binding.transactionFee.setAmount(fee)
-        }
-
-        binding.dateContainer.isVisible = detail.timestampMs > 0
-        if (detail.timestampMs > 0) {
-            binding.transactionDateAndTime.text = DateUtils.formatDateTime(
-                context,
-                detail.timestampMs,
-                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME
+        val amountDuffs = shieldSend?.amountDuffs ?: kotlin.math.abs(detail.netAmountDuffs)
+        bindHeader(
+            outgoing = isSent,
+            title = title,
+            amountDuffs = amountDuffs,
+            feeDuffs = detail.feeDuffs,
+            timestampMs = detail.timestampMs,
+            refreshIcon = iconChanged
+        )
+        customTitle?.let { setCustomTitle(it) }
+        if (exchangeRate != null && amountDuffs != 0L) {
+            binding.fiatValue.setFiatAmount(
+                Coin.valueOf(amountDuffs),
+                exchangeRate,
+                Constants.LOCAL_FORMAT,
+                exchangeRate.fiat?.toNeutralFiat()?.currencySymbol
             )
+            binding.fiatValue.isVisible = true
         }
+
+        binding.transactionInputAddressesContainer.removeAllViews()
+        binding.transactionOutputAddressesContainer.removeAllViews()
+        binding.transactionOutputOpReturnsContainer.removeAllViews()
+        binding.inputsContainer.setOnClickListener(null)
+        binding.outputsContainer.setOnClickListener(null)
+        binding.checkIcon.setOnClickListener(null)
 
         val inflater = LayoutInflater.from(context)
+        val shieldRecipient = shieldSend?.toAddress
+        if (profile != null && !detail.isInternal && shieldRecipient == null) {
+            bindSdkContact(profile, isSent, detail, inflater)
+        } else {
+            bindSdkAddresses(detail, isSent, shieldRecipient, inflater)
+        }
+        sdkTopUpState?.let { (error, completed) -> setSdkTopUpState(error, completed) }
+        applyPaymentAddressVisibility()
+    }
+
+    private fun bindSdkAddresses(
+        detail: SdkTxDetail,
+        isSent: Boolean,
+        shieldRecipient: String?,
+        inflater: LayoutInflater
+    ) {
         when {
             detail.isInternal -> {
                 binding.inputAddressesLabel.setText(R.string.transaction_details_moved_from)
                 binding.outputAddressesLabel.setText(R.string.transaction_details_moved_internally_to)
             }
+            shieldRecipient != null -> binding.outputAddressesLabel.setText(R.string.external_send_to)
             isSent -> binding.outputAddressesLabel.setText(R.string.transaction_details_sent_to)
             else -> binding.outputAddressesLabel.setText(R.string.transaction_details_received_at)
         }
         setStringInputs(detail.inputAddresses, inflater)
-        setStringOutputs(detail.outputAddresses, detail.hasOpReturn, inflater)
+        if (shieldRecipient != null) {
+            // The full recipient address: the lock's own Core outputs pay no one.
+            setStringOutputs(listOf(shieldRecipient), false, inflater)
+        } else {
+            setStringOutputs(detail.outputAddresses, detail.hasOpReturn, inflater)
+        }
+    }
+
+    /**
+     * The contact in place of the counterparty's addresses, as [bind] shows it: the recipient of
+     * a send, the sender of a receive, with the wallet's own side as addresses. Tapping the
+     * contact or the avatar opens the profile.
+     */
+    private fun bindSdkContact(
+        profile: DashPayProfile,
+        isSent: Boolean,
+        detail: SdkTxDetail,
+        inflater: LayoutInflater
+    ) {
+        val names = listOfNotNull(profile.displayName.takeIf { it.isNotEmpty() }, profile.username)
+        if (isSent) {
+            binding.inputAddressesLabel.setText(R.string.transaction_details_sent_from)
+            binding.outputAddressesLabel.setText(R.string.transaction_details_sent_to)
+            setStringInputs(detail.inputAddresses, inflater)
+            setStringOutputs(names, detail.hasOpReturn, inflater)
+            binding.outputsContainer.setOnClickListener { openProfile(profile) }
+        } else {
+            binding.inputAddressesLabel.setText(R.string.transaction_details_sent_from)
+            binding.outputAddressesLabel.setText(R.string.transaction_details_received_at)
+            setStringInputs(names, inflater)
+            setStringOutputs(detail.outputAddresses, detail.hasOpReturn, inflater)
+            binding.inputsContainer.setOnClickListener { openProfile(profile) }
+        }
+        if (profile.displayName.isNotEmpty()) {
+            // The display name leads; the username under it is secondary, as in [bind].
+            val container = if (isSent) binding.transactionOutputAddressesContainer else binding.transactionInputAddressesContainer
+            (container.getChildAt(1) as? TextView)?.setTextColor(context.getColor(R.color.content_secondary))
+        }
+        binding.checkIcon.setOnClickListener { openProfile(profile) }
+    }
+
+    /**
+     * Bind a shielded-pool activity entry (no Core transaction) — dashwallet-ios
+     * `ShieldedActivityDetailsView` parity: kind title, the principal (signless for
+     * an internal move), its fiat value at the row's stored rate
+     * ([setPlatformActivityRate]; hidden while it has none), then Type (memo or
+     * route), From / To (a copyable To address for a counterparty), a copyable
+     * Address (own destination), Status, Block, Network fee (only when known and
+     * positive), a copyable Identity ID, Date ("Date unknown" for a restored entry)
+     * and, for a restored ShieldedSpend, the restore note. Copyable rows show the
+     * first and last eight characters and copy the full value. Everything
+     * txid-keyed — block explorer, tax category, private memo, report issue — is
+     * hidden.
+     */
+    fun bindPlatformActivityDetail(detail: PlatformActivityDetail) {
+        this.platformDetail = detail
+
+        bindHeader(
+            outgoing = detail.outgoing,
+            title = context.getText(detail.titleRes),
+            amountDuffs = detail.principalDuffs,
+            feeDuffs = detail.feeDuffs,
+            timestampMs = detail.timestampMs,
+            signless = detail.signless
+        )
+        bindPlatformActivityFiat()
+
+        // An undated (restored / scan-derived) entry says so rather than hiding the date.
+        if (detail.timestampMs <= 0) {
+            binding.dateContainer.isVisible = true
+            binding.transactionDateAndTime.setText(R.string.transaction_date_unknown)
+        }
+
+        val inflater = LayoutInflater.from(context)
+        binding.platformRowsTop.removeAllViews()
+        binding.platformRowsMiddle.removeAllViews()
+        binding.platformRowsBottom.removeAllViews()
+
+        addPlatformInfoRow(binding.platformRowsTop, R.string.type, platformActivityTypeText(detail, context::getString), inflater)
+
+        // From / To: balance names, except a counterparty address, which is a copyable To.
+        binding.transactionInputAddressesContainer.removeAllViews()
+        binding.transactionOutputAddressesContainer.removeAllViews()
+        binding.transactionOutputOpReturnsContainer.removeAllViews()
+        binding.inputAddressesLabel.setText(R.string.external_send_from)
+        binding.outputAddressesLabel.setText(R.string.external_send_to)
+        setStringInputs(listOfNotNull(detail.fromBalanceRes?.let(context::getString)), inflater)
+        val toBalance = detail.toBalanceRes?.takeIf { detail.toAddress == null }?.let(context::getString)
+        setStringOutputs(listOfNotNull(toBalance), false, inflater)
+
+        detail.toAddress?.let { addPlatformCopyableRow(binding.platformRowsMiddle, R.string.external_send_to, it, inflater) }
+        detail.ownAddress?.let {
+            addPlatformCopyableRow(binding.platformRowsMiddle, R.string.external_send_address_title, it, inflater)
+        }
+        addPlatformInfoRow(binding.platformRowsMiddle, R.string.transaction_details_status, context.getString(detail.statusRes), inflater)
+        detail.blockHeight?.let { addPlatformInfoRow(binding.platformRowsMiddle, R.string.block, it.toString(), inflater) }
+        detail.identityId?.let {
+            addPlatformCopyableRow(binding.platformRowsBottom, R.string.receive_identity_id_label, it, inflater)
+        }
+        binding.platformRowsTop.isVisible = binding.platformRowsTop.childCount > 0
+        binding.platformRowsMiddle.isVisible = binding.platformRowsMiddle.childCount > 0
+        binding.platformRowsBottom.isVisible = binding.platformRowsBottom.childCount > 0
+        binding.platformRestoreNote.isVisible = detail.restoredSpend
+
+        // The memo is the Type row's text: no separate memo row.
+        binding.paymentMemoContainer.isVisible = false
+
+        binding.errorContainer.isVisible = false
+        binding.openTaxCategoryCard.isVisible = false
+        binding.privateMemo.isVisible = false
+        binding.openExplorerCard.isVisible = false
+        binding.openProviderExplorerCard.isVisible = false
+        binding.reportIssueCard.isVisible = false
+    }
+
+    private fun addPlatformInfoRow(
+        container: android.view.ViewGroup,
+        @androidx.annotation.StringRes labelRes: Int,
+        value: String,
+        inflater: LayoutInflater
+    ): TransactionDetailInfoRowBinding {
+        val row = TransactionDetailInfoRowBinding.inflate(inflater, container, false)
+        row.label.setText(labelRes)
+        row.value.text = value
+        container.addView(row.root)
+        return row
+    }
+
+    /**
+     * A row showing [value] shortened ([shortenForDetail]) in a monospaced face, whose
+     * tap copies the FULL value with the app's copy toast. Address data: never logged.
+     */
+    private fun addPlatformCopyableRow(
+        container: android.view.ViewGroup,
+        @androidx.annotation.StringRes labelRes: Int,
+        value: String,
+        inflater: LayoutInflater
+    ) {
+        val row = addPlatformInfoRow(container, labelRes, shortenForDetail(value), inflater)
+        row.value.typeface = android.graphics.Typeface.MONOSPACE
+        row.copyIcon.isVisible = true
+        val label = context.getString(labelRes)
+        row.root.contentDescription = context.getString(R.string.transaction_details_copy_value, label)
+        row.root.setOnClickListener {
+            val activity = context.findFragmentActivity()
+            if (activity != null) {
+                value.copy(activity, label)
+            }
+        }
+    }
+
+    /**
+     * Set the fiat rate stored on the shielded-activity row (the rate its Home row
+     * shows), or null when it has none, and re-render the fiat value.
+     */
+    fun setPlatformActivityRate(rate: org.bitcoinj.utils.ExchangeRate?) {
+        platformRate = rate
+        if (platformDetail != null) bindPlatformActivityFiat()
+    }
+
+    /** The principal in fiat at [platformRate], as the L1 sheet renders its amount; hidden without a rate. */
+    private fun bindPlatformActivityFiat() {
+        val detail = platformDetail ?: return
+        val rate = platformRate
+        if (rate == null || detail.principalDuffs == 0L) {
+            binding.fiatValue.isVisible = false
+            return
+        }
+        binding.fiatValue.setFiatAmount(
+            Coin.valueOf(detail.principalDuffs),
+            rate,
+            Constants.LOCAL_FORMAT,
+            rate.fiat?.toNeutralFiat()?.currencySymbol
+        )
+        binding.fiatValue.isVisible = true
+    }
+
+    /**
+     * The header shared by [bindSdkDetail] and [bindPlatformActivityDetail]: title
+     * (blue for [outgoing], green otherwise) with its sign, the icon, the amount
+     * without fiat (hidden here; [bindPlatformActivityDetail] adds it when its row
+     * has a rate), the fee when positive, and the date when known.
+     */
+    private fun bindHeader(
+        outgoing: Boolean,
+        title: CharSequence,
+        amountDuffs: Long,
+        feeDuffs: Long?,
+        timestampMs: Long,
+        signless: Boolean = false,
+        refreshIcon: Boolean = true
+    ) {
+        // An internal move (own balances on both sides) carries no direction: neutral
+        // title colour and no sign.
+        binding.transactionTitle.setTextColor(
+            ContextCompat.getColor(
+                context,
+                when {
+                    signless -> R.color.content_primary
+                    outgoing -> R.color.dash_blue
+                    else -> R.color.system_green
+                }
+            )
+        )
+        binding.transactionTitle.text = title
+        binding.transactionAmountSignal.text = if (outgoing) "-" else "+"
+        binding.transactionAmountSignal.isVisible = !signless
+        if (refreshIcon) updateIcon()
+
+        binding.dashAmount.setFormat(dashFormat)
+        binding.dashAmount.setAmount(Coin.valueOf(amountDuffs))
+        binding.fiatValue.isVisible = false
+
+        val fee = feeDuffs?.let { Coin.valueOf(it) }
+        binding.feeContainer.isVisible = isFeeAvailable(fee)
+        if (fee != null && isFeeAvailable(fee)) {
+            binding.transactionFee.setFormat(dashFormat)
+            binding.transactionFee.setAmount(fee)
+        }
+
+        binding.dateContainer.isVisible = timestampMs > 0
+        if (timestampMs > 0) {
+            binding.transactionDateAndTime.text = DateUtils.formatDateTime(
+                context,
+                timestampMs,
+                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME
+            )
+        }
     }
 
     private fun setStringInputs(addresses: List<String>, inflater: LayoutInflater) {
@@ -438,8 +729,8 @@ class TransactionResultViewBinder(
 
     private fun updateIcon() {
         val sdkDetail = this.sdkDetail
-        val sdkOverride = this.sdkOverride
-        if (!::transaction.isInitialized && sdkDetail == null) {
+        val platformDetail = this.platformDetail
+        if (!::transaction.isInitialized && sdkDetail == null && platformDetail == null) {
             return
         }
 
@@ -452,17 +743,12 @@ class TransactionResultViewBinder(
             R.drawable.ic_transaction_failed
         } else if (iconRes != null) {
             iconRes!!
+        } else if (platformDetail != null) {
+            TxDisplayCacheEntry.iconResFor(platformDetail.iconType)
         } else if (sdkDetail != null) {
             when {
                 !sdkDetail.isSent -> R.drawable.ic_transaction_received
                 sdkDetail.isInternal -> R.drawable.ic_internal
-                else -> R.drawable.ic_transaction_sent
-            }
-        } else if (sdkOverride != null) {
-            // Bug A: direction from the SDK override, not the dashj value (0).
-            when {
-                !sdkOverride.isSent -> R.drawable.ic_transaction_received
-                sdkOverride.isInternal -> R.drawable.ic_internal
                 else -> R.drawable.ic_transaction_sent
             }
         } else if (transaction.getValue(wallet).signum() >= 0) {
@@ -530,13 +816,12 @@ class TransactionResultViewBinder(
 
     @SuppressLint("SetTextI18n")
     private fun setTransactionDirection(tx: Transaction, wallet: Wallet) {
-        // #1/#6 residual: when an SDK detail is present (sdkOverride for a dashj-held tx the frozen
-        // post-cutover wallet mis-reads, or sdkDetail for an SDK-only tx) the lock/confirmation
-        // status is authoritative from the engine-derived L1TxUiStatus — PENDING / INSTANT_LOCKED /
+        // #1/#6 residual: when an SDK detail is present the lock/confirmation status is
+        // authoritative from the engine-derived L1TxUiStatus — PENDING / INSTANT_LOCKED /
         // IN_BLOCK / CHAINLOCKED — none of which encode a failure. So an SDK-detailed tx is never
         // rendered from the frozen dashj confidence's error/failed state; dashj tx.confidence is
         // consulted only in the dashj-only case, preserving the existing error handling there.
-        val sdkStatus: L1TxUiStatus? = (sdkOverride ?: sdkDetail)?.status
+        val sdkStatus: L1TxUiStatus? = sdkDetail?.status
         val hasError = if (sdkStatus != null) false else tx.confidence.hasErrors()
         if (hasError) {
             val errorStatus = TxError.fromTransaction(tx)
@@ -579,9 +864,7 @@ class TransactionResultViewBinder(
                 )
             }
         } else {
-            // Bug A: honor the SDK direction override (an SDK-authored send the
-            // frozen dashj wallet values at 0 would otherwise title "Received").
-            val isSent = sdkOverride?.isSent ?: (tx.getValue(wallet).signum() < 0)
+            val isSent = tx.getValue(wallet).signum() < 0
             if (isSent) {
                 binding.transactionTitle.setTextColor(ContextCompat.getColor(context, R.color.dash_blue))
                 binding.transactionTitle.text = context.getText(R.string.transaction_details_amount_sent)
@@ -593,7 +876,7 @@ class TransactionResultViewBinder(
                 binding.transactionAmountSignal.isVisible = true
                 binding.transactionAmountSignal.text = "+"
             }
-            binding.feeContainer.isVisible = isFeeAvailable(TransactionUtils.getFeeForDetail(tx, sdkOverride))
+            binding.feeContainer.isVisible = isFeeAvailable(tx.fee)
         }
     }
 
@@ -681,11 +964,14 @@ class TransactionResultViewBinder(
     }
 
     /**
-     * Refresh the Platform-credits row of an SDK-era top-up bound via
-     * [bindSdkDetail] once its credited state is known (lock gone from the
-     * SDK's recovery queue = credited). No-op for non-top-up details.
+     * Refresh the Platform-credits row of a top-up bound via [bindSdkDetail]
+     * once its credited state is known (a legacy top-up's `topups` row, else
+     * its lock gone from the SDK's recovery queue = credited). Remembered and
+     * applied by the next [bindSdkDetail]; no-op for non-top-up details.
      */
     fun setSdkTopUpState(error: Boolean, completed: Boolean) {
+        // Kept even before the detail is bound: [bindSdkDetail] applies it then.
+        sdkTopUpState = error to completed
         if (sdkAssetLockKind != AssetLockKind.TOPUP) return
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         binding.transactionOutputOpReturnsContainer.isVisible = true
@@ -710,5 +996,16 @@ class TransactionResultViewBinder(
     ) {
         binding.transactionOutputOpReturnsContainer.removeAllViews()
         setReturns(transactionVersion, transactionType, outputAddresses, outputAssetLocks, LayoutInflater.from(context), error, completed)
+        applyPaymentAddressVisibility()
     }
+}
+
+/** The [androidx.fragment.app.FragmentActivity] behind this (possibly wrapped) context, or null. */
+private fun android.content.Context.findFragmentActivity(): androidx.fragment.app.FragmentActivity? {
+    var current: android.content.Context? = this
+    while (current is android.content.ContextWrapper) {
+        if (current is androidx.fragment.app.FragmentActivity) return current
+        current = current.baseContext
+    }
+    return null
 }

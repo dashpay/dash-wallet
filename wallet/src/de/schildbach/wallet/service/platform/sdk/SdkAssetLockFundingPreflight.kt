@@ -26,15 +26,14 @@ import javax.inject.Singleton
 
 /**
  * Fee headroom, in duffs, required ON TOP of the asset-lock amount for the
- * funding-eligibility preflight to report "fundable". Same sizing rationale
- * as [SEND_ALL_FEE_RESERVE_DUFFS]: at the asset-lock builder's
- * default rate (`DEFAULT_FEE_PER_KB` = 1000 duffs/kB) the fee is
- * `~44 + 148·n_inputs` duffs, so 10 000 covers ~67 inputs — far beyond a
- * typical wallet. A wallet that exceeds it anyway fails the REAL build
- * pre-broadcast exactly as before; the preflight is advisory-conservative,
- * never a funds-safety boundary.
+ * funding-eligibility preflight to report "fundable": the fee of a 1000-byte
+ * transaction at the SDK's Core fee rate ([L1_FEE_RATE_DUFFS_PER_KB]), which
+ * covers an asset lock of about six inputs. It was the fee of 10 000 bytes
+ * while the rate was 1 duff/byte; at 100 that would hold back 0.01 DASH from
+ * every wallet. A wallet that needs more fails the REAL build pre-broadcast
+ * exactly as before; the preflight is advisory, never a funds-safety boundary.
  */
-const val ASSET_LOCK_PREFLIGHT_FEE_HEADROOM_DUFFS = 10_000L
+const val ASSET_LOCK_PREFLIGHT_FEE_HEADROOM_DUFFS = 1_000L * L1_FEE_RATE_DUFFS_PER_KB / 1000L
 
 /**
  * `transactions.context` codes that are LOCK EVIDENCE for finality

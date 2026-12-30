@@ -85,6 +85,7 @@ class DashSpendSubmissionStateTest {
     @Before
     fun setUp() {
         sendPaymentService = mockk(relaxed = true)
+        every { sendPaymentService.observeMaxSendableReadable() } returns emptyFlow()
         unresolvedPayments = mockk(relaxed = true)
         every { unresolvedPayments.observeUnresolvedGiftCardPurchase() } returns unresolvedOnDisk
         coEvery { unresolvedPayments.hasUnresolvedGiftCardPurchase() } answers { unresolvedOnDisk.value }

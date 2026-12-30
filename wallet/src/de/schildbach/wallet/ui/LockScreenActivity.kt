@@ -26,7 +26,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.view.View
 import android.view.animation.AnimationUtils
 import android.view.inputmethod.InputMethodManager
-import androidx.activity.addCallback
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.isVisible
@@ -140,12 +140,23 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     private val launchWalletLoadWait = LaunchWalletLoadWait()
 
     /**
+     * This screen's intent was delivered while it waited for the launch's
+     * wallet load ([handlesNewIntents]), after its saved state: new to it
+     * even when that state is restored, so not one it already handled.
+     */
+    protected var intentDeliveredWhileWaiting: Boolean = false
+        private set
+
+    /**
      * Without the lock-screen UI (see [lockScreenUiReady]) nothing is
      * unlocked, so this reports locked: callers then skip the work meant for
      * an unlocked wallet screen.
      */
     override val lockScreenDisplayed: Boolean
         get() = !lockScreenUiReady || binding.rootViewSwitcher.displayedChild == 0
+
+    override val lockCount: Long
+        get() = autoLogout.lockCount.value
 
     private val _walletLocked = MutableStateFlow(true)
     val walletLocked = _walletLocked.asStateFlow()
@@ -155,6 +166,36 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     private fun markWalletLocked() {
         lockGeneration.incrementAndGet()
         _walletLocked.value = true
+    }
+
+    /**
+     * Back for the activity itself, at the LOWEST priority for its whole life: added once in
+     * [onCreate] without a LifecycleOwner, so every fragment, NavController and Compose
+     * `BackHandler` callback is above it, and removed in [onDestroy].
+     *
+     * It used to be added with the activity as LifecycleOwner. Such a callback is removed at
+     * ON_STOP and re-added at ON_START, and the activity's ON_START comes after its fragments
+     * have started, so after any screen-off it was re-added above every fragment's callback and
+     * took Back from them (a Compose sheet or outcome on Advanced Payments: Back left the screen
+     * instead of closing it).
+     */
+    private val backNavigationCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() = handleBackNavigation()
+    }
+
+    /**
+     * Swallows Back while the lock screen covers the content, which the fragments under it must
+     * not get. Enabled only then ([syncLockScreenBackCallback]), and kept at the TOP: it has the
+     * activity as LifecycleOwner, so each ON_START (after the fragments') re-adds it above them,
+     * and [setLockState] re-adds it when the lock screen comes up over callbacks added since.
+     * It calls [handleBackNavigation], which ignores Back while [lockScreenDisplayed].
+     */
+    private val lockScreenBackCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() = handleBackNavigation()
+    }
+
+    private fun syncLockScreenBackCallback() {
+        lockScreenBackCallback.isEnabled = lockScreenDisplayed
     }
 
     private val temporaryLockCheckHandler = Handler()
@@ -184,6 +225,25 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     }
 
     protected var isLocked: Boolean = false
+
+    /**
+     * Whether auto-logout locks the wallet now: [onStart] shows the lock screen for it, unless
+     * [keepUnlocked]. True from process start until the PIN is entered, after the lock screen's
+     * quick actions (Scan to Send, Receive), and once the auto-logout timeout has passed.
+     */
+    private val isLockedByAutoLogout: Boolean
+        get() = configuration.autoLogoutEnabled &&
+            (autoLogout.keepLockedUntilPinEntered || autoLogout.shouldLogout())
+
+    /**
+     * Whether this screen was reached without an unlocked session: what [onStart] would show the
+     * lock screen for if the screen did not [keepUnlocked] (the lock screen's Scan to Send, or a
+     * launcher shortcut or widget scan after the session timed out). False when the user has
+     * passed the lock screen and the session has not timed out since.
+     */
+    val isWalletLockedNow: Boolean
+        get() = isLockedByAutoLogout || !authenticationManager.getHealth().isHealthy
+
     private val shouldShowBackupReminder
         get() = configuration.remindBackupSeed && configuration.lastBackupSeedReminderMoreThan24hAgo()
     private val lockScreenDeactivatedListeners = arrayListOf<() -> Unit>()
@@ -216,7 +276,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
             launchWalletLoadWait.hold(this, R.drawable.splash_background)
             return
         }
-        launchWalletLoadWait.restoreDeliveredIntent(this)
+        intentDeliveredWhileWaiting = launchWalletLoadWait.restoreDeliveredIntent(this)
 
         // Degraded FIRST, and the wallet only after it: during a safe-mode
         // retry isWalletLoadDegraded answers at once, while reading the wallet
@@ -260,9 +320,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
         binding = ActivityLockScreenRootBinding.inflate(layoutInflater)
         super.setContentView(binding.root)
         isLocked = autoLogout.shouldLogout()
-        onBackPressedDispatcher.addCallback(this) {
-            handleBackNavigation()
-        }
+        onBackPressedDispatcher.addCallback(backNavigationCallback)
+        syncLockScreenBackCallback()
+        onBackPressedDispatcher.addCallback(this, lockScreenBackCallback)
 
         initView()
         initViewModel()
@@ -394,8 +454,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
         autoLogout.setOnLogoutListener(onLogoutListener)
 
-        val showLockScreen = !keepUnlocked && configuration.autoLogoutEnabled &&
-                (autoLogout.keepLockedUntilPinEntered || autoLogout.shouldLogout()) ||
+        val showLockScreen = !keepUnlocked && isLockedByAutoLogout ||
                 !authenticationManager.getHealth().isHealthy
         log.info("show lock screen $showLockScreen = ![keepUnlocked=$keepUnlocked] && autologout=${configuration.autoLogoutEnabled} && (keepUnlockedUntilPenEntered=${autoLogout.keepLockedUntilPinEntered} || shouldLogout=${autoLogout.shouldLogout()}) || isHealthy=${authenticationManager.getHealth().isHealthy}")
         if (showLockScreen) {
@@ -413,6 +472,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
             handleLockScreenActivated()
         } else {
             binding.rootViewSwitcher.displayedChild = 1
+            syncLockScreenBackCallback()
             _walletLocked.value = false
             if (!keepUnlocked) {
                 autoLogout.maybeStartAutoLogoutTimer()
@@ -602,6 +662,7 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
             overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
         } else {
             binding.rootViewSwitcher.displayedChild = 1
+            syncLockScreenBackCallback()
             _walletLocked.value = false
             // After the content is shown again: a listener may now re-show what the lock dismissed.
             lockScreenBroadcaster.notifyUnlocked()
@@ -706,6 +767,12 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
         if (!lockScreenDisplayed) {
             binding.rootViewSwitcher.displayedChild = 0
+            syncLockScreenBackCallback()
+            // Back to the top, above any callback a screen added while the content showed. A
+            // callback with a LifecycleOwner is added at once while STARTED, at the next
+            // ON_START while stopped, and not at all once destroyed.
+            lockScreenBackCallback.remove()
+            onBackPressedDispatcher.addCallback(this, lockScreenBackCallback)
         }
     }
 
@@ -735,6 +802,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
 
     override fun onDestroy() {
         super.onDestroy()
+        // Never added after an early-finished onCreate; remove() is a no-op then. The lock
+        // screen's callback goes with the lifecycle (ON_DESTROY).
+        backNavigationCallback.remove()
         temporaryLockCheckHandler.removeCallbacks(temporaryLockCheckRunnable)
         lockScreenDeactivatedListeners.clear()
     }
@@ -761,6 +831,9 @@ open class LockScreenActivity : SecureActivity(), LockScreenHost, WalletLoadAwar
     // Called once the lock screen is displayed (lockScreenDisplayed is true): handleWhenResumed
     // reads it when a dialog this dismisses reports no answer, to ask again on unlock.
     private fun handleLockScreenActivated() {
+        // Counted here only: an update of a lock screen that is already up (its fingerprint prompt
+        // was cancelled, say) is no new lock, and must not refuse a PIN being checked elsewhere.
+        autoLogout.countLock()
         markWalletLocked()
         if (this::alertDialog.isInitialized) {
             alertDialog.dismissDialog()

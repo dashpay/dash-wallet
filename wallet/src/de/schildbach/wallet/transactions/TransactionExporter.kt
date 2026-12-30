@@ -23,6 +23,7 @@ import kotlinx.coroutines.withContext
 import org.bitcoinj.core.Coin
 import org.dash.wallet.common.money.MonetaryFormat
 import org.dash.wallet.common.transactions.TxInfo
+import org.dash.wallet.common.data.AddressMarks
 import org.dash.wallet.common.data.TaxCategory
 import org.dash.wallet.common.data.entity.TransactionMetadata
 import org.dash.wallet.common.services.TransactionMetadataProvider
@@ -86,7 +87,12 @@ abstract class TransactionExporter(
     }
     /** Keyed by lower-case txid hex — [TxInfo.txId]'s form. */
     protected lateinit var metadataMap: Map<String, TransactionMetadata>
+
+    /** The wallet's address marks, applied to every exported transaction ([taxCategory]). */
+    private var addressMarks = AddressMarks(emptyList())
+
     suspend fun initMetadataMap() = withContext(Dispatchers.IO) {
+        addressMarks = AddressMarks(transactionMetadataProvider.getAddressMarks())
         val list = transactionMetadataProvider.getAllTransactionMetadata()
 
         metadataMap = if (list.isNotEmpty()) {
@@ -135,10 +141,13 @@ abstract class TransactionExporter(
     protected fun isInternal(tx: TxInfo): Boolean = tx.isEntirelySelf
 
     /**
-     * @return the tax category of the transaction, using [taxCategories]
+     * @return the tax category of the transaction, using [taxCategories]: the one the user chose,
+     * else an address mark's (also for a transaction with no metadata row, which after the
+     * cutover is most of them), else the default for its direction
      */
     val taxCategory: (TxInfo, TransactionMetadata?) -> String = { tx, metadata ->
         val taxCategory = metadata?.taxCategory
+            ?: addressMarks.markOf(tx)?.taxCategory
             ?: TaxCategory.getDefault(getTransactionValue(tx).isPositive, false)
 
         taxCategories[taxCategory.value]

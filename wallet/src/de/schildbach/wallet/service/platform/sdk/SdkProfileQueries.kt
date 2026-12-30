@@ -313,7 +313,7 @@ class SdkProfileQueries internal constructor(
             // Bounded per round trip: a DAPI node with an expired TLS cert
             // otherwise costs ~1.8 min before this class's existing dashj
             // fallback runs. A timeout takes that identical fallback path.
-            val payload = boundedSdkPlatformQuery("profiles.get[$userId]") {
+            val payload = boundedSdkPlatformQuery("profiles.get") {
                 source.searchProfiles(
                     whereJson = SdkProfileMapping.whereOwnerIdEquals(ownerId),
                     orderByJson = null,
