@@ -84,10 +84,21 @@ object CredentialRedactor {
         "from_address", "toAddress", "to_address", "vaultAddress", "memo"
     )
 
+    /**
+     * JSON keys of an Uphold or Coinbase transfer, card or bank account. Released versions logged
+     * every Uphold body, on mainnet too.
+     */
+    private val ACCOUNT_KEYS = listOf(
+        "amount", "to", "address", "value", "balance", "available", "total", "base", "fee", "commission",
+        "quote_size", "base_size", "accountName", "username", "iban", "bic"
+    )
+
     /** Headers that carry a credential. [HttpLoggingInterceptor.redactHeader] takes each of them. */
     private val SECRET_HEADERS = listOf(
         "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "x-api-key", "OTP-Token", "CB-2FA-TOKEN"
     )
+
+    private const val JSON_STRING = "\"(?:[^\"\\\\]|\\\\.)*\""
 
     private fun alternation(names: List<String>) = names.joinToString("|") { Regex.escape(it) }
 
@@ -97,9 +108,13 @@ object CredentialRedactor {
     )
     private val jsonValue = jsonValue(SECRET_KEYS)
     private val privateJsonValue = Regex(
-        "\"(${alternation(REDEMPTION_KEYS + SWAP_KEYS)})\"\\s*:\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\d[\\d.]{3,})",
+        "\"(?:(${alternation(REDEMPTION_KEYS)})\"\\s*:\\s*(?:$JSON_STRING|\\d[\\d.]{3,})" +
+            "|(${alternation(SWAP_KEYS + ACCOUNT_KEYS)})\"\\s*:\\s*(?:$JSON_STRING|-?\\d[\\d.eE+-]*))",
         RegexOption.IGNORE_CASE
     )
+
+    /** A Dash address under any key: Uphold returns a deposit address as `id` and `dash`. */
+    private val jsonAddress = Regex("(\"\\w+\"\\s*:\\s*)\"[X7y8][1-9A-HJ-NP-Za-km-z]{33}\"")
 
     /** A gift card value in a data class's text or a `name: value` list. */
     private val redemptionTextValue = Regex(
@@ -156,6 +171,22 @@ object CredentialRedactor {
     private val orderPath = Regex("^(/(?:dash/v1/)?(?:gift-cards|orders)/[A-Za-z0-9-]{1,64})(?=\\?|#|$)")
 
     /**
+     * The fixed text before input that a released version logged as the user scanned, pasted or opened
+     * it, or before an exception that repeats it. Input can hold line breaks: see [LineRedactor].
+     */
+    private val RAW_INPUT_PREFIXES = listOf(
+        "Processing deep link:",
+        "Found deep link in key '[^']*':",
+        "problem processing",
+        "got invalid (?:bitcoin )?(?:uri|address):",
+        "cannot classify[^:\\r\\n]*:(?= ')",
+        // An input parser's exception, whose message was the input or repeated it. A bare class name stays.
+        "(?:AddressFormatException|PaymentIntentParserException|PaymentURI\\$\\w+|URIParseException)[\\w$]*:" +
+            "(?! [A-Z][A-Za-z]{3,40}[\\r\\n]*$)"
+    )
+    private val rawInputTail = Regex("(?:" + RAW_INPUT_PREFIXES.joinToString("|") + ")[^\\r\\n]")
+
+    /**
      * Log lines of released versions that printed private data after a fixed
      * text: raw scanned input and links, Coinbase's tokens, gift card barcodes
      * and numbers, and swap amounts, addresses and memos. The fixed text stays
@@ -163,18 +194,10 @@ object CredentialRedactor {
      * is worded differently, so it stays readable in a report.
      */
     private val privateLineTail = Regex(
-        "(" + listOf(
+        "(" + (RAW_INPUT_PREFIXES + listOf(
             "lastCoinbase(?:Access|Refresh)Token [-=]+",
             "Amount received - DASH:",
             "Raw values - dashInStr:",
-            "Processing deep link:",
-            "Found deep link in key '[^']*':",
-            "problem processing",
-            "got invalid (?:bitcoin )?(?:uri|address):",
-            "cannot classify[^:\\r\\n]*:(?= ')",
-            // An input parser's exception, whose message was the input or repeated it. A bare class name stays.
-            "(?:AddressFormatException|PaymentIntentParserException|PaymentURI\\$\\w+|URIParseException)[\\w$]*:" +
-                "(?! [A-Z][A-Za-z]{3,40}[\\r\\n]*$)",
             "cannot base64url-decode:",
             "saving barcode for:",
             "ScanBarcode returned null:",
@@ -199,7 +222,7 @@ object CredentialRedactor {
             "non-Maya deposit route returned a memo; not encoding it:",
             "maya swap deposit \\S+ failed shape verification:",
             "maya swap deposit \\S+: broadcasting(?= \\()"
-        ).joinToString("|") + ")[^\\r\\n]+"
+        )).joinToString("|") + ")[^\\r\\n]+"
     )
 
     private const val REDACTED_TAIL = " $MASK"
@@ -209,8 +232,10 @@ object CredentialRedactor {
     private val bearerValue = Regex("\\bBearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE)
 
     /** A credential's JSON key ending a line, its value on the next. */
-    private val danglingJsonKey =
-        Regex("\"(${alternation(SECRET_KEYS + REDEMPTION_KEYS + SWAP_KEYS)})\"\\s*:\\s*$", RegexOption.IGNORE_CASE)
+    private val danglingJsonKey = Regex(
+        "\"(${alternation(SECRET_KEYS + REDEMPTION_KEYS + SWAP_KEYS + ACCOUNT_KEYS)})\"\\s*:\\s*$",
+        RegexOption.IGNORE_CASE
+    )
     private val firstJsonString = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
 
     /** Cheap first pass: most log lines name none of these and skip the patterns. */
@@ -218,7 +243,7 @@ object CredentialRedactor {
         "token|password|secret|otp|api.?key|authoriz|cookie|bearer|2fa|code|deletehash|osk|pk|signup|aggcode|" +
             "https?[:%]|\\bbt:|number|pin|claim|barcode|redeem|amount|address|destination|memo|quote|swap|maya|" +
             "deep link|problem processing|got invalid|cannot classify|found an error|createBuyOrder|dash:|darkcoin:|" +
-            "Exception|Raw values",
+            "Exception|Raw values|\"\\s*:",
         RegexOption.IGNORE_CASE
     )
 
@@ -246,7 +271,8 @@ object CredentialRedactor {
     /** What rule 6.1 keeps off a mainnet log besides credentials. */
     private fun redactPrivateData(text: String): String {
         var result = privateLineTail.replace(text) { it.groupValues[1] + REDACTED_TAIL }
-        result = privateJsonValue.replace(result) { "\"${it.groupValues[1]}\":\"$MASK\"" }
+        result = privateJsonValue.replace(result) { "\"${it.groupValues[1]}${it.groupValues[2]}\":\"$MASK\"" }
+        result = jsonAddress.replace(result) { "${it.groupValues[1]}\"$MASK\"" }
         result = redemptionTextValue.replace(result) { "${it.groupValues[1]}${it.groupValues[2]}$MASK" }
         result = bluetoothPaymentUrl.replace(result) { "${it.groupValues[1]}$MASK" }
         result = paymentUri.replace(result) { "${it.groupValues[1]}${it.groupValues[2]}:$MASK" }
@@ -273,10 +299,15 @@ object CredentialRedactor {
         return text.lineSequence().joinToString("\n") { redactor.redact(it) }
     }
 
-    /** An input parser's exception: its cause's message was the raw input. */
-    private const val PARSER_EXCEPTION = "PaymentIntentParserException"
-    private val causeMessage = Regex("(IllegalArgumentException:)[^\\r\\n]+")
-    private val stackTraceLine = Regex("\\bat [\\w.$/]+\\(|Caused by:|Wrapped by:|\\.{3} \\d+ (?:more|common)")
+    /** Starts a log entry or a report section: a time near the start of the line, or a section title. */
+    private val entryStart = Regex("^(?:.{0,40}?\\d{2}:\\d{2}:\\d{2}|=== )")
+
+    /** What `logcat -v time` puts before every line of an entry: date, time, tag and process id. */
+    private val logcatPrefix = Regex("^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} \\w/[^\\r\\n]*?\\(\\s*\\d+\\): ")
+    private val stackFrame = Regex("^\\s*(?:at [\\w.$/<>]+\\(|\\.{3} \\d+ (?:more|common))")
+    private val exceptionLine =
+        Regex("^(\\s*(?:(?:Caused by|Wrapped by|Suppressed): )?(?:[\\w$]+\\.)+[\\w$]*(?:Exception|Error)):[^\\r\\n]+")
+    private val lineText = Regex("[^\\r\\n]+")
 
     /**
      * Redacts a log one line at a time, for text written before the HTTP
@@ -284,33 +315,53 @@ object CredentialRedactor {
      * JSON split across lines, `"refreshToken":` ending one line and its value
      * starting the next, so a key left without its value masks the first
      * string on the next non-blank line, after any timestamp or tag prefix.
-     * It also follows a stack trace: below an input parser's exception, the
-     * cause's message is the raw input. One instance per log: it remembers the
-     * previous lines.
+     *
+     * It would also miss the rest of a raw input that holds line breaks. After
+     * a line in [RAW_INPUT_PREFIXES], each line up to the next entry is masked,
+     * except stack frames and the exceptions' types. One instance per log: it
+     * remembers the previous lines.
      */
     class LineRedactor {
         private var valueExpected = false
-        private var inParserTrace = false
+
+        /** In an entry that holds raw input, and in the input or a message that repeats it. */
+        private var inRawInputEntry = false
+        private var inRawInput = false
+        private var entryPrefix = ""
 
         /** Returns [line], which may end with its terminator, redacted. */
         fun redact(line: String): String {
-            var text = line
+            val prefix = logcatPrefix.find(line)?.value.orEmpty()
+            if (if (prefix.isEmpty()) entryStart.containsMatchIn(line) else prefix != entryPrefix) {
+                inRawInputEntry = false
+            }
+            entryPrefix = prefix
+            var text = if (inRawInputEntry) prefix + continueRawInput(line.substring(prefix.length)) else line
+            if (rawInputTail.containsMatchIn(line)) {
+                inRawInputEntry = true
+                inRawInput = true
+            }
             if (valueExpected && text.isNotBlank()) {
                 text = firstJsonString.replaceFirst(text, "\"$MASK\"")
-            }
-            if (line.contains(PARSER_EXCEPTION)) {
-                inParserTrace = true
-            } else if (inParserTrace && !stackTraceLine.containsMatchIn(line)) {
-                inParserTrace = false
-            }
-            if (inParserTrace) {
-                text = causeMessage.replace(text) { it.groupValues[1] + REDACTED_TAIL }
             }
             text = CredentialRedactor.redact(text)
             if (text.isNotBlank()) {
                 valueExpected = danglingJsonKey.containsMatchIn(text)
             }
             return text
+        }
+
+        private fun continueRawInput(text: String): String = when {
+            stackFrame.containsMatchIn(text) -> {
+                inRawInput = false
+                text
+            }
+            exceptionLine.containsMatchIn(text) -> {
+                inRawInput = true
+                exceptionLine.replace(text) { it.groupValues[1] + ":" + REDACTED_TAIL }
+            }
+            inRawInput -> lineText.replace(text, MASK)
+            else -> text
         }
     }
 

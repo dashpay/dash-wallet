@@ -35,7 +35,6 @@ import org.dash.wallet.common.services.WalletSession
 import org.dash.wallet.integrations.maya.api.MayaBlockchainApi
 import org.dash.wallet.integrations.maya.api.MayaException
 import org.dash.wallet.integrations.maya.api.MayaWebApi
-import org.dash.wallet.integrations.maya.api.swapErrorForLog
 import org.dash.wallet.integrations.maya.model.SwapQuoteRequest
 import org.dash.wallet.integrations.maya.model.SwapTradeUIModel
 import org.dashfoundation.dashsdk.errors.DashSdkError
@@ -98,15 +97,15 @@ internal fun verifyMayaDepositShape(
         return "VOUT0 is not a plain address output"
     }
     if (vaultOutput.address != vaultAddressBase58) {
-        return "VOUT0 pays ${vaultOutput.address}, expected the Asgard vault $vaultAddressBase58"
+        return "VOUT0 does not pay the Asgard vault"
     }
     if (vaultOutput.valueDuffs != vaultDuffs) {
-        return "VOUT0 carries ${vaultOutput.valueDuffs} duffs, expected $vaultDuffs"
+        return "VOUT0 does not carry the deposit amount"
     }
 
     val memoOutput = tx.outputs[1]
     if (memoOutput.valueDuffs != 0L) {
-        return "VOUT1 OP_RETURN must be zero-value, carries ${memoOutput.valueDuffs} duffs"
+        return "VOUT1 OP_RETURN must be zero-value"
     }
     if (!memoOutput.scriptPubkey.contentEquals(expectedOpReturnScript(memo))) {
         return "VOUT1 is not the OP_RETURN of the swap memo"
@@ -383,13 +382,13 @@ class MayaBlockchainApiImpl @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                "signed bytes failed to decode: ${t.message}"
+                "signed bytes failed to decode: ${t.javaClass.simpleName}"
             }
             if (shapeError != null) {
-                log.error("maya swap deposit {} has the wrong shape: {}", payment.txidHex, swapErrorForLog(shapeError))
+                log.error("maya swap deposit {} has the wrong shape: {}", payment.txidHex, shapeError)
                 sdkL1SendService.releaseDeferredPayment(payment)
                 return ResponseResource.Failure(
-                    MayaException("swap deposit failed pre-broadcast verification: ${swapErrorForLog(shapeError)}"),
+                    MayaException("swap deposit failed pre-broadcast verification: $shapeError"),
                     false,
                     0,
                     null

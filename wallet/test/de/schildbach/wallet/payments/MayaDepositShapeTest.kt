@@ -103,7 +103,7 @@ class MayaDepositShapeTest {
         val tx = deposit()
         val error = verifyMayaDepositShape(tx, senderAddress, vaultDuffs, memo)
         assertNotNull(error)
-        assertTrue(error!!.contains("expected the Asgard vault"))
+        assertTrue(error!!.contains("does not pay the Asgard vault"))
     }
 
     @Test

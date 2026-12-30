@@ -580,4 +580,61 @@ class CredentialRedactorTest {
             "cannot classify as BTC address: input of 52 chars"
         ).forEach { assertEquals(it, redact(it)) }
     }
+
+    @Test
+    fun rawInputWithLineBreaks_isMaskedUpToTheNextEntry() {
+        val words = listOf("legal winner thank", "year wave sausage", "worth useful")
+        val log = """
+            12:00:00 [main] DashPaymentIntentParser - cannot classify: '${words[0]}
+            ${words[1]}
+
+            ${words[2]}'
+            12:00:00 [main] WalletFragment - got invalid address
+            org.dash.wallet.PaymentIntentParserException: java.lang.IllegalArgumentException: ${words[0]}
+            ${words[1]}
+            	at org.dash.wallet.X.parse(X.kt:59)
+            Caused by: java.lang.IllegalArgumentException: ${words[0]}
+            ${words[1]}
+            	... 12 common frames omitted
+            12:00:01 [main] X - next entry
+            and its second line
+        """.trimIndent()
+
+        val out = CredentialRedactor.redactLines(log)
+
+        words.forEach { assertFalse(out, out.contains(it)) }
+        listOf(
+            "at org.dash.wallet.X.parse(X.kt:59)",
+            "Caused by: java.lang.IllegalArgumentException: $MASK",
+            "X - next entry\nand its second line"
+        ).forEach { assertTrue(out, out.contains(it)) }
+    }
+
+    @Test
+    fun rawInputWithLineBreaks_inLogcat_isMasked() {
+        // logcat repeats the prefix on every line of an entry.
+        val tag = "12-30 12:00:00.123 I/DashPaymentIntentParser( 4321): "
+        val next = "12-30 12:00:00.124 I/WalletFragment( 4321): [main] next entry"
+        val out = CredentialRedactor.redactLines("$tag[main] cannot classify: 'legal winner\n${tag}thank year'\n$next")
+
+        assertFalse(out, out.contains("legal winner") || out.contains("thank year"))
+        assertTrue(out, out.endsWith(next))
+    }
+
+    @Test
+    fun upholdAndCoinbaseTransfers_ofOlderLogs_areMasked() {
+        val address = "XnzhQwVfaKQmNLfDwLBJWKhAwjZaDQEYFf"
+        listOf(
+            "{\"denomination\":{\"amount\":\"1.23\",\"currency\":\"DASH\"},\"destination\":\"$address\"}",
+            "{\"id\":\"tx-1\",\"origin\":{\"base\":\"1.23\",\"amount\":1.23,\"fee\":1.23,\"username\":\"sam\"}}",
+            "{\"id\":\"card-1\",\"address\":{\"dash\":\"$address\"},\"available\":\"1.23\",\"balance\":\"1.23\"}",
+            "{\"id\":\"$address\",\"network\":\"dash\"}",
+            "{\"amount\":\"1.23\",\"currency\":\"DASH\",\"to\":\"$address\",\"type\":\"send\"}"
+        ).forEach { body ->
+            val out = redact(body)
+            listOf("1.23", address, "sam").forEach { assertFalse(out, out.contains(it)) }
+        }
+        val kept = "{\"id\":\"tx-1\",\"status\":\"pending\",\"type\":\"withdrawal\",\"currency\":\"DASH\"}"
+        assertEquals(kept, redact(kept))
+    }
 }

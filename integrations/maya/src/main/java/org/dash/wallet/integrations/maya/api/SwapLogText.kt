@@ -17,20 +17,43 @@
 
 package org.dash.wallet.integrations.maya.api
 
-private const val MASK = "██"
+/** A provider's error code is one camelCase or snake_case word, such as `sellAssetAmountTooSmall`. */
+private val leadingCode = Regex("^\\s*(unauthorized|[a-z]+(?:[A-Z_][A-Za-z]*)+)\\s*(?=:|$)")
+private val exceptionName = Regex("^(?:[\\w$]+\\.)*([\\w$]*(?:Exception|Error))(?::\\s*|$)")
+private val httpStatus = Regex("^HTTP \\d{3}\\b")
+private val jsonErrorCode = Regex("\"(?:error|code|errorCode)\"\\s*:\\s*\"([A-Za-z0-9_-]{1,40})\"")
 
-/** An address, memo or similar: a long run of letters and digits, but not a class name such as an exception's. */
-private val longId = Regex("(?=[A-Za-z:]*\\d)[A-Za-z0-9:]{20,}|(?![A-Za-z]*(?:Exception|Error)\\b)[A-Za-z0-9:]{32,}")
-private val number = Regex("(?<![A-Za-z])\\d[\\d.,]*")
-private val errorCode = Regex("\"(?:error|code|errorCode)\"\\s*:\\s*\"([A-Za-z0-9_.-]{1,64})\"")
+/** What Maya's node says in words, without a code. See `getMayaErrorType`. */
+private val knownPhrases = listOf(
+    "bad destination address",
+    "failed to simulate swap",
+    "trading is halted",
+    "not enough asset to pay for fees"
+)
 
 /**
- * A swap provider's error message as a log line may show it: its words and error code, without the
- * amounts and addresses it can repeat from the request (rule 6.1).
+ * What a log line may show of a swap provider's error: an exception's type, an HTTP status, an error
+ * code and the phrases this app knows. The rest is the provider's text, which can repeat the amount,
+ * an address or a named account from the request (rule 6.1), so it is left out rather than scrubbed.
  */
-fun swapErrorForLog(message: String?): String =
-    message?.replace(longId, MASK)?.replace(number, MASK) ?: "no message"
+fun swapErrorForLog(message: String?): String {
+    if (message == null) {
+        return "no message"
+    }
+    val exception = exceptionName.find(message)
+    val text = if (exception != null) message.substring(exception.range.last + 1) else message
+    val known = listOfNotNull(
+        exception?.groupValues?.get(1),
+        httpStatus.find(text)?.value,
+        leadingCode.find(text)?.groupValues?.get(1)
+    ) + knownPhrases.filter { text.contains(it) }
+    return known.joinToString(": ").ifEmpty { "unrecognized error" }
+}
 
 /** Only the error codes in a provider's JSON error body, never the body itself (rule 6.10). */
 internal fun swapErrorCodes(body: String?): String =
-    errorCode.findAll(body.orEmpty()).map { it.groupValues[1] }.distinct().joinToString().ifEmpty { "no error code" }
+    jsonErrorCode.findAll(body.orEmpty())
+        .map { it.groupValues[1] }
+        .distinct()
+        .joinToString()
+        .ifEmpty { "no error code" }

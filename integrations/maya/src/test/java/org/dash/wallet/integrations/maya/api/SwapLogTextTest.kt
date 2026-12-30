@@ -18,31 +18,35 @@
 package org.dash.wallet.integrations.maya.api
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /** What a swap provider's error may leave in a log on any network. */
 class SwapLogTextTest {
     @Test
-    fun amountsAndAddresses_areMasked_andTheReasonStays() {
-        val bech32 = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+    fun aProvidersOwnText_isLeftOut() {
         val base58 = "XnzhQwVfaKQmNLfDwLBJWKhAwjZaDQEYFf"
 
-        val text = swapErrorForLog("Cannot build transaction: 1.2345 DASH from $base58 to $bech32 is below 2,000")
-
-        listOf("1.2345", "2,000", bech32, base58).forEach { assertFalse(text, text.contains(it)) }
-        assertEquals("Cannot build transaction: ██ DASH from ██ to ██ is below ██", text)
+        listOf(
+            "Cannot build transaction: 1.2345 DASH from $base58 is below 2,000" to "unrecognized error",
+            "refund account alice.near does not exist" to "unrecognized error",
+            "alice.near: unknown account" to "unrecognized error",
+            "invalidSourceAddress: alice.near" to "invalidSourceAddress",
+            "bad destination address: alice.near" to "bad destination address",
+            "failed to simulate swap: 1.2345: trading is halted" to "failed to simulate swap: trading is halted"
+        ).forEach { (message, expected) -> assertEquals(expected, swapErrorForLog(message)) }
     }
 
     @Test
-    fun errorCodes_andExceptionNames_stay() {
+    fun errorCodes_exceptionNames_andHttpStatus_stay() {
         listOf(
-            "noRoutesFound",
-            "sellAssetAmountTooSmall",
-            "java.net.SocketTimeoutException: timeout",
-            "com.google.gson.stream.MalformedJsonException",
-            "VOUT1 is not the OP_RETURN of the swap memo"
-        ).forEach { assertEquals(it, swapErrorForLog(it)) }
+            "noRoutesFound" to "noRoutesFound",
+            "sellAssetAmountTooSmall" to "sellAssetAmountTooSmall",
+            "validation_error: alice.near" to "validation_error",
+            "java.net.SocketTimeoutException: timeout" to "SocketTimeoutException",
+            "com.google.gson.stream.MalformedJsonException" to "MalformedJsonException",
+            "retrofit2.HttpException: HTTP 500 alice.near" to "HttpException: HTTP 500",
+            "org.dash.wallet.MayaException: noRoutesFound: 1.2345" to "MayaException: noRoutesFound"
+        ).forEach { (message, expected) -> assertEquals(expected, swapErrorForLog(message)) }
         assertEquals("no message", swapErrorForLog(null))
     }
 
