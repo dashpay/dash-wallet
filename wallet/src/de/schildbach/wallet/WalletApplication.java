@@ -3583,11 +3583,11 @@ public class WalletApplication extends MultiDexApplication
      */
     @NotNull
     @Override
-    public Address reserveRefundAddress() {
+    public Address reserveRefundAddress(@NotNull final String reservationId) {
         final de.schildbach.wallet.service.platform.sdk.CutoverUiDataService service =
                 cutoverUiDataService;
         final de.schildbach.wallet.service.platform.sdk.CutoverUiDataService.BoundEngineAddress bound =
-                service != null ? service.reserveRefundAddressBlocking() : null;
+                service != null ? service.reserveRefundAddressBlocking(reservationId) : null;
         final boolean cutoverActive = cutoverOwnershipCommitted();
         // as in unadvertisedDestinationLive: an address of a wallet wiped meanwhile is refused
         final Address reserved =
@@ -3598,9 +3598,23 @@ public class WalletApplication extends MultiDexApplication
     }
 
     @Override
-    public void assignRefundAddress(@NotNull final String address, @NotNull final String orderId) {
+    public void assignRefundAddress(@NotNull final String reservationId, @NotNull final String orderId) {
         if (cutoverUiDataService != null) {
-            cutoverUiDataService.assignRefundAddress(address, orderId);
+            cutoverUiDataService.assignRefundAddress(reservationId, orderId);
+        }
+    }
+
+    @Override
+    public void cancelRefundAddress(@NotNull final String reservationId) {
+        if (cutoverUiDataService != null) {
+            cutoverUiDataService.cancelRefundAddress(reservationId);
+        }
+    }
+
+    @Override
+    public void holdRefundAddress(@NotNull final String address, @NotNull final String orderId) {
+        if (cutoverUiDataService != null) {
+            cutoverUiDataService.holdRefundAddress(address, orderId);
         }
     }
 

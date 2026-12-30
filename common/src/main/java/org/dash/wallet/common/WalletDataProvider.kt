@@ -61,17 +61,30 @@ interface WalletDataProvider {
 
     /**
      * A regular address for the refund of a new gift card order: no other open order has it, and the
-     * Receive screen does not show it. Tell the wallet which order got it with [assignRefundAddress].
+     * Receive screen does not show it. [reservationId] is the caller's own, new for each order: name it to
+     * [assignRefundAddress] once the order exists, or to [cancelRefundAddress] when it was refused.
      *
      * It may be shared after all when the wallet cannot list its addresses, or when so many orders are
      * open that the oldest reservation is taken again.
      *
-     * BLOCKING, like the two that follow: use the `OffMain` extensions.
+     * BLOCKING, like the ones that follow: use the `OffMain` extensions.
+     *
+     * @throws org.dash.wallet.common.services.ReceiveAddressUnavailableException when there is no address
+     *   to give, or its reservation could not be saved. Do not place the order then.
      */
-    fun reserveRefundAddressString(): String = freshReceiveAddressStringLive()
+    fun reserveRefundAddressString(reservationId: String): String = freshReceiveAddressStringLive()
 
-    /** [orderId] was created with [address], from [reserveRefundAddressString], as its refund address. */
-    fun assignRefundAddress(address: String, orderId: String) {}
+    /** [orderId] was created with the address reserved as [reservationId]. */
+    fun assignRefundAddress(reservationId: String, orderId: String) {}
+
+    /** The order was refused, so its address may be used again. Not for an order that may exist after all. */
+    fun cancelRefundAddress(reservationId: String) {}
+
+    /**
+     * [orderId], placed with [address], may still be refunded: keep the address for it. Needed after a
+     * reinstall, which loses the reservations; does nothing when the address is reserved already.
+     */
+    fun holdRefundAddress(address: String, orderId: String) {}
 
     /**
      * [orderId] delivered its card, so no refund is due: another order may use [address]. Does nothing

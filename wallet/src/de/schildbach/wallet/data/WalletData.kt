@@ -110,8 +110,10 @@ interface WalletData {
      * does not show. See [org.dash.wallet.common.WalletDataProvider.reserveRefundAddressString].
      * BLOCKING: off-main callers only.
      */
-    fun reserveRefundAddress(): Address = freshReceiveAddressLive()
-    fun assignRefundAddress(address: String, orderId: String) {}
+    fun reserveRefundAddress(reservationId: String): Address = freshReceiveAddressLive()
+    fun assignRefundAddress(reservationId: String, orderId: String) {}
+    fun cancelRefundAddress(reservationId: String) {}
+    fun holdRefundAddress(address: String, orderId: String) {}
     fun releaseRefundAddress(address: String, orderId: String) {}
 
     val networkId: String

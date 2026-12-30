@@ -4543,15 +4543,17 @@ class CutoverUiDataService internal constructor(
     /**
      * Reserve a refund address for a new gift card order: an unused external address that no other
      * open order has and the Receive screen does not show ([RefundAddressPolicy]). It is saved before
-     * it is returned. Tie it to its order with [assignRefundAddress].
+     * it is returned, under [reservationId]. Tie it to its order with [assignRefundAddress], or give it
+     * back with [cancelRefundAddress] when the order was refused.
      *
      * When the SDK's stored addresses cannot be read, this answers the engine's next unused address
      * without reserving it, which orders and the Receive screen then share: a purchase is not refused
-     * over that. Null when the engine cannot answer or the wallet changed meanwhile.
+     * over that. Null when the engine cannot answer, the wallet changed meanwhile, or the reservation
+     * could not be saved: after a restart the address would look free while the order still has it.
      *
      * BLOCKS on the FFI, the database and the disk: off-main only.
      */
-    fun reserveRefundAddressBlocking(): BoundEngineAddress? {
+    fun reserveRefundAddressBlocking(reservationId: String): BoundEngineAddress? {
         val (generation, walletIdHex) = beginReceiveReadAwaitingBinding() ?: return null
         // the lock the receive reads take, so none of them can pick the address being reserved
         return synchronized(receiveEngineReadLock) {
@@ -4566,19 +4568,30 @@ class CutoverUiDataService internal constructor(
                     BoundEngineAddress(engineNext, generation)
                 }
                 else -> {
-                    val updated = RefundAddressPolicy.reserve(picked, pool, reservations)
-                    if (!refundReservations.save(walletIdHex, updated)) {
-                        log.warn("the refund address reservation was not written to disk")
+                    val reservation = RefundReservation(picked, reservationId)
+                    val updated = RefundAddressPolicy.reserve(reservation, pool, reservations)
+                    if (refundReservations.save(walletIdHex, updated)) {
+                        BoundEngineAddress(picked, generation)
+                    } else {
+                        log.warn("the refund address reservation was not written to disk; no address is given out")
+                        null
                     }
-                    BoundEngineAddress(picked, generation)
                 }
             }
         }
     }
 
-    /** Record that [address], from [reserveRefundAddressBlocking], belongs to [orderId]. Blocking (disk). */
-    fun assignRefundAddress(address: String, orderId: String) = updateRefundReservation(address) {
-        it.copy(orderId = orderId)
+    /**
+     * Record that the address reserved as [reservationId] belongs to [orderId]. Does nothing when the
+     * address was reserved again for another order meanwhile. Blocking (disk).
+     */
+    fun assignRefundAddress(reservationId: String, orderId: String) = updateRefundReservations { reservations, _ ->
+        reservations.map { if (it.id == reservationId) it.copy(orderId = orderId) else it }
+    }
+
+    /** No order was created for [reservationId]: another order may use its address. Blocking (disk). */
+    fun cancelRefundAddress(reservationId: String) = updateRefundReservations { reservations, _ ->
+        reservations.map { if (it.id == reservationId && it.orderId == null) it.copy(released = true) else it }
     }
 
     /**
@@ -4586,15 +4599,38 @@ class CutoverUiDataService internal constructor(
      * that order still has it: a finished order is read again whenever it is opened, and by then the
      * address may belong to a newer order. Blocking (disk).
      */
-    fun releaseRefundAddress(address: String, orderId: String) = updateRefundReservation(address) {
-        if (it.orderId == orderId) it.copy(released = true) else it
+    fun releaseRefundAddress(address: String, orderId: String) = updateRefundReservations { reservations, _ ->
+        reservations.map { if (it.address == address && it.orderId == orderId) it.copy(released = true) else it }
     }
 
-    private fun updateRefundReservation(address: String, change: (RefundReservation) -> RefundReservation) {
+    /**
+     * [orderId] may still be refunded to [address]: reserve it for that order unless another one has it.
+     * This rebuilds what a reinstall or a wallet reset lost, once the order is looked up again. An address
+     * that is not an unused one of this wallet is ignored. Blocking (database and disk).
+     */
+    fun holdRefundAddress(address: String, orderId: String) = updateRefundReservations { reservations, walletIdHex ->
+        if (reservations.any { it.address == address && !it.released }) return@updateRefundReservations reservations
+        // read only for an address with no holder: an open order is polled every half second
+        val pool = source.externalReceivePoolOrNull(walletIdHex).orEmpty()
+        if (pool.any { it.address == address && !it.isUsed }) {
+            RefundAddressPolicy.reserve(RefundReservation(address, orderId = orderId), pool, reservations)
+        } else {
+            reservations
+        }
+    }
+
+    /**
+     * A change that cannot be saved is kept for this run only. After a restart the address is then still
+     * reserved, which keeps it from other orders for longer than needed but never gives it out too early,
+     * except for [holdRefundAddress], which the next lookup of the order repeats.
+     */
+    private fun updateRefundReservations(
+        change: (reservations: List<RefundReservation>, walletIdHex: String) -> List<RefundReservation>
+    ) {
         synchronized(receiveEngineReadLock) {
             val walletIdHex = beginReceiveRead()?.second ?: return
             val reservations = refundReservations.load(walletIdHex)
-            val updated = reservations.map { if (it.address == address) change(it) else it }
+            val updated = change(reservations, walletIdHex)
             if (updated != reservations && !refundReservations.save(walletIdHex, updated)) {
                 log.warn("the refund address reservation was not written to disk")
             }

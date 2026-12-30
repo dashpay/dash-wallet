@@ -48,7 +48,7 @@ class RefundAddressReservationsTest {
         var reservations = emptyList<RefundReservation>()
         val picked = (1..20).map {
             RefundAddressPolicy.pick("a0", pool, reservations)!!.also { address ->
-                reservations = RefundAddressPolicy.reserve(address, pool, reservations)
+                reservations = RefundAddressPolicy.reserve(RefundReservation(address), pool, reservations)
             }
         }
         // a0 is on the Receive screen; a1..a18 keep a restore with a gap limit of 20 able to find them
@@ -65,7 +65,8 @@ class RefundAddressReservationsTest {
         val reservations = listOf(RefundReservation("a0"), RefundReservation("a2", "x", released = true))
         assertEquals("a1", RefundAddressPolicy.advertised("a0", pool, reservations))
         assertEquals("a3", RefundAddressPolicy.pick("a0", pool, reservations))
-        assertEquals(listOf("a0", "a3"), RefundAddressPolicy.reserve("a3", pool, reservations).map { it.address })
+        val updated = RefundAddressPolicy.reserve(RefundReservation("a3"), pool, reservations)
+        assertEquals(listOf("a0", "a3"), updated.map { it.address })
     }
 
     @Test
@@ -80,8 +81,8 @@ class RefundAddressReservationsTest {
         val context = RuntimeEnvironment.getApplication()
         val saved = listOf(
             RefundReservation("a1"),
-            RefundReservation("a2", "order-2"),
-            RefundReservation("a3", "order-3", released = true)
+            RefundReservation("a2", "r2", "order-2"),
+            RefundReservation("a3", id = null, orderId = "order-3", released = true)
         )
         assertTrue(PrefsRefundReservationStore(context).save("w1", saved))
 

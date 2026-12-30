@@ -23,11 +23,18 @@ import android.content.Context
 /**
  * An external address given to a gift card order as its refund address.
  *
+ * @property id names this reservation: the address can be reserved again later, for another order. Null for
+ *   one rebuilt from an order found again after a restore.
  * @property orderId the order it belongs to; null until the order exists.
- * @property released the order ended with its card delivered, so another order may use the address.
+ * @property released no refund can come for its order any more, so another order may use the address.
  *   It stays off the Receive screen either way.
  */
-internal data class RefundReservation(val address: String, val orderId: String? = null, val released: Boolean = false)
+internal data class RefundReservation(
+    val address: String,
+    val id: String? = null,
+    val orderId: String? = null,
+    val released: Boolean = false
+)
 
 /** An address of the wallet's BIP-44 external chain, as the SDK's database stores it. */
 data class ReceivePoolAddress(val address: String, val index: Int, val isUsed: Boolean)
@@ -59,23 +66,23 @@ internal class InMemoryRefundReservationStore : RefundReservationStore {
     }
 }
 
-/** One line per reservation: `address|H or R|order id`. */
+/** One line per reservation: `address|H or R|reservation id|order id`. */
 @SuppressLint("ApplySharedPref") // a reservation is on disk before the order that uses it is sent
 internal class PrefsRefundReservationStore(private val context: Context) : RefundReservationStore {
     private val prefs by lazy { context.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE) }
 
     override fun load(walletIdHex: String): List<RefundReservation> =
         prefs.getString(walletIdHex, null).orEmpty().lines().mapNotNull { line ->
-            val parts = line.split('|', limit = 3)
-            if (parts.size != 3 || parts[0].isEmpty()) return@mapNotNull null
-            RefundReservation(parts[0], parts[2].ifEmpty { null }, released = parts[1] == RELEASED)
+            val parts = line.split('|', limit = 4)
+            if (parts.size != 4 || parts[0].isEmpty()) return@mapNotNull null
+            RefundReservation(parts[0], parts[2].ifEmpty { null }, parts[3].ifEmpty { null }, parts[1] == RELEASED)
         }
 
     override fun save(walletIdHex: String, reservations: List<RefundReservation>): Boolean =
         prefs.edit().putString(
             walletIdHex,
             reservations.joinToString("\n") {
-                "${it.address}|${if (it.released) RELEASED else HELD}|${it.orderId.orEmpty()}"
+                "${it.address}|${if (it.released) RELEASED else HELD}|${it.id.orEmpty()}|${it.orderId.orEmpty()}"
             }
         ).commit()
 
@@ -134,14 +141,14 @@ internal object RefundAddressPolicy {
             ?: reservations.firstOrNull { it.address in candidates }?.address
     }
 
-    /** [reservations] with [address] reserved again as the newest, and without the ones already paid. */
+    /** [reservations] with [reservation] as the newest, and without the ones already paid. */
     fun reserve(
-        address: String,
+        reservation: RefundReservation,
         pool: List<ReceivePoolAddress>,
         reservations: List<RefundReservation>
     ): List<RefundReservation> {
         val used = pool.filter { it.isUsed }.mapTo(HashSet()) { it.address }
-        return reservations.filter { it.address != address && it.address !in used } + RefundReservation(address)
+        return reservations.filter { it.address != reservation.address && it.address !in used } + reservation
     }
 
     /** The unused addresses from [engineNext] up to [size] past the highest used one, in order. */
