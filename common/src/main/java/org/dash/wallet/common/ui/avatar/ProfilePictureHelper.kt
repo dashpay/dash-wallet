@@ -55,6 +55,14 @@ class ProfilePictureHelper {
         /** Cap on the blocking raw-avatar fetch in [avatarBytesBlocking]. */
         private const val AVATAR_FETCH_TIMEOUT_SECONDS = 10L
 
+        /**
+         * The largest image [avatarBytesBlocking] reads into memory. A profile picture is a
+         * few hundred kilobytes when the wallet uploaded it and a few megabytes when it is
+         * a photo. Its address is any server's to answer, so the answer is not trusted to
+         * be that small.
+         */
+        const val MAX_AVATAR_IMAGE_BYTES = 10L * 1024 * 1024
+
         fun avatarHashAndFingerprint(context: Context, pictureUrl: Uri, profileAvatarHash: ByteArray?, listener: OnResourceReadyListener? = null) {
             val watch = Stopwatch.createStarted()
             Glide.with(context)
@@ -86,28 +94,85 @@ class ProfilePictureHelper {
         }
 
         /**
-         * The RAW bytes of the avatar at [pictureUrl] — the same file
-         * [avatarHashAndFingerprint] hashes, so a SHA-256 of the result equals
-         * the profile's `avatarHash`. Needed by the Kotlin-SDK profile write,
-         * which computes the avatar hash + perceptual fingerprint Rust-side
-         * from the raw image instead of taking the app's precomputed pair.
+         * The RAW bytes of the avatar a profile names with [pictureUrl]. Needed
+         * by the Kotlin-SDK profile write, which computes the avatar hash +
+         * perceptual fingerprint Rust-side from the raw image instead of taking
+         * the app's precomputed pair.
+         *
+         * The image is fetched from [avatarSourceUri], the address every screen
+         * that shows the picture loads it from.
          *
          * BLOCKING (Glide's future) and bounded by [AVATAR_FETCH_TIMEOUT_SECONDS]
-         * — background threads only. Returns null on any failure/timeout; the
-         * caller then falls back to the dashj profile path, which carries the
-         * precomputed digest instead.
+         * — background threads only. Returns null on any failure/timeout, and for
+         * a download that is not a usable image ([imageBytesOrNull]); the profile
+         * write then does not publish the picture.
          */
         fun avatarBytesBlocking(context: Context, pictureUrl: Uri): ByteArray? = try {
-            Glide.with(context)
-                .asFile()
-                .load(pictureUrl)
-                .submit()
-                .get(AVATAR_FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .readBytes()
+            imageBytesOrNull(
+                Glide.with(context)
+                    .asFile()
+                    .load(avatarSourceUri(pictureUrl))
+                    .submit()
+                    .get(AVATAR_FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            )
         } catch (e: Exception) {
             log.warn("failed to fetch raw avatar bytes", e)
             null
         }
+
+        /**
+         * The bytes of the downloaded image [file], or null when it is not an image the
+         * profile write can publish: it is empty, it is larger than [maxBytes], or it is not
+         * a PNG, JPEG or GIF file ([hasPublishableImageSignature]).
+         *
+         * The size is checked on the file, before any of it is read: a server can answer a
+         * picture's address with a file of any size, and reading that whole would take the
+         * memory from the rest of the wallet.
+         */
+        fun imageBytesOrNull(file: File, maxBytes: Long = MAX_AVATAR_IMAGE_BYTES): ByteArray? {
+            val length = file.length()
+            if (length == 0L || length > maxBytes) {
+                log.warn("the profile picture's download is {} bytes; an image of 1 to {} bytes is read", length, maxBytes)
+                return null
+            }
+            val bytes = file.readBytes()
+            if (!hasPublishableImageSignature(bytes)) {
+                log.warn("the profile picture's download is not a PNG, JPEG or GIF file")
+                return null
+            }
+            return bytes
+        }
+
+        /**
+         * Whether [bytes] begin as a PNG, JPEG or GIF file. Those are the formats the Kotlin
+         * SDK decodes to compute a picture's fingerprint (rs-platform-wallet builds the
+         * `image` crate with these three only), and it tells them apart by these same
+         * opening bytes. Anything else fails the whole profile write there: an image in
+         * another format such as WebP, or the page a server answers with when the picture
+         * is gone or needs a sign-in. A file that begins as one of the three and is damaged
+         * further on is not caught here.
+         */
+        fun hasPublishableImageSignature(bytes: ByteArray): Boolean =
+            PUBLISHABLE_IMAGE_SIGNATURES.any { signature ->
+                bytes.size >= signature.size && signature.indices.all { bytes[it] == signature[it] }
+            }
+
+        /** The opening bytes of a PNG, a JPEG, and the two versions of a GIF file. */
+        private val PUBLISHABLE_IMAGE_SIGNATURES = listOf(
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+            byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()),
+            "GIF87a".toByteArray(StandardCharsets.US_ASCII),
+            "GIF89a".toByteArray(StandardCharsets.US_ASCII)
+        )
+
+        /**
+         * Where the image of a profile picture is fetched from: [pictureUrl]
+         * without the crop rectangle the app keeps in it ([setPicZoomParameter]).
+         * That parameter is the wallet's own note, not part of the image's
+         * address, and a server that refuses unknown query parameters would
+         * refuse the download with it.
+         */
+        fun avatarSourceUri(pictureUrl: Uri): Uri = removePicZoomParameter(pictureUrl)
 
         fun setPicZoomParameter(uri: Uri, newValue: String): Uri {
             return setUriParameter(uri, ZOOM_PARAM_KEY, newValue)

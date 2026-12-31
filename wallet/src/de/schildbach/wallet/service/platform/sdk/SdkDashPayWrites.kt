@@ -17,7 +17,6 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
@@ -30,22 +29,20 @@ import javax.inject.Singleton
  * no-double-broadcast contract (`docs/kotlin-sdk-migration-plan.md`).
  *
  * Writes are real Platform state transitions, so unlike the read seams the
- * caller may NOT blindly fall back to dashj on failure: re-broadcasting a
- * state transition that in fact landed would create a duplicate document.
- * The three cases partition every possible outcome:
+ * caller may NOT blindly send again on failure: re-broadcasting a state
+ * transition that in fact landed would create a duplicate document. The SDK
+ * is the only writer: no dashj path stands behind any of the three cases,
+ * which partition every possible outcome:
  *
- * - [Broadcast] — the SDK confirmed the state transition. The caller must
- *   NOT run the dashj broadcast; it performs its post-broadcast bookkeeping
- *   (database rows, keychains, listeners) instead.
+ * - [Broadcast] — the SDK confirmed the state transition. The caller
+ *   performs its post-broadcast bookkeeping (database rows, listeners).
  * - [NotBroadcast] — the SDK path DEFINITIVELY did not submit anything
- *   (flag off, preflight failure, or a pre-broadcast validation error).
- *   Sending again is safe, and so is falling back to the dashj path for a
- *   write that still has one.
+ *   (preflight failure, or a pre-broadcast validation error). Sending again
+ *   is safe.
  * - [Ambiguous] — the SDK attempt failed in a way that cannot be proven
  *   pre-broadcast (network error, timeout, internal error, …: the
  *   transition MAY have been submitted). The caller must surface this as an
- *   error — exactly the way the dashj path surfaces its own broadcast
- *   failures — and must NOT retry via dashj in the same call.
+ *   error and must NOT send again in the same call.
  */
 sealed class SdkWriteResult<out T> {
     data class Broadcast<T>(val value: T) : SdkWriteResult<T>()
@@ -321,8 +318,7 @@ internal fun classifyBroadcastFailure(t: Throwable): SdkWriteResult<Nothing> = w
     // `put_to_platform`), strictly BEFORE `transition.broadcast` — the signer
     // error propagates out before the broadcast line is reached, and no
     // post-broadcast step invokes the identity-key signer. Nothing was
-    // submitted → NotBroadcast: safe to send again, and for a write that
-    // still has one, safe to take the dashj fallback.
+    // submitted → NotBroadcast: safe to send again.
     //
     // MO-972 taught us there are TWO gates behind this, and Android reports
     // both with the same `UserNotAuthenticatedException("User not
@@ -580,7 +576,7 @@ internal fun isKeystoreFalseLockedRefusal(t: Throwable): Boolean {
  * Seam over the Kotlin SDK's wallet-bound DashPay write surface
  * ([org.dashfoundation.dashsdk.tokens.Dashpay] +
  * [org.dashfoundation.dashsdk.wallet.PlatformWalletManager]), so the
- * flag/preflight/no-double-broadcast orchestration in [SdkDashPayWrites] is
+ * preflight/no-double-broadcast orchestration in [SdkDashPayWrites] is
  * host-JVM unit-testable — the real calls need `libdash_sdk`.
  */
 interface SdkDashPayWriteSource {
@@ -619,9 +615,11 @@ interface SdkDashPayWriteSource {
      *
      * [avatarBytes] is the RAW avatar image: the SDK computes the document's
      * `avatarHash` (SHA-256) and `avatarFingerprint` (perceptual) from it
-     * Rust-side — it does not accept the app's precomputed pair. Null when the
-     * profile carries no avatar (or the bytes could not be fetched, in which
-     * case the caller must not route an avatar-bearing profile here).
+     * Rust-side — it does not accept the app's precomputed pair. [avatarUrl]
+     * and [avatarBytes] are set together or both null. Both null names no
+     * picture: a create then publishes none, and an update leaves the
+     * published picture (URL and both digests) as it is, like every other
+     * field passed as null.
      */
     suspend fun createOrUpdateProfile(
         walletIdHex: String,
@@ -713,13 +711,9 @@ internal class DashSdkDashPayWriteSource(
  * Phase 3e facade: routes the wallet's DashPay WRITES — send contact
  * request and create/update profile — to the Dash Platform Kotlin SDK.
  *
- * The two writes differ in what stands behind them:
- * - [sendContactRequest] is made through the SDK ONLY. It consults no flag
- *   and has no dashj path: [SdkWriteResult.NotBroadcast] means the request
- *   was not sent, and the call site reports that.
- * - [createOrUpdateProfile] is still behind the runtime flag
- *   [DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES] with a dashj fallback at
- *   its call site.
+ * Both writes are made through the SDK ONLY. Neither consults a flag and
+ * neither has a dashj path: [SdkWriteResult.NotBroadcast] means the write
+ * was not made, and the call site reports that.
  *
  * ## Key-derivation parity (the Phase 3e Task A gate)
  *
@@ -740,21 +734,16 @@ internal class DashSdkDashPayWriteSource(
  *
  * Every write returns an [SdkWriteResult]:
  * - [SdkWriteResult.NotBroadcast] whenever the SDK path was not or could
- *   not have been used — flag off (profile write only), SDK bootstrap
- *   failure, app wallet not bound ([DashSdkService.bindAppWallet] has not
- *   run), our identity not managed by the SDK wallet, unsupported inputs,
- *   or a provably pre-broadcast validation error. Nothing was submitted.
- *   The profile call site then runs its dashj path; the contact-request
- *   call site reports that the request was not sent.
+ *   not have been used — SDK bootstrap failure, app wallet not bound
+ *   ([DashSdkService.bindAppWallet] has not run), our identity not managed
+ *   by the SDK wallet, unsupported inputs, or a provably pre-broadcast
+ *   validation error. Nothing was submitted, and the call site reports
+ *   that the write was not made.
  * - [SdkWriteResult.Broadcast] on confirmed broadcast — the call site
  *   reconciles its local state from Platform.
  * - [SdkWriteResult.Ambiguous] when the failed attempt cannot be proven
  *   pre-broadcast ([classifyBroadcastFailure]) — the call site must throw
  *   and never send again in the same call.
- *
- * For the profile write, flag off leaves the dashj path byte-for-byte
- * intact apart from one local DataStore flag read per write; the flag is
- * re-read every call.
  *
  * ## Preconditions (established by the Phase 3f binder)
  *
@@ -765,13 +754,15 @@ internal class DashSdkDashPayWriteSource(
  *
  * ## Known gaps (deliberate, documented for Phase 3f)
  *
- * - Profile writes carrying `avatarHash`/`avatarFingerprint` are routed
- *   only when the caller also supplies the RAW avatar bytes (the SDK
- *   recomputes both digests Rust-side and takes no precomputed pair); the
- *   `UpdateProfileWorker` → `broadcastUpdatedProfile` chain fetches them
- *   from the same avatar URL the digests were computed over. If the fetch
- *   fails the profile stays on dashj ([SdkWriteResult.NotBroadcast]), which
- *   carries the precomputed digest.
+ * - A profile write that names a picture needs the RAW avatar bytes (the
+ *   SDK recomputes both digests Rust-side and takes no precomputed pair);
+ *   the `UpdateProfileWorker` → `broadcastUpdatedProfile` chain fetches
+ *   them from the avatar URL. When the fetch fails, the call site names no
+ *   picture if the published one is the same (the SDK then leaves it as it
+ *   is) and otherwise does not send the write.
+ * - An update cannot REMOVE a text or the picture: the SDK lays the fields
+ *   that are set over the published document, and a field passed as null
+ *   stays as published.
  * - Contact requests embed a DIP-15 friendship xpub + accountReference
  *   chosen by the SDK. dashj reads both back from the stored request when
  *   the contact sync adds its receiving keychain, but dashj's DIP-15
@@ -813,7 +804,6 @@ internal class DashSdkDashPayWriteSource(
 @Singleton
 class SdkDashPayWrites internal constructor(
     private val source: SdkDashPayWriteSource,
-    private val dashPayConfig: DashPayConfig,
     /**
      * The DashPay ENCRYPTION/DECRYPTION key retrofit for identities
      * registered before the six-key registration change (keyIds 0..3 only).
@@ -825,11 +815,9 @@ class SdkDashPayWrites internal constructor(
     @Inject
     constructor(
         sdkService: DashSdkService,
-        dashPayConfig: DashPayConfig,
         dashPayKeys: SdkDashPayKeyProvisioning
     ) : this(
         source = DashSdkDashPayWriteSource(sdkService),
-        dashPayConfig = dashPayConfig,
         dashPayKeys = dashPayKeys
     )
 
@@ -852,7 +840,6 @@ class SdkDashPayWrites internal constructor(
             ownUserId,
             "sendContactRequest",
             feeStep = IdentityFeeStep.CONTACT_REQUEST,
-            consultFlag = false,
             extraPreflight = { walletId, ownId -> dashPayEncryptionKeyPreflight(walletId, ownId) }
         ) { walletId, ownId ->
             source.sendContactRequest(walletId, ownId, recipient)
@@ -910,16 +897,20 @@ class SdkDashPayWrites internal constructor(
     }
 
     /**
-     * SDK-path replacement for the broadcast step of
-     * `PlatformBroadcastService.broadcastUpdatedProfile` (dashj:
-     * `BlockchainIdentity.registerProfile` / `updateProfile`).
+     * The broadcast step of `PlatformBroadcastService.broadcastUpdatedProfile`,
+     * through the SDK only: no flag is consulted and there is no dashj path
+     * behind [SdkWriteResult.NotBroadcast].
      *
-     * [hasAvatarDigest] must be true when the profile carries an
-     * `avatarHash`/`avatarFingerprint`. The SDK recomputes both Rust-side
-     * from [avatarBytes] (the raw image) rather than taking the app's
-     * precomputed pair, so an avatar-bearing profile can only be routed here
-     * WITH those bytes; without them the write stays on dashj, which carries
-     * the precomputed digest.
+     * A field passed as null is not written: a create leaves it out, and an
+     * update leaves it as published.
+     *
+     * [avatarUrl] and [avatarBytes] (the raw image) go together. The SDK
+     * computes `avatarHash` and `avatarFingerprint` Rust-side from the bytes
+     * and takes no precomputed pair, and the DashPay contract accepts a
+     * picture URL only with both digests. So one without the other is
+     * [SdkWriteResult.NotBroadcast]: a URL alone would publish a picture
+     * with no digests or with the digests of the previous picture, and bytes
+     * alone would publish digests for a URL the write does not name.
      */
     suspend fun createOrUpdateProfile(
         ownUserId: String,
@@ -927,12 +918,15 @@ class SdkDashPayWrites internal constructor(
         publicMessage: String?,
         avatarUrl: String?,
         avatarBytes: ByteArray?,
-        hasAvatarDigest: Boolean,
         doCreate: Boolean
     ): SdkWriteResult<Unit> {
-        if (hasAvatarDigest && avatarBytes == null) {
+        if ((avatarUrl == null) != (avatarBytes == null)) {
             return SdkWriteResult.NotBroadcast(
-                "profile has avatarHash/avatarFingerprint but no raw avatar bytes; SDK path needs them"
+                if (avatarBytes == null) {
+                    "the profile names a picture but carries no image bytes to compute its digests from"
+                } else {
+                    "the profile carries image bytes but names no picture URL"
+                }
             )
         }
         return runWrite(ownUserId, "createOrUpdateProfile", feeStep = IdentityFeeStep.PROFILE) { walletId, ownId ->
@@ -943,11 +937,9 @@ class SdkDashPayWrites internal constructor(
     }
 
     /**
-     * Shared orchestration: flag check (skipped when [consultFlag] is
-     * false, for a write the SDK alone makes) → preflight (wallet bound,
-     * identity managed; every failure here is definitively pre-broadcast) →
-     * the one native broadcast attempt, classified by
-     * [classifyBroadcastFailure].
+     * Shared orchestration: preflight (wallet bound, identity managed;
+     * every failure here is definitively pre-broadcast) → the one native
+     * broadcast attempt, classified by [classifyBroadcastFailure].
      *
      * [extraPreflight] is an optional per-operation gate that runs LAST in the
      * preflight (so it can rely on the bound wallet id and the managed
@@ -963,11 +955,9 @@ class SdkDashPayWrites internal constructor(
         ownUserId: String,
         operation: String,
         feeStep: IdentityFeeStep,
-        consultFlag: Boolean = true,
         extraPreflight: suspend (walletIdHex: String, ownIdentityId: ByteArray) -> String? = { _, _ -> null },
         block: suspend (walletIdHex: String, ownIdentityId: ByteArray) -> Unit
     ): SdkWriteResult<Unit> {
-        if (consultFlag && !isEnabled()) return SdkWriteResult.NotBroadcast("flag off")
         val ownId = identityBytesOrNull(ownUserId)
             ?: return SdkWriteResult.NotBroadcast("malformed own identity id")
 
@@ -1038,13 +1028,6 @@ class SdkDashPayWrites internal constructor(
         Identifier.from(base58).toBuffer()
     } catch (e: Exception) {
         null
-    }
-
-    private suspend fun isEnabled(): Boolean = try {
-        dashPayConfig.get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) == true
-    } catch (e: Exception) {
-        log.warn("failed to read USE_KOTLIN_SDK_DASHPAY_WRITES; keeping dashj path", e)
-        false
     }
 
     companion object {

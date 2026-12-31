@@ -24,6 +24,7 @@ import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.DashSystemService
 import de.schildbach.wallet.service.platform.sdk.CastVoteResult
 import de.schildbach.wallet.service.platform.sdk.PlatformContactRequest
+import de.schildbach.wallet.service.platform.sdk.PlatformProfile
 import de.schildbach.wallet.service.platform.sdk.PublishedVerificationLink
 import de.schildbach.wallet.service.platform.sdk.SdkContactRequestQueries
 import de.schildbach.wallet.service.platform.sdk.SdkDashPayWrites
@@ -49,15 +50,27 @@ import org.dash.wallet.common.services.analytics.AnalyticsTimer
 import org.dashj.platform.dashpay.callback.WalletSignerCallback
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import java.util.Optional
 import javax.inject.Inject
 
 interface PlatformBroadcastService {
     /**
-     * [avatarBytes] is the RAW avatar image, when the caller has it. Only the
-     * Kotlin-SDK profile write uses it (it recomputes the avatarHash +
-     * fingerprint Rust-side); the dashj path keeps using the precomputed
-     * digest carried by [dashPayProfile]. Null keeps an avatar-bearing profile
-     * on dashj.
+     * Creates the DashPay profile of the wallet's identity or updates it, through the Kotlin SDK
+     * only. One attempt. A [dashPayProfile] with a `createdAt` is an update. One without is a
+     * profile the wallet has not seen: Platform is asked whether the identity has one, and it is
+     * created only when Platform says there is none.
+     *
+     * A text that is empty is not written: a new profile leaves it out, and an update leaves it
+     * as published. [avatarBytes] is the image at the profile's `avatarUrl`; the SDK computes
+     * both avatar digests from it. Without it a picture is not written: the update of a profile
+     * that already publishes that picture goes ahead and leaves it as it is, and any other
+     * write is not made.
+     *
+     * Returns the profile once it is on Platform: the stored row, or [dashPayProfile] itself
+     * (not stored) when the written profile could not be read back and the contact sync is left
+     * to store it. Throws [ProfileNotSentException] when nothing was submitted (writing again
+     * is safe), and the SDK's error when the profile may have been submitted.
+     * [encryptionKey] only lets the wallet (re)bind to the SDK in the background.
      */
     suspend fun broadcastUpdatedProfile(
         dashPayProfile: DashPayProfile,
@@ -109,6 +122,13 @@ interface PlatformBroadcastService {
  */
 class ContactRequestNotSentException(val reason: String, cause: Throwable? = null) :
     Exception("contact request not sent: $reason", cause)
+
+/**
+ * A profile that was not written: [reason] says why. Nothing is on Platform, so writing it again
+ * is safe.
+ */
+class ProfileNotSentException(val reason: String, cause: Throwable? = null) :
+    Exception("profile not sent: $reason", cause)
 
 class PlatformDocumentBroadcastService @Inject constructor(
     val dashSystemService: DashSystemService,
@@ -357,100 +377,148 @@ class PlatformDocumentBroadcastService @Inject constructor(
         avatarBytes: ByteArray?
     ): DashPayProfile {
         log.info("broadcast profile")
-        val blockchainIdentity = identityRepository.blockchainIdentity
-            ?: throw IllegalStateException("blockchain identity not available; ensure identity is loaded before calling PlatformBroadcastService.broadcastUpdatedProfile")
+        // An identity that is not loaded, or is loaded without its id yet, has written nothing.
+        val ownUserId = identityRepository.blockchainIdentity?.uniqueIdStringOrNull()
+            ?: throw ProfileNotSentException("the identity is not loaded")
 
-        val displayName = if (dashPayProfile.displayName.isNotEmpty()) dashPayProfile.displayName else null
-        val publicMessage = if (dashPayProfile.publicMessage.isNotEmpty()) dashPayProfile.publicMessage else null
-        val avatarUrl = if (dashPayProfile.avatarUrl.isNotEmpty()) dashPayProfile.avatarUrl else null
+        val displayName = dashPayProfile.displayName.ifEmpty { null }
+        val publicMessage = dashPayProfile.publicMessage.ifEmpty { null }
 
-        // Phase 3f: opportunistic background (re)bind while the decrypt key
-        // is in scope — see sendContactRequest. Fire-and-forget; inert
-        // unless a USE_KOTLIN_SDK_* flag is on.
-        sdkWalletBinder.bindInBackground(WalletUnlock.EncryptionKey(encryptionKey))
+        // Opportunistic background (re)bind while the decrypt key is in scope, see
+        // sendContactRequest. Whatever the Kotlin-SDK flags say: this write has no other client.
+        sdkWalletBinder.bindForSdkOnlyWriteInBackground(WalletUnlock.EncryptionKey(encryptionKey))
 
-        // Phase 3e (docs/kotlin-sdk-migration-plan.md): profile write via
-        // the Kotlin SDK behind USE_KOTLIN_SDK_DASHPAY_WRITES (default off).
-        // NotBroadcast → run the dashj path below unchanged; Broadcast →
-        // fetch the committed document and update the database, do NOT run
-        // dashj; Ambiguous → surface like a dashj broadcast failure, never
-        // retry via dashj in the same call. A profile carrying an avatar
-        // hash/fingerprint needs the RAW avatar bytes — the SDK recomputes both
-        // digests Rust-side and takes no precomputed pair — so the caller
-        // fetches them from the same avatar URL the digests were computed over;
-        // without them such a profile still comes back NotBroadcast and takes
-        // the dashj path, which carries the precomputed digest.
+        // What Platform publishes for this identity. Read once at most, and only when the write
+        // depends on it. Null is unknown, not "no profile".
+        var publishedWasRead = false
+        var publishedProfile: Optional<PlatformProfile>? = null
+        val published: suspend () -> Optional<PlatformProfile>? = {
+            if (!publishedWasRead) {
+                publishedProfile = sdkProfileQueries.profileOfIdentityOrNull(ownUserId)
+                publishedWasRead = true
+            }
+            publishedProfile
+        }
+
+        // A row with no creation time is one the wallet has not seen a profile for. That is not
+        // "none is published": the profile may have been created a moment ago and not read
+        // back, or on another device. Creating it again would be refused, so Platform is asked.
+        val doCreate = dashPayProfile.createdAt == 0L && run {
+            val known = published() ?: throw ProfileNotSentException(
+                "the wallet has not seen a profile for the identity, and the published profile could not be read"
+            )
+            !known.isPresent
+        }
+
+        val picture = pictureToWrite(dashPayProfile.avatarUrl.ifEmpty { null }, avatarBytes, doCreate, published)
+
+        // The Kotlin SDK is the only writer.
+        val timer = AnalyticsTimer(
+            analytics,
+            log,
+            if (doCreate) {
+                AnalyticsConstants.Process.PROCESS_PROFILE_CREATE
+            } else {
+                AnalyticsConstants.Process.PROCESS_PROFILE_UPDATE
+            }
+        )
         val sdkResult = sdkDashPayWrites.createOrUpdateProfile(
-            ownUserId = blockchainIdentity.uniqueIdString,
+            ownUserId = ownUserId,
             displayName = displayName,
             publicMessage = publicMessage,
-            avatarUrl = avatarUrl,
-            avatarBytes = avatarBytes,
-            hasAvatarDigest = dashPayProfile.avatarHash != null || dashPayProfile.avatarFingerprint != null,
-            doCreate = dashPayProfile.createdAt == 0L
+            avatarUrl = picture?.url,
+            avatarBytes = picture?.bytes,
+            doCreate = doCreate
         )
         when (sdkResult) {
-            is SdkWriteResult.Broadcast -> {
-                log.info("profile broadcast via Kotlin SDK; reconciling from platform")
-                // The SDK write waits for platform confirmation, so the new
-                // revision is committed and a plain read returns it. Read through
-                // the Kotlin SDK like every other profile read. An unknown answer and
-                // "no profile" both mean the committed profile could not be read back.
-                val committed = sdkProfileQueries.profileOfIdentityOrNull(blockchainIdentity.uniqueIdString)
-                    ?.orElse(null)
-                    ?: throw IllegalStateException(
-                        "profile was broadcast via the Kotlin SDK but could not be retrieved from " +
-                            "platform; local state will reconcile on the next profile sync"
-                    )
-                val updatedDashPayProfile = committed.toDashPayProfile(dashPayProfile.username)
-                platformRepo.updateDashPayProfile(updatedDashPayProfile)
-                return updatedDashPayProfile
+            is SdkWriteResult.NotBroadcast -> {
+                log.warn("profile not sent: {}", sdkResult.reason)
+                // As for a contact request: one cause is an SDK wallet that does not manage the
+                // identity after its discovery retry gave up, so ask for one more scan.
+                sdkWalletBinder.rearmIdentityDiscovery()
+                // There is no second client to run: the caller learns that nothing was written.
+                throw ProfileNotSentException(sdkResult.reason, sdkResult.cause)
             }
             is SdkWriteResult.Ambiguous -> {
-                log.error(
-                    "SDK profile broadcast outcome ambiguous (may be broadcast); surfacing error " +
-                        "without dashj retry"
-                )
+                log.error("SDK profile broadcast outcome ambiguous (may be broadcast); surfacing the error")
                 throw sdkResult.cause as? Exception ?: RuntimeException(sdkResult.cause)
             }
-            is SdkWriteResult.NotBroadcast -> {
-                // Fall through to the unchanged dashj path.
+            is SdkWriteResult.Broadcast -> {
+                timer.logTiming()
+                log.info("profile broadcast via Kotlin SDK; reading it back")
             }
         }
 
-        // Legacy Profiles.create/replace sign with the identity's HIGH key through
-        // WalletSignerCallback → AuthenticationKeyChain.findKeyFromPubKey, which only knows
-        // ISSUED chain keys — backfill any missing ones (SDK-created identities restored
-        // into dashj have none); no-op for legacy-created identities.
-        platformRepo.ensureIdentityChainKeys(blockchainIdentity.identity, encryptionKey)
-
-        //Create Contact Request
-        val timer: AnalyticsTimer
-        val createdProfile = if (dashPayProfile.createdAt == 0L) {
-            timer = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_PROFILE_CREATE)
-            blockchainIdentity.registerProfile(displayName,
-                publicMessage,
-                avatarUrl,
-                dashPayProfile.avatarHash,
-                dashPayProfile.avatarFingerprint,
-                encryptionKey)
-        } else {
-            timer = AnalyticsTimer(analytics, log, AnalyticsConstants.Process.PROCESS_PROFILE_UPDATE)
-            blockchainIdentity.updateProfile(displayName,
-                publicMessage,
-                avatarUrl,
-                dashPayProfile.avatarHash,
-                dashPayProfile.avatarFingerprint,
-                encryptionKey)
+        // The SDK confirmed the broadcast, so the profile is on Platform and NOTHING below may
+        // fail or stall the operation: a caller told of a failure here would write again a
+        // profile that is written. The read-back is capped and contained, and a profile it
+        // could not store is left to the contact sync, which reads the own profile too.
+        var stored: DashPayProfile? = null
+        try {
+            withTimeoutOrNull(SDK_SEND_RECONCILE_CAP_MS) {
+                // An unknown answer and "no profile" both mean the committed profile could not
+                // be read back.
+                val committed = sdkProfileQueries.profileOfIdentityOrNull(ownUserId)?.orElse(null)
+                    ?: return@withTimeoutOrNull
+                val row = committed.toDashPayProfile(dashPayProfile.username)
+                platformRepo.updateDashPayProfile(row)
+                stored = row
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("the profile was written, but storing it failed; the contact sync will store it", e)
         }
-        timer.logTiming()
-        log.info("profile broadcast")
+        stored?.let { return it }
 
-        // TODO: Verify that the Contact Request was seen on the network?
+        log.warn("the profile was written but could not be read back; the contact sync will store it")
+        try {
+            platformSyncService.requestContactUpdate()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("requesting a contact sync after the profile write failed", e)
+        }
+        // Provisional: the profile as it was asked for. It is not stored here; the caller's
+        // success payload needs only the owner.
+        return dashPayProfile
+    }
 
-        log.info("updated profile: $createdProfile")
-        val updatedDashPayProfile = DashPayProfile.fromDocument(createdProfile, dashPayProfile.username)
-        platformRepo.updateDashPayProfile(updatedDashPayProfile) //update the database since the cr was accepted
-        return updatedDashPayProfile
+    /** The picture a profile write names: its URL, and the image the SDK computes both digests from. */
+    private class ProfilePicture(val url: String, val bytes: ByteArray)
+
+    /**
+     * The picture the write of a profile names, or null for none: the SDK then publishes no
+     * picture with a new profile and leaves the published one as it is in an update.
+     *
+     * A picture goes out only with its image ([avatarBytes]): the SDK computes both digests from
+     * it, and Platform accepts no picture URL without them. When [avatarUrl] is set and the
+     * image could not be fetched, the write still goes ahead, naming no picture, if it updates
+     * a profile whose published picture is the same URL: nothing about the picture is being
+     * changed then. In every other such case, a new profile, a different or no published
+     * picture, or a published profile that could not be read, nothing is written and
+     * [ProfileNotSentException] is thrown. [published] is what Platform publishes for the
+     * identity, null when that is unknown.
+     */
+    private suspend fun pictureToWrite(
+        avatarUrl: String?,
+        avatarBytes: ByteArray?,
+        doCreate: Boolean,
+        published: suspend () -> Optional<PlatformProfile>?
+    ): ProfilePicture? {
+        if (avatarUrl == null) return null
+        if (avatarBytes != null) return ProfilePicture(avatarUrl, avatarBytes)
+        if (doCreate) throw ProfileNotSentException("the picture could not be downloaded")
+
+        // Null is unknown, not "no profile": the published picture is not known to be this one.
+        val publishedProfile = published()
+            ?: throw ProfileNotSentException(
+                "the picture could not be downloaded, and the published profile could not be read"
+            )
+        if (publishedProfile.orElse(null)?.avatarUrl != avatarUrl) {
+            throw ProfileNotSentException("the picture could not be downloaded")
+        }
+        log.info("the picture could not be downloaded; it is the published one, so the update leaves it as it is")
+        return null
     }
 }

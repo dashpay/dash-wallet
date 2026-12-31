@@ -35,8 +35,11 @@ import de.schildbach.wallet.ui.dashpay.utils.GoogleDriveService
 import de.schildbach.wallet.ui.dashpay.utils.preferDisplayLabel
 import de.schildbach.wallet.security.SecurityGuard
 import de.schildbach.wallet.service.platform.PlatformBroadcastService
+import de.schildbach.wallet.service.platform.ProfileNotSentException
 import de.schildbach.wallet.service.work.BaseWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.bitcoinj.crypto.KeyCrypterException
 import org.bouncycastle.crypto.params.KeyParameter
@@ -49,7 +52,6 @@ import java.security.GeneralSecurityException
 import java.util.*
 import androidx.core.net.toUri
 import de.schildbach.wallet.service.platform.IdentityRepository
-import java.math.BigInteger
 
 @HiltWorker
 class UpdateProfileWorker @AssistedInject constructor(
@@ -75,6 +77,45 @@ class UpdateProfileWorker @AssistedInject constructor(
         const val KEY_CREATED_AT = "UpdateProfileRequestWorker.CREATED_AT"
         const val KEY_LOCAL_AVATAR_URL_TO_UPLOAD = "UpdateProfileRequestWorker.AVATAR_URL_TO_UPLOAD"
         const val KEY_UPLOAD_SERVICE = "UpdateProfileRequestWorker.UPLOAD_SERVICE"
+
+        /** How often a profile that was not sent is written again within one run of the work. */
+        const val MAX_NOT_SENT_RETRIES = 5
+
+        /** The pause before a profile that was not sent is written again. */
+        const val NOT_SENT_RETRY_DELAY_MS = 10_000L
+
+        /**
+         * Runs [attempt], and again after [delayMs] each time it reports that the profile was
+         * not sent ([ProfileNotSentException]), [maxRetries] times at most; the last such
+         * failure is thrown.
+         *
+         * Nothing was submitted by an attempt that ends that way, so writing again is safe, and
+         * its usual causes pass on their own: the SDK wallet's bind and identity scan are
+         * started by the attempt that was refused, and a picture that could not be downloaded
+         * is fetched again. Nothing else would make the write again: the retry on the More
+         * screen has no profile to send. Any other failure may have submitted the profile and
+         * is thrown at once.
+         *
+         * The attempts stay inside one run of the work, so a picture the run uploaded is not
+         * uploaded again, as it would be if the work itself were retried.
+         */
+        internal suspend fun <T> retryingWhileNotSent(
+            maxRetries: Int = MAX_NOT_SENT_RETRIES,
+            delayMs: Long = NOT_SENT_RETRY_DELAY_MS,
+            attempt: suspend () -> T
+        ): T {
+            var retries = 0
+            while (true) {
+                try {
+                    return attempt()
+                } catch (e: ProfileNotSentException) {
+                    if (retries >= maxRetries) throw e
+                    retries++
+                    log.info("profile not sent ({}); writing it again, retry {} of {}", e.reason, retries, maxRetries)
+                    delay(delayMs)
+                }
+            }
+        }
     }
 
     override suspend fun doWorkWithBaseProgress(): Result {
@@ -109,12 +150,12 @@ class UpdateProfileWorker @AssistedInject constructor(
         // Perform the image upload here
         val avatarUrlToUpload = inputData.getString(KEY_LOCAL_AVATAR_URL_TO_UPLOAD)?:""
         val uploadService = inputData.getString(KEY_UPLOAD_SERVICE)?:""
-        // The RAW avatar image — the Kotlin-SDK profile write recomputes the
+        // The RAW avatar image — the Kotlin-SDK profile write computes the
         // avatarHash + perceptual fingerprint Rust-side from these bytes
-        // instead of taking the precomputed pair below, so without them an
-        // avatar-bearing profile falls back to dashj. When we just uploaded the
-        // picture to Drive the local file IS those bytes (no round trip needed);
-        // otherwise they are fetched from the avatar URL further down.
+        // and takes no precomputed pair, so without them a
+        // picture is not written (see broadcastUpdatedProfile). When we just
+        // uploaded the picture to Drive the local file IS those bytes (no round
+        // trip needed); otherwise they are fetched from the avatar URL further down.
         var avatarBytes: ByteArray? = null
         if (avatarUrlToUpload.isNotEmpty()) {
             val avatarFile = File(avatarUrlToUpload)
@@ -132,50 +173,8 @@ class UpdateProfileWorker @AssistedInject constructor(
             }
         }
 
-        // Recalculate avatarHash if missing but avatarUrl exists
-        val (finalAvatarHash, finalFingerprint) = if (avatarHash == null && avatarUrl.isNotEmpty()) {
-            try {
-                val uri = avatarUrl.toUri()
-                var computedHash: ByteArray? = null
-                var computedFingerprint: BigInteger? = null
-                val countDownLatch = java.util.concurrent.CountDownLatch(1)
-                
-                org.dash.wallet.common.ui.avatar.ProfilePictureHelper.avatarHashAndFingerprint(
-                    applicationContext, uri, null,
-                    object : org.dash.wallet.common.ui.avatar.ProfilePictureHelper.OnResourceReadyListener {
-                        override fun onResourceReady(avatarHash: org.dash.wallet.common.data.TxId?, avatarFingerprint: BigInteger?) {
-                            computedHash = avatarHash?.bytes
-                            computedFingerprint = avatarFingerprint
-                            countDownLatch.countDown()
-                        }
-                    }
-                )
-                
-                // Wait for hash computation (with timeout)
-                if (countDownLatch.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
-                    Pair(computedHash, computedFingerprint?.toByteArray())
-                } else {
-                    log.warn("Timeout waiting for avatar hash computation")
-                    Pair(null, null)
-                }
-            } catch (ex: Exception) {
-                log.error("Failed to compute avatar hash", ex)
-                Pair(null, null)
-            }
-        } else {
-            Pair(avatarHash, avatarFingerprint)
-        }
-
-        // Nothing was uploaded from a local file, so pull the raw image from the
-        // avatar URL itself — the SAME file the hash above is computed over, so
-        // the SDK's Rust-side digests match the ones the dashj path would carry.
-        // Best-effort: a failure just leaves avatarBytes null and the profile
-        // takes the dashj path.
-        if (avatarBytes == null && avatarUrl.isNotEmpty()) {
-            avatarBytes = withContext(Dispatchers.IO) {
-                ProfilePictureHelper.avatarBytesBlocking(applicationContext, avatarUrl.toUri())
-            }
-        }
+        // The digests the edit screen computed travel with the row only, and none is computed
+        // here: the Kotlin SDK computes the published pair itself, from the image (avatarBytes).
 
         // getUniqueUsername() is the first key of the wrapper's usernameStatuses
         // map, which recoverUsernames() keys on the DPNS NORMALIZED label —
@@ -195,17 +194,31 @@ class UpdateProfileWorker @AssistedInject constructor(
                 displayName,
                 publicMessage,
                 avatarUrl,
-                finalAvatarHash,
-                finalFingerprint,
+                avatarHash,
+                avatarFingerprint,
                 createdAt
         )
 
         return try {
-            val profileRequestResult =
+            val profileRequestResult = retryingWhileNotSent {
+                // Nothing was uploaded from a local file, so pull the raw image from the
+                // avatar URL itself, the file the SDK's Rust-side digests are computed
+                // over. A failure leaves avatarBytes null: broadcastUpdatedProfile then
+                // writes the profile only if it is an update that keeps the published
+                // picture, and reports it as not sent otherwise. Every attempt that still
+                // has no image fetches it again.
+                if (avatarBytes == null && avatarUrl.isNotEmpty()) {
+                    avatarBytes = withContext(Dispatchers.IO) {
+                        ProfilePictureHelper.avatarBytesBlocking(applicationContext, avatarUrl.toUri())
+                    }
+                }
                 platformBroadcastService.broadcastUpdatedProfile(dashPayProfile, encryptionKey, avatarBytes)
+            }
             Result.success(workDataOf(
                     KEY_USER_ID to profileRequestResult.userId
             ))
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             analytics.logError(ex, "Failed to create/update profile: broadcast state transition")
             formatExceptionMessage("create/update profile", ex)

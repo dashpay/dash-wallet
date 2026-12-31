@@ -340,8 +340,21 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   (`SDK_VERIFY_LINK_READ_TIMEOUT_MS`). On unknown the voting list keeps the link it has stored, the reconciler
   waits, and identity recovery throws (`verificationUrlOrThrow`).
 - **Writes:** `SdkDashPayWrites` (contact requests, profiles), called from `PlatformDocumentBroadcastService`
-  (`service/platform/PlatformBroadcastService.kt`). The profile write is behind `USE_KOTLIN_SDK_DASHPAY_WRITES`
-  with a dashj fallback. Sending a contact request has **no legacy route and no flag**: `NotBroadcast` throws
+  (`service/platform/PlatformBroadcastService.kt`). Both have **no legacy route and no flag**
+  (`USE_KOTLIN_SDK_DASHPAY_WRITES` now only counts towards the binder's eligibility). The profile write:
+  `NotBroadcast` throws `ProfileNotSentException` (nothing was submitted), which `UpdateProfileWorker` writes again
+  up to 5 times, 10 s apart, inside one run (`retryingWhileNotSent`; the More screen's retry has no profile to
+  send, and retrying the work would upload a picture again). `Ambiguous` throws the SDK's error and is never
+  retried. After a confirmed write nothing may fail it: the profile is read back under the 30 s cap, and one that
+  could not be read is left to the contact sync. A row with no `createdAt` is "not seen", not "none published":
+  Platform is asked, and the profile is created only when it says there is none (unknown is not sent).
+  A text or picture passed as null is **kept as published** by an update (the SDK lays the set fields over the
+  published document), so an update cannot remove one. A picture goes out only with its image bytes, which the SDK
+  computes both digests from: without them the update of a profile that already publishes the same picture URL names
+  no picture, and any other write is not sent (`pictureToWrite`). The image is the download of the picture URL
+  without the crop parameter, read into memory only when it is 1 byte to 10 MB and handed on only when it begins as
+  a PNG, JPEG or GIF file, the three formats the SDK decodes (`ProfilePictureHelper.imageBytesOrNull`); anything
+  else is no image, so a WebP picture cannot be published. The worker computes no digests of its own. Sending a contact request: `NotBroadcast` throws
   `ContactRequestNotSentException` (nothing was submitted, sending again is safe), which
   `SendContactRequestWorker` retries up to 5 times, 10 s linear backoff (`retriesFailedSend`: the bind or the
   DashPay key provisioning the failed attempt started usually finishes meanwhile). `Ambiguous` throws the SDK's

@@ -17,10 +17,6 @@
 
 package de.schildbach.wallet.service.platform.sdk
 
-import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
-import io.mockk.coEvery
-import io.mockk.coVerify
-import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.dashfoundation.dashsdk.errors.DashSdkError
 import org.dashj.platform.dpp.identifier.Identifier
@@ -34,7 +30,7 @@ import org.junit.Test
 
 /**
  * Host-JVM tests for the Phase 3e DashPay write facade: the
- * flag/preflight orchestration and — most importantly — the
+ * preflight orchestration and — most importantly — the
  * no-double-broadcast decision table. No native calls; the SDK write
  * surface is faked via [SdkDashPayWriteSource].
  *
@@ -114,23 +110,13 @@ class SdkDashPayWritesTest {
         }
     }
 
-    private fun config(enabled: Boolean?): DashPayConfig = mockk {
-        if (enabled == null) {
-            coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) } throws
-                IllegalStateException("datastore unavailable")
-        } else {
-            coEvery { get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) } returns enabled
-        }
-    }
-
     /** A source in the fully-ready state: wallet bound, identity managed. */
     private fun readySource() = FakeSource(
         boundWalletId = { walletId },
         identityManaged = { _, _ -> true }
     )
 
-    private fun writes(source: FakeSource, enabled: Boolean? = true) =
-        SdkDashPayWrites(source, config(enabled))
+    private fun writes(source: FakeSource) = SdkDashPayWrites(source)
 
     // ── classifyBroadcastFailure: the decision table itself ──────────────
 
@@ -797,46 +783,6 @@ class SdkDashPayWritesTest {
     // ── Preflight: everything before the broadcast is NotBroadcast ───────
 
     @Test
-    fun profileWrite_flagOff_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
-        val source = readySource()
-        val writes = writes(source, enabled = false)
-
-        assertTrue(
-            writes.createOrUpdateProfile(ownUserId, "d", null, null, null, false, true)
-                is SdkWriteResult.NotBroadcast
-        )
-        assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
-    }
-
-    @Test
-    fun profileWrite_flagReadFailure_isNotBroadcast_andNeverTouchesSdk() = runBlocking {
-        val source = readySource()
-        val writes = writes(source, enabled = null)
-
-        assertTrue(
-            writes.createOrUpdateProfile(ownUserId, "d", null, null, null, false, true)
-                is SdkWriteResult.NotBroadcast
-        )
-        assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
-    }
-
-    @Test
-    fun contactRequest_consultsNoFlag_itIsSentWithTheFlagOffOrUnreadable() = runBlocking {
-        // The SDK is the only writer of a contact request: a flag that is off, or cannot be
-        // read, must not turn the send into "not sent" when nothing else would send it.
-        for (flag in listOf(false, null)) {
-            val source = readySource()
-            val config = config(flag)
-
-            val result = SdkDashPayWrites(source, config).sendContactRequest(ownUserId, toUserId)
-
-            assertTrue("flag=$flag", result is SdkWriteResult.Broadcast)
-            assertEquals("flag=$flag", 1, source.broadcastCalls)
-            coVerify(exactly = 0) { config.get(DashPayConfig.USE_KOTLIN_SDK_DASHPAY_WRITES) }
-        }
-    }
-
-    @Test
     fun malformedIdentityIds_areNotBroadcast_withoutSdkCalls() = runBlocking {
         val source = readySource()
         val writes = writes(source)
@@ -844,7 +790,7 @@ class SdkDashPayWritesTest {
         assertTrue(writes.sendContactRequest("not-base58!!", toUserId) is SdkWriteResult.NotBroadcast)
         assertTrue(writes.sendContactRequest(ownUserId, "not-base58!!") is SdkWriteResult.NotBroadcast)
         assertTrue(
-            writes.createOrUpdateProfile("not-base58!!", null, null, null, null, false, true)
+            writes.createOrUpdateProfile("not-base58!!", null, null, null, null, true)
                 is SdkWriteResult.NotBroadcast
         )
         assertEquals(0, source.broadcastCalls)
@@ -894,15 +840,51 @@ class SdkDashPayWritesTest {
     }
 
     @Test
-    fun avatarDigestProfile_isNotBroadcast_withoutAnySdkCall() = runBlocking {
+    fun aPictureUrlWithoutItsImage_isNotBroadcast_withoutAnySdkCall() = runBlocking {
+        // The SDK computes both digests from the image. A URL alone would publish a picture
+        // with no digests (a new profile) or with the digests of the previous picture.
+        for (doCreate in listOf(true, false)) {
+            val source = readySource()
+            val result = writes(source).createOrUpdateProfile(
+                ownUserId, "name", "msg", "https://a/b.png",
+                avatarBytes = null, doCreate = doCreate
+            )
+
+            assertTrue("doCreate=$doCreate", result is SdkWriteResult.NotBroadcast)
+            assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
+        }
+    }
+
+    @Test
+    fun anImageWithoutAPictureUrl_isNotBroadcast_withoutAnySdkCall() = runBlocking {
+        // Digests for a URL the write does not name.
         val source = readySource()
         val result = writes(source).createOrUpdateProfile(
-            ownUserId, "name", "msg", "https://a/b.png",
-            avatarBytes = null, hasAvatarDigest = true, doCreate = false
+            ownUserId, "name", "msg", avatarUrl = null,
+            avatarBytes = byteArrayOf(1, 2, 3), doCreate = false
         )
 
         assertTrue(result is SdkWriteResult.NotBroadcast)
         assertEquals(0, source.boundCalls + source.managedCalls + source.broadcastCalls)
+    }
+
+    @Test
+    fun aProfileThatNamesNoPicture_isWritten_withNoPictureFields() = runBlocking {
+        // An update then leaves the published picture as it is.
+        val source = readySource()
+        val result = writes(source).createOrUpdateProfile(
+            ownUserId, "Alice", "hello", avatarUrl = null,
+            avatarBytes = null, doCreate = false
+        )
+
+        assertTrue(result is SdkWriteResult.Broadcast)
+        assertEquals(1, source.broadcastCalls)
+        val (_, displayName, publicMessage, avatarUrl, doCreate) = source.lastProfileArgs!!
+        assertEquals("Alice", displayName)
+        assertEquals("hello", publicMessage)
+        assertNull(avatarUrl)
+        assertNull(source.lastAvatarBytes)
+        assertEquals(false, doCreate)
     }
 
     // ── Broadcast attempt outcomes ────────────────────────────────────────
@@ -922,13 +904,15 @@ class SdkDashPayWritesTest {
     @Test
     fun createOrUpdateProfile_success_isBroadcast_withMappedArgs() = runBlocking {
         val source = readySource()
+        val image = byteArrayOf(9, 8, 7)
         val result = writes(source).createOrUpdateProfile(
             ownUserId, "Alice", null, "https://a/b.png",
-            avatarBytes = null, hasAvatarDigest = false, doCreate = true
+            avatarBytes = image, doCreate = true
         )
 
         assertTrue(result is SdkWriteResult.Broadcast)
         assertEquals(1, source.broadcastCalls)
+        assertSame(image, source.lastAvatarBytes)
         val (identityId, displayName, publicMessage, avatarUrl, doCreate) = source.lastProfileArgs!!
         assertArrayEquals(Identifier.from(ownUserId).toBuffer(), identityId as ByteArray)
         assertEquals("Alice", displayName)
@@ -972,7 +956,7 @@ class SdkDashPayWritesTest {
 
         val result = writes(source).createOrUpdateProfile(
             ownUserId, "Alice", null, null,
-            avatarBytes = null, hasAvatarDigest = false, doCreate = false
+            avatarBytes = null, doCreate = false
         )
 
         assertTrue(result is SdkWriteResult.Ambiguous)
@@ -1070,7 +1054,7 @@ class SdkDashPayWritesTest {
         }
         val result = writes(source).createOrUpdateProfile(
             ownUserId, "Alice", null, null,
-            avatarBytes = null, hasAvatarDigest = false, doCreate = false
+            avatarBytes = null, doCreate = false
         )
 
         assertTrue(result is SdkWriteResult.Ambiguous)
