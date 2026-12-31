@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -76,6 +77,9 @@ public class CrashReporter {
     private static final String BACKGROUND_TRACES_FILENAME = "background.trace";
     private static final String CRASH_TRACE_FILENAME = "crash.trace";
 
+    /** As long as the log files are kept. */
+    static final long TRACE_RETENTION_MS = TimeUnit.DAYS.toMillis(LogFiles.MAX_HISTORY_DAYS);
+
     private static File backgroundTracesFile;
     private static File crashTraceFile;
 
@@ -96,24 +100,32 @@ public class CrashReporter {
     }
 
     /**
-     * Sets the saved background traces aside, so that new ones go to a new file, and returns every file set
-     * aside and not deleted yet, oldest first. Delete each one once its report is handed over: until then it is the
-     * only copy, and the next report returns it again.
+     * The saved background traces, oldest first, for a report made at {@code now}. The app cannot tell
+     * whether a report was really sent, so each report gets them again until {@link #TRACE_RETENTION_MS}
+     * after the first one, as it does the log files. The current file is set aside, so that new traces go
+     * to a new file and an old one can expire.
      */
-    public static List<File> takeSavedBackgroundTraces() {
+    public static List<File> savedBackgroundTraces(final long now) {
         final File dir = backgroundTracesFile.getParentFile();
         final String prefix = BACKGROUND_TRACES_FILENAME + ".";
+        final File[] earlier = dir.listFiles((parent, name) -> name.startsWith(prefix));
+        if (earlier != null)
+            for (final File trace : earlier)
+                if (now - trace.lastModified() > TRACE_RETENTION_MS)
+                    trace.delete();
         synchronized (backgroundTracesFile) {
-            if (backgroundTracesFile.exists()
-                    && !backgroundTracesFile.renameTo(new File(dir, prefix + UUID.randomUUID())))
-                log.warn("could not set the saved background traces aside");
+            if (backgroundTracesFile.exists()) {
+                final File aside = new File(dir, prefix + now + "." + UUID.randomUUID());
+                // Its age counts from this report.
+                if (!backgroundTracesFile.renameTo(aside) || !aside.setLastModified(now))
+                    log.warn("could not set the saved background traces aside");
+            }
         }
-        final File[] taken = dir.listFiles((parent, name) -> name.startsWith(prefix));
-        if (taken == null)
+        final File[] traces = dir.listFiles((parent, name) -> name.startsWith(prefix));
+        if (traces == null)
             return Collections.emptyList();
-        final List<File> traces = new ArrayList<>(Arrays.asList(taken));
-        Collections.sort(traces, Comparator.comparingLong(File::lastModified));
-        return traces;
+        Arrays.sort(traces);
+        return Arrays.asList(traces);
     }
 
     public static boolean hasSavedCrashTrace() {

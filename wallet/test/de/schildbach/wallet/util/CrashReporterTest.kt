@@ -47,26 +47,27 @@ class CrashReporterTest {
     }
 
     @Test
-    fun savedBackgroundTraces_stayUntilTheReportDeletesThem() {
+    fun savedBackgroundTraces_goIntoEveryReport_untilTheyExpire() {
         val handler = Thread.getDefaultUncaughtExceptionHandler()
         try {
             CrashReporter.init(temp.root)
         } finally {
             Thread.setDefaultUncaughtExceptionHandler(handler)
         }
-        assertTrue(CrashReporter.takeSavedBackgroundTraces().isEmpty())
+        fun tracesAt(now: Long) = CrashReporter.savedBackgroundTraces(now).map { it.readText() }
+        assertTrue(tracesAt(baseTime).isEmpty())
         val saved = File(temp.root, "background.trace")
         saved.writeText("first")
-        assertTrue(saved.setLastModified(baseTime))
+        // Saved long before any report: its age counts from the first one.
+        assertTrue(saved.setLastModified(baseTime - 2 * CrashReporter.TRACE_RETENTION_MS))
 
-        // A report takes it and fails; another trace is saved before the next report.
-        assertEquals(listOf("first"), CrashReporter.takeSavedBackgroundTraces().map { it.readText() })
+        assertEquals(listOf("first"), tracesAt(baseTime))
         saved.writeText("second")
+        val later = baseTime + 60_000
+        assertEquals("a report that was not sent loses nothing", listOf("first", "second"), tracesAt(later))
 
-        val traces = CrashReporter.takeSavedBackgroundTraces()
-        assertEquals(listOf("first", "second"), traces.map { it.readText() })
-        traces.forEach { assertTrue(it.delete()) }
-        assertTrue(CrashReporter.takeSavedBackgroundTraces().isEmpty())
+        assertEquals(listOf("second"), tracesAt(baseTime + CrashReporter.TRACE_RETENTION_MS + 30_000))
+        assertTrue(tracesAt(later + CrashReporter.TRACE_RETENTION_MS + 1_000).isEmpty())
     }
 
     @Test
