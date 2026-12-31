@@ -298,6 +298,7 @@ class CredentialRedactorTest {
             listOf("1.2345", "7", "-1.5E-8").forEach { number ->
                 val redactor = CredentialRedactor.LineRedactor()
                 redactor.redact("$prefix\"amount\":\n")
+                assertEquals("$prefix\n", redactor.redact("$prefix\n"))
 
                 val out = redactor.redact("$prefix  $number, \"pin\": \"9876\", \"currency\": \"DASH\"\n")
 

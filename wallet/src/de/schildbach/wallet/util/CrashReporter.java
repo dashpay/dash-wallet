@@ -97,7 +97,7 @@ public class CrashReporter {
 
     /**
      * Sets the saved background traces aside, so that new ones go to a new file, and returns every file set
-     * aside and not deleted yet, oldest first. Delete each one once a report has it: until then it is the
+     * aside and not deleted yet, oldest first. Delete each one once its report is handed over: until then it is the
      * only copy, and the next report returns it again.
      */
     public static List<File> takeSavedBackgroundTraces() {

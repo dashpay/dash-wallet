@@ -568,6 +568,21 @@ class ContactSupportViewModelTest {
     }
 
     @Test
+    fun aReportsCleanup_deletesIt_evenIfAFileWasWrittenLate() {
+        val root = File(tmp.root, "report")
+        val report = newReportDir(root)
+        val other = newReportDir(root)
+        File(report, "wallet.log").writeText("written long after the directory was made")
+
+        ReportCleanupWorker.deleteReport(root, null)
+        assertTrue(report.exists())
+        ReportCleanupWorker.deleteReport(root, report.name)
+
+        assertFalse(report.exists())
+        assertTrue(other.exists())
+    }
+
+    @Test
     fun reportLogFiles_takesBothDirectories_newestFirst_withDistinctNames() {
         val live = tmp.newFolder("live")
         val legacy = tmp.newFolder("legacy")

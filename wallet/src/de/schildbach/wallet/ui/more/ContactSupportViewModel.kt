@@ -416,6 +416,10 @@ class ContactSupportViewModel @Inject constructor(
     var contextualData: String? = null
     var stackTrace: String? = null
     var isCrash: Boolean = false
+
+    /** The saved background traces the last report has a copy of. See [onReportHandedOff]. */
+    @Volatile
+    private var attachedTraces: List<File> = emptyList()
     private val _status = MutableStateFlow(ReportGenerationStatus.NotStarted)
     val status = _status.asStateFlow()
 
@@ -458,6 +462,15 @@ class ContactSupportViewModel @Inject constructor(
     @VisibleForTesting
     internal suspend fun snapshotWallet() = withContext(Dispatchers.Main.immediate) {
         refreshWallet()
+    }
+
+    /**
+     * Call once the report has gone to the chooser. The saved traces are the only copies, so a
+     * report that fails, or is never handed over, leaves them for the next one.
+     */
+    fun onReportHandedOff() {
+        attachedTraces.forEach { it.delete() }
+        attachedTraces = emptyList()
     }
 
     suspend fun createReport(
@@ -529,6 +542,7 @@ class ContactSupportViewModel @Inject constructor(
         log.info("createReport({})", collectWalletDump)
         val text = StringBuilder()
         val attachments = ArrayList<Uri>()
+        attachedTraces = emptyList()
         val watch = Stopwatch.createStarted()
 
         // Every section runs under reportSection: a failure costs that section,
@@ -738,8 +752,7 @@ class ContactSupportViewModel @Inject constructor(
                 attachments.add(
                     FileProvider.getUriForFile(application, application.packageName + ".file_attachment", redacted)
                 )
-                // The only copy until here: a failure above leaves it for the next report.
-                trace.delete()
+                attachedTraces = attachedTraces + trace
             }
         }
         // only for development

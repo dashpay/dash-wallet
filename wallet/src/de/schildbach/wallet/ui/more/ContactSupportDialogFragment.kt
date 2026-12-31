@@ -185,7 +185,9 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
                     )
                 },
                 deliver = { (reportText, attachments) ->
-                    startSend(viewModel.subject(), reportText, attachments)
+                    if (startSend(viewModel.subject(), reportText, attachments)) {
+                        viewModel.onReportHandedOff()
+                    }
                     binding.reportGenerationProgressContainer.isVisible = false
                     dismiss()
                 }
@@ -214,7 +216,8 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         super.dismiss()
     }
 
-    private fun startSend(subject: CharSequence?, text: CharSequence, attachments: ArrayList<Uri>) {
+    /** Opens the chooser; false if it could not be opened. */
+    private fun startSend(subject: CharSequence?, text: CharSequence, attachments: ArrayList<Uri>): Boolean {
         val intent: Intent
         if (attachments.isEmpty()) {
             intent = Intent(Intent.ACTION_SEND)
@@ -232,7 +235,7 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
         if (subject != null) intent.putExtra(Intent.EXTRA_SUBJECT, subject)
         intent.putExtra(Intent.EXTRA_TEXT, text)
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        try {
+        return try {
             requireContext().startActivity(
                 Intent.createChooser(
                     intent,
@@ -240,11 +243,13 @@ class ContactSupportDialogFragment : OffsetDialogFragment(R.layout.dialog_contac
                 )
             )
             log.info("invoked chooser for sending issue report")
+            true
         } catch (x: Exception) {
             Toast.makeText(context, R.string.report_issue_dialog_mail_intent_failed, Toast.LENGTH_LONG).show()
             // The class only: the report text is in this intent, and its
             // message can carry it (wallet.log is attached to the next report).
             log.error("report issue failed: {}", x.javaClass.simpleName)
+            false
         }
     }
 }

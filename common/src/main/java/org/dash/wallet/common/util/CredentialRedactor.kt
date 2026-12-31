@@ -306,7 +306,12 @@ object CredentialRedactor {
     private val entryStart = Regex("^(?:.{0,40}?\\d{2}:\\d{2}:\\d{2}|=== )")
 
     /** What `logcat -v time` puts before every line of an entry: date, time, tag and process id. */
-    private val logcatPrefix = Regex("^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} \\w/[^\\r\\n]*?\\(\\s*\\d+\\): ")
+    private const val LOGCAT_PREFIX = "^\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3} \\w/[^\\r\\n]*?\\(\\s*\\d+\\): "
+    private val logcatPrefix = Regex(LOGCAT_PREFIX)
+
+    /** A line with nothing after the prefix that logcat or the log file puts before a message. */
+    private val blankMessage =
+        Regex("(?:$LOGCAT_PREFIX(?:\\[[^\\]\\r\\n]*\\] )?|^\\d\\d:\\d\\d:\\d\\d \\[[^\\]\\r\\n]*\\] \\S+ - |^)\\s*$")
     private val stackFrame = Regex("^\\s*(?:at [\\w.$/<>]+\\(|\\.{3} \\d+ (?:more|common))")
     private val exceptionLine =
         Regex("^(\\s*(?:(?:Caused by|Wrapped by|Suppressed): )?(?:[\\w$]+\\.)+[\\w$]*(?:Exception|Error)):[^\\r\\n]+")
@@ -345,11 +350,12 @@ object CredentialRedactor {
                 inRawInputEntry = true
                 inRawInput = true
             }
-            if (valueExpected && text.isNotBlank()) {
+            val isBlank = blankMessage.containsMatchIn(text)
+            if (valueExpected && !isBlank) {
                 text = maskSplitValue(text)
             }
             text = CredentialRedactor.redact(text)
-            if (text.isNotBlank()) {
+            if (!isBlank) {
                 valueExpected = danglingJsonKey.containsMatchIn(text)
             }
             return text

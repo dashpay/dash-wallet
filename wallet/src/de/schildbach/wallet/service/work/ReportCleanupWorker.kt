@@ -23,6 +23,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import de.schildbach.wallet.ui.more.REPORT_RETENTION_MS
 import de.schildbach.wallet.ui.more.pruneReportDirs
 import de.schildbach.wallet.util.LogFiles
@@ -43,6 +44,7 @@ class ReportCleanupWorker(context: Context, parameters: WorkerParameters) : Work
     companion object {
         private val log = LoggerFactory.getLogger(ReportCleanupWorker::class.java)
         private const val WORK_NAME = "ReportCleanupWorker."
+        private const val REPORT = "report"
 
         /** Past the retention, so the report has expired when its run comes. */
         private const val MARGIN_MS = 10L * 60 * 1000
@@ -60,12 +62,21 @@ class ReportCleanupWorker(context: Context, parameters: WorkerParameters) : Work
             try {
                 val work = OneTimeWorkRequestBuilder<ReportCleanupWorker>()
                     .setInitialDelay(delayFor(report), TimeUnit.MILLISECONDS)
+                    .setInputData(workDataOf(REPORT to report.name))
                     .build()
                 WorkManager.getInstance(context)
                     .enqueueUniqueWork(WORK_NAME + report.name, ExistingWorkPolicy.KEEP, work)
             } catch (e: Exception) {
                 log.warn("could not schedule the report cleanup: {}", e.javaClass.simpleName)
             }
+        }
+
+        /**
+         * Deletes the report [name] at its run, whatever its age says: a file written late makes its
+         * directory look younger, and nothing would run for it again.
+         */
+        internal fun deleteReport(reportsRoot: File, name: String?) {
+            reportsRoot.listFiles()?.firstOrNull { it.name == name }?.deleteRecursively()
         }
 
         /** [cleanUp], off the caller's thread. Call after anything that cancels all scheduled work, too. */
@@ -88,6 +99,7 @@ class ReportCleanupWorker(context: Context, parameters: WorkerParameters) : Work
     }
 
     override fun doWork(): Result {
+        deleteReport(reportsRoot(applicationContext.cacheDir), inputData.getString(REPORT))
         cleanUp(applicationContext)
         return Result.success()
     }
