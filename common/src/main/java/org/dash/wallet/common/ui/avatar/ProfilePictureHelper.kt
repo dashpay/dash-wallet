@@ -121,10 +121,13 @@ class ProfilePictureHelper {
         }
 
         /**
-         * The bytes of the downloaded image [file], or null when it is empty or larger than
-         * [maxBytes]. The size is checked on the file, before any of it is read: a server
-         * can answer a picture's address with a file of any size, and reading that whole
-         * would take the memory from the rest of the wallet.
+         * The bytes of the downloaded image [file], or null when it is not an image the
+         * profile write can publish: it is empty, it is larger than [maxBytes], or it is not
+         * a PNG, JPEG or GIF file ([hasPublishableImageSignature]).
+         *
+         * The size is checked on the file, before any of it is read: a server can answer a
+         * picture's address with a file of any size, and reading that whole would take the
+         * memory from the rest of the wallet.
          */
         fun imageBytesOrNull(file: File, maxBytes: Long = MAX_AVATAR_IMAGE_BYTES): ByteArray? {
             val length = file.length()
@@ -132,8 +135,35 @@ class ProfilePictureHelper {
                 log.warn("the profile picture's download is {} bytes; an image of 1 to {} bytes is read", length, maxBytes)
                 return null
             }
-            return file.readBytes()
+            val bytes = file.readBytes()
+            if (!hasPublishableImageSignature(bytes)) {
+                log.warn("the profile picture's download is not a PNG, JPEG or GIF file")
+                return null
+            }
+            return bytes
         }
+
+        /**
+         * Whether [bytes] begin as a PNG, JPEG or GIF file. Those are the formats the Kotlin
+         * SDK decodes to compute a picture's fingerprint (rs-platform-wallet builds the
+         * `image` crate with these three only), and it tells them apart by these same
+         * opening bytes. Anything else fails the whole profile write there: an image in
+         * another format such as WebP, or the page a server answers with when the picture
+         * is gone or needs a sign-in. A file that begins as one of the three and is damaged
+         * further on is not caught here.
+         */
+        fun hasPublishableImageSignature(bytes: ByteArray): Boolean =
+            PUBLISHABLE_IMAGE_SIGNATURES.any { signature ->
+                bytes.size >= signature.size && signature.indices.all { bytes[it] == signature[it] }
+            }
+
+        /** The opening bytes of a PNG, a JPEG, and the two versions of a GIF file. */
+        private val PUBLISHABLE_IMAGE_SIGNATURES = listOf(
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+            byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()),
+            "GIF87a".toByteArray(StandardCharsets.US_ASCII),
+            "GIF89a".toByteArray(StandardCharsets.US_ASCII)
+        )
 
         /**
          * Where the image of a profile picture is fetched from: [pictureUrl]
