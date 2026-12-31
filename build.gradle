@@ -36,7 +36,7 @@ buildscript {
         // TransactionEntity.fee / netAmount / direction internal: a transaction's
         // amount, direction and fee are per wallet now (WalletTransaction), and null
         // until Rust has written that wallet's accounting row.
-        dashSdkVersion = '5.2.0-int10-20261225.024347-1'
+        dashSdkVersion = '5.2.0-int11-20261231.034324-1'
         // Legacy dashj-platform SDK (org.dashj.platform). The 5.1.0 release on
         // Maven Central, for Platform 5.1; it replaces the 5.1.0-dev.3 snapshot.
         // It keeps the 5.0.1 client calls DashConnect needs (getProtocolVersion,

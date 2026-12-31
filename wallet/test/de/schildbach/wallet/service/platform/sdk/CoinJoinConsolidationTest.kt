@@ -38,7 +38,7 @@ class CoinJoinConsolidationTest {
     private val walletId = "01".repeat(32)
     private val regular = "yXfXh3jFYHHxnJZVsXnPcktCENqPaAhcX1"
     private fun address(index: Int = 0) = CoreAddressEntity(
-        destination, poolTypeTag = 0, addressIndex = index, derivationPath = "", accountId = 7L
+        Utils.HEX.decode(walletId), destination, poolTypeTag = 0, addressIndex = index, derivationPath = "", accountId = 7L
     )
     private fun coin(index: Int, amount: Long = 1_000_000) : TxoEntity {
         val hash = Sha256Hash.of(index.toString().toByteArray())
@@ -201,8 +201,8 @@ class CoinJoinConsolidationTest {
         var platformConsumed = emptySet<String>()
         /** The SDK's persisted address table: address -> its row (owner via [accounts]). */
         val ownedAddresses = mutableMapOf(
-            destination to CoreAddressEntity(destination, poolTypeTag = 0, addressIndex = 0, derivationPath = "", accountId = 7L),
-            regular to CoreAddressEntity(regular, poolTypeTag = 1, addressIndex = 3, derivationPath = "", accountId = 9L)
+            destination to CoreAddressEntity(Utils.HEX.decode(walletId), destination, poolTypeTag = 0, addressIndex = 0, derivationPath = "", accountId = 7L),
+            regular to CoreAddressEntity(Utils.HEX.decode(walletId), regular, poolTypeTag = 1, addressIndex = 3, derivationPath = "", accountId = 9L)
         )
         val accounts = mutableMapOf(
             7L to AccountEntity(id = 7, walletId = Utils.HEX.decode(walletId), accountType = 1, accountIndex = 0,
@@ -271,7 +271,7 @@ class CoinJoinConsolidationTest {
                 inputRows.ifEmpty { firstArg<List<ByteArray>>().mapNotNull { txos[Utils.HEX.encode(it)] } }
             }
             coEvery { db.txoDao().getByOutpoint(any()) } answers { txos[Utils.HEX.encode(firstArg<ByteArray>())] }
-            coEvery { db.coreAddressDao().getByAddress(any()) } answers { ownedAddresses[firstArg()] }
+            coEvery { db.coreAddressDao().getByAddress(any(), any()) } answers { ownedAddresses[secondArg()] }
             coEvery { db.accountDao().getById(any()) } answers { accounts[firstArg()] }
             coEvery { db.assetLockDao().fundingTypeForTxid(any()) } answers {
                 if (firstArg<String>() in shieldLocks) ASSET_LOCK_FUNDING_TYPE_SHIELDED_TOPUP else null
@@ -4227,7 +4227,7 @@ class CoinJoinConsolidationTest {
         // Own coins, but paying another CoinJoin address than the stage's destination.
         val f = Fixture(this)
         f.ownedAddresses[otherCoinJoin] =
-            CoreAddressEntity(otherCoinJoin, poolTypeTag = 0, addressIndex = 1, derivationPath = "", accountId = 7L)
+            CoreAddressEntity(Utils.HEX.decode(walletId), otherCoinJoin, poolTypeTag = 0, addressIndex = 1, derivationPath = "", accountId = 7L)
         val elsewhere = transaction((0 until 3).map(::coin), otherCoinJoin)
         val stage =
             rawStage("consolidating", elsewhere.txId.toString(), "", Utils.HEX.encode(elsewhere.bitcoinSerialize()))

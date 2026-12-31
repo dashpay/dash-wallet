@@ -4851,7 +4851,7 @@ internal suspend fun sdkIsOwnCoreAddress(
     walletId: ByteArray,
     address: String
 ): Boolean {
-    val accountId = db.coreAddressDao().getByAddress(address)?.accountId ?: return false
+    val accountId = db.coreAddressDao().getByAddress(walletId, address)?.accountId ?: return false
     val account = db.accountDao().getById(accountId) ?: return false
     return account.walletId.contentEquals(walletId) &&
         account.accountType != SdkTxContactResolver.ACCOUNT_TYPE_DASHPAY_EXTERNAL

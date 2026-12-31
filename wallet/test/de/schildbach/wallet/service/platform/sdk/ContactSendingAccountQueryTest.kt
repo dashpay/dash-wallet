@@ -111,6 +111,7 @@ class ContactSendingAccountQueryTest {
     private suspend fun address(accountId: Long, address: String, index: Int, used: Boolean) =
         db.coreAddressDao().upsert(
             CoreAddressEntity(
+                walletId = walletId,
                 address = address,
                 poolTypeTag = 2,
                 addressIndex = index,

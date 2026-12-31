@@ -78,6 +78,8 @@ class ShieldedOwnershipStoreQueryTest {
     private suspend fun address(accountId: Long, address: String) =
         db.coreAddressDao().upsert(
             CoreAddressEntity(
+                // core_addresses is keyed per wallet since SDK schema 26: the account's wallet.
+                walletId = checkNotNull(db.accountDao().getById(accountId)).walletId,
                 address = address,
                 poolTypeTag = 0,
                 addressIndex = 0,

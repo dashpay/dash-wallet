@@ -124,7 +124,7 @@ class CoinJoinShieldFundingTest {
             AccountEntity(id = 7, walletId = walletId, accountType = 1, accountIndex = 0, accountTypeName = "CoinJoin")
         )
         every { db.coreAddressDao().observeByAccount(7) } returns flowOf(
-            listOf(CoreAddressEntity(coinJoinAddress, poolTypeTag = 0, addressIndex = 0, derivationPath = "", accountId = 7L))
+            listOf(CoreAddressEntity(walletId, coinJoinAddress, poolTypeTag = 0, addressIndex = 0, derivationPath = "", accountId = 7L))
         )
         val rows = listOf(txo("cj", coinJoinAddress, 7L), txo("bip44", bip44Address, 1L))
         coEvery { db.txoDao().getByOutpoints(any()) } answers {

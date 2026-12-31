@@ -20,6 +20,7 @@ package de.schildbach.wallet.service.platform.sdk
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import kotlinx.coroutines.CancellationException
 import org.dashfoundation.dashsdk.errors.DashSdkError
+import org.dashfoundation.dashsdk.tokens.ContactRequestIntent
 import org.dashj.platform.dpp.identifier.Identifier
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -676,6 +677,9 @@ internal class DashSdkDashPayWriteSource(
         wallet(manager, walletIdHex).dashpay.sendContactRequest(
             senderIdentityId = senderIdentityId,
             recipientIdentityId = recipientIdentityId,
+            // The wallet's Send request: a request already sent (from any device with
+            // this phrase) is the answer and nothing is published or paid again.
+            intent = ContactRequestIntent.FIRST,
             signerHandle = manager.signerHandle,
             coreSignerHandle = manager.mnemonicResolverHandle
         ).close() // the wallet app reconciles from Platform; the native handle is not needed
