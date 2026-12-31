@@ -988,6 +988,7 @@ class SdkTxDetailTest {
         every { db.coreAddressDao().observeByAccount(contactAccountId) } returns flowOf(
             listOf(
                 org.dashfoundation.dashsdk.persistence.entities.CoreAddressEntity(
+                    org.bitcoinj.core.Utils.HEX.decode(walletIdHex),
                     contactCoreAddressId,
                     poolTypeTag = 0,
                     addressIndex = 0,

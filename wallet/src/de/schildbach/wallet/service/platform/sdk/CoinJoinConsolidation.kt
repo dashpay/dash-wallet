@@ -294,10 +294,11 @@ enum class OwnDestinationAccount { BIP44, COIN_JOIN }
  * by ID. Read failures propagate: callers fail closed.
  */
 internal suspend fun ownDestinationAccount(db: DashDatabase, walletIdHex: String, address: String): OwnDestinationAccount? {
-    val row = db.coreAddressDao().getByAddress(address) ?: return null
+    val walletId = Utils.HEX.decode(walletIdHex.lowercase())
+    val row = db.coreAddressDao().getByAddress(walletId, address) ?: return null
     if (row.poolTypeTag !in 0..1) return null
     val account = db.accountDao().getById(row.accountId ?: return null) ?: return null
-    if (!account.walletId.contentEquals(Utils.HEX.decode(walletIdHex.lowercase())) || account.accountIndex != 0) {
+    if (!account.walletId.contentEquals(walletId) || account.accountIndex != 0) {
         return null
     }
     return when {
