@@ -665,11 +665,7 @@ class SwapKitApiAggregator @Inject constructor(
                     null
                 )
             }
-            log.info(
-                "swapkit max sell: quoting the measured max deposit {} (balance {})",
-                maxDeposit.toFriendlyString(),
-                walletDataProvider.getWalletBalance().toFriendlyString()
-            )
+            log.info("swapkit max sell: quoting the measured max deposit")
             swapRequest.amount.copy().apply {
                 dash = maxDeposit.toBigDecimal()
                 anchoredType = swapRequest.amount.anchoredType
@@ -1018,7 +1014,7 @@ class SwapKitApiAggregator @Inject constructor(
             // NEAR Intents UTXO deposits carry no memo. Warn if SwapKit unexpectedly
             // returned one so we notice if a provider ever starts requiring it.
             if (!swapTradeUIModel.memo.isNullOrBlank()) {
-                log.warn("non-Maya deposit route returned a memo; not encoding it: {}", swapTradeUIModel.memo)
+                log.warn("non-Maya deposit route returned a memo; not encoding it")
             }
 
             // A max sell was quoted for (spendable − fee reserve) in getSwapInfo. If the
@@ -1031,11 +1027,7 @@ class SwapKitApiAggregator @Inject constructor(
             if (swapTradeUIModel.maximum) {
                 val maxDeposit = blockchainApi.maxSwapDepositAmount()
                 if (maxDeposit.isLessThan(amount)) {
-                    log.warn(
-                        "swapkit max sell aborted: {} now depositable < quoted {}",
-                        maxDeposit.toFriendlyString(),
-                        amount.toFriendlyString()
-                    )
+                    log.warn("swapkit max sell aborted: less is depositable now than was quoted")
                     return ResponseResource.Failure(
                         MayaException("wallet balance changed; the deposit would fall below the quoted amount"),
                         false,
@@ -1054,7 +1046,7 @@ class SwapKitApiAggregator @Inject constructor(
             // mayaMaxFeeReserveDuffs in SdkL1SendService). The fixed amount above plus
             // the withheld fee reserve keeps a change output, exactly like the Maya
             // vault route (MayaBlockchainApiImpl), which was moved off the drain first.
-            log.info("swapkit deposit: {} to {}", amount.toFriendlyString(), swapTradeUIModel.vaultAddress)
+            log.info("swapkit deposit started: {} for {}", swapTradeUIModel.inputCurrency, swapTradeUIModel.outputAsset)
             val sentTxId = sendPaymentService.sendCoins(
                 swapTradeUIModel.vaultAddress,
                 amount,
@@ -1220,9 +1212,8 @@ class SwapKitApiAggregator @Inject constructor(
                     // etc.) need their own DASH rate to convert. Log and skip;
                     // undercounting is preferable to guessing.
                     log.info(
-                        "swapkit fee skipped: type={} amount={} asset={} chain={}",
+                        "swapkit fee skipped: type={} asset={} chain={}",
                         fee.type,
-                        fee.amount,
                         fee.asset,
                         fee.chain
                     )

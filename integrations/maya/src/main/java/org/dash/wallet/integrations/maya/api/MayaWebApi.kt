@@ -85,16 +85,16 @@ open class MayaWebApi @Inject constructor(
     suspend fun getPoolInfo(): List<PoolInfo> {
         return try {
             val response = endpoint.getPoolInfo()
-            log.info("maya: response: {}", response)
+            log.info("maya: response: HTTP {}", response.code())
 
             return if (response.isSuccessful && response.body()?.isNotEmpty() == true) {
                 response.body()!!.toList()
             } else {
-                log.error("getPoolInfo not successful; ${response.code()} : ${response.message()}")
+                log.error("getPoolInfo not successful; HTTP ${response.code()}")
                 listOf()
             }
         } catch (ex: Exception) {
-            log.error("Error in getPoolInfo: $ex")
+            log.error("Error in getPoolInfo: {}", ex.javaClass.simpleName)
 
             if (ex !is IOException) {
                 analyticsService.logError(ex)
@@ -107,16 +107,16 @@ open class MayaWebApi @Inject constructor(
     suspend fun getInboundAddresses(): List<InboundAddress> {
         return try {
             val response = endpoint.getInboundAddresses()
-            log.info("maya: response: {}", response)
+            log.info("maya: response: HTTP {}", response.code())
 
             return if (response.isSuccessful && response.body()?.isNotEmpty() == true) {
                 response.body()!!.toList()
             } else {
-                log.error("getInboundAddresses not successful; ${response.code()} : ${response.message()}")
+                log.error("getInboundAddresses not successful; HTTP ${response.code()}")
                 listOf()
             }
         } catch (ex: Exception) {
-            log.error("Error in getInboundAddresses: $ex")
+            log.error("Error in getInboundAddresses: {}", ex.javaClass.simpleName)
 
             if (ex !is IOException) {
                 analyticsService.logError(ex)
@@ -129,16 +129,16 @@ open class MayaWebApi @Inject constructor(
     suspend fun getNetwork(): NetworkResponse? {
         return try {
             val response = endpoint.getNetwork()
-            log.info("maya: response: {}", response)
+            log.info("maya: response: HTTP {}", response.code())
 
             return if (response.isSuccessful) {
                 response.body()!!
             } else {
-                log.error("getNetwork not successful; ${response.code()} : ${response.message()}")
+                log.error("getNetwork not successful; HTTP ${response.code()}")
                 null
             }
         } catch (ex: Exception) {
-            log.error("Error in getInboundAddresses: $ex")
+            log.error("Error in getInboundAddresses: {}", ex.javaClass.simpleName)
 
             if (ex !is IOException) {
                 analyticsService.logError(ex)
@@ -151,16 +151,16 @@ open class MayaWebApi @Inject constructor(
     suspend fun getSwapQuote(from: String, to: String, value: Long, destination: String): SwapQuote? {
         return try {
             val response = endpoint.getSwapQuote(from, to, value, destination)
-            log.info("maya: response: {}", response)
+            log.info("maya: response: HTTP {}", response.code())
 
             return if (response.isSuccessful) {
                 response.body()!!
             } else {
-                log.error("getSwapQuote not successful; ${response.code()} : ${response.message()}")
+                log.error("getSwapQuote not successful; HTTP ${response.code()}")
                 null
             }
         } catch (ex: Exception) {
-            log.error("Error in getSwapQuote: $ex")
+            log.error("Error in getSwapQuote: {}", ex.javaClass.simpleName)
 
             if (ex !is IOException) {
                 analyticsService.logError(ex)
@@ -275,7 +275,7 @@ open class MayaWebApi @Inject constructor(
                     null
                 )
 
-            log.info("quote = {}", quote)
+            log.info("maya: quote received, error: {}", quote.error?.let { swapErrorForLog(it) })
             if (quote.error == null) {
                 val newAmount = swapRequest.amount.copy()
                 val feeAmount = swapRequest.amount.copy()
@@ -291,8 +291,6 @@ open class MayaWebApi @Inject constructor(
                             BigDecimal(1_0000_0000)
                         )
                     }
-                    log.info("quote: {}", quote)
-                    log.info("quote.amount {} vs {}", quote.expectedAmountOut, swapRequest.amount.crypto)
 
                     newAmount.crypto += outgoingFee2
 
@@ -309,8 +307,6 @@ open class MayaWebApi @Inject constructor(
                             null
                         )
 
-                    log.info("quote: {}", quote)
-                    log.info("quote.amount {} vs {}", quote.expectedAmountOut, swapRequest.amount.crypto)
                     feeAmount.dash = newAmount.dash - swapRequest.amount.dash
                 } else {
                     newAmount.crypto = quote.expectedAmountOut.toBigDecimal().setScale(8, RoundingMode.HALF_UP).div(
@@ -352,7 +348,12 @@ open class MayaWebApi @Inject constructor(
     }
 
     fun commitSwapTransaction(tradeId: String, swapTradeUIModel: SwapTradeUIModel): ResponseResource<SwapTradeUIModel> {
-        log.info("commitSwapTransaction($tradeId, $swapTradeUIModel")
+        log.info(
+            "commitSwapTransaction {}: {} -> {}",
+            tradeId,
+            swapTradeUIModel.inputCurrency,
+            swapTradeUIModel.outputAsset
+        )
         return ResponseResource.Success(swapTradeUIModel)
     }
 }

@@ -22,6 +22,7 @@ import android.content.SharedPreferences;
 
 import com.securepreferences.SecurePreferences;
 
+import org.dash.wallet.common.util.CredentialRedactor;
 import org.dash.wallet.integrations.uphold.data.UpholdApiException;
 import org.dash.wallet.integrations.uphold.data.UpholdCard;
 import org.dash.wallet.integrations.uphold.data.UpholdConstants;
@@ -42,7 +43,6 @@ import kotlin.Deprecated;
 import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
-import okhttp3.logging.HttpLoggingInterceptor;
 import retrofit2.Call;
 import retrofit2.Response;
 
@@ -116,9 +116,8 @@ public class UpholdClient {
         this.encryptionKey = prefsEncryptionKey;
 
         String baseUrl = UpholdConstants.CLIENT_BASE_URL;
-        HttpLoggingInterceptor loggingIntercepter = new HttpLoggingInterceptor(message -> log.info(message));
-        loggingIntercepter.setLevel(HttpLoggingInterceptor.Level.BODY);
-        loggingIntercepter.redactHeader("Authorization");
+        Interceptor loggingIntercepter =
+                CredentialRedactor.httpLoggingInterceptor(UpholdConstants.INSTANCE.isSandbox(), message -> log.info(message));
         OkHttpClient okClient = new OkHttpClient.Builder()
                 .addInterceptor(headerInterceptor)
                 .addInterceptor(loggingIntercepter)

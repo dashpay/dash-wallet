@@ -45,6 +45,7 @@ import org.dash.wallet.common.services.getTransactionMetadata
 import org.dash.wallet.common.services.observeTransactionMetadata
 import org.dash.wallet.common.services.updateGiftCardBarcode
 import org.dash.wallet.common.util.*
+import org.dash.wallet.common.util.LogPrivacy
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.Barcode
@@ -95,8 +96,14 @@ class GiftCardDetailsViewModel @Inject constructor(
     private val walletData: WalletDataProvider,
     private val ctxSpendConfig: CTXSpendConfig
 ) : ViewModel() {
+    @Volatile
+    private var lastOrderStatusLogged: String? = null
+
     companion object {
         private val log = LoggerFactory.getLogger(GiftCardDetailsViewModel::class.java)
+
+        internal fun orderStatusLine(service: String, orderId: String?, txid: String, status: GiftCardStatus?) =
+            "$service order $orderId for tx $txid: ${status ?: "no card returned"}"
     }
 
     lateinit var transactionId: String
@@ -209,6 +216,18 @@ class GiftCardDetailsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Logs the order number with its transaction and status, which support needs to look a purchase
+     * up with the provider. The screen polls, so only a change is logged.
+     */
+    private fun logOrderStatus(service: String, orderId: String?, txid: String, status: GiftCardStatus?) {
+        val line = orderStatusLine(service, orderId, txid, status)
+        if (line != lastOrderStatusLogged) {
+            lastOrderStatusLogged = line
+            log.info(line)
+        }
+    }
+
     private suspend fun fetchGiftCardInfo(txid: String) = withContext(Dispatchers.IO) {
         val metadata = metadataProvider.getTransactionMetadata(txid)
         when (metadata?.service) {
@@ -226,14 +245,18 @@ class GiftCardDetailsViewModel @Inject constructor(
                     return@withContext
                 }
 
+                var orderId: String? = null
                 try {
-                    val orderId = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).firstOrNull()?.note
+                    orderId = giftCardDao.getCardForTransaction(TxIds.toBytes(txid)).firstOrNull()?.note
                     val giftCards = if (orderId != null) {
                         ctxSpendRepository.getGiftCard(orderId)
                     } else {
                         ctxSpendRepository.getGiftCardByTxId(TxIds.toBase58(txid))
                     }
                     val giftCard = giftCards.firstOrNull()
+                    // A card restored from the network has no order number of its own.
+                    orderId = orderId ?: giftCard?.id
+                    logOrderStatus(ServiceName.CTXSpend, orderId, txid, giftCard?.status)
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -264,7 +287,10 @@ class GiftCardDetailsViewModel @Inject constructor(
                             GiftCardStatus.FULFILLED -> {
                                 if (!giftCard.cardNumber.isNullOrEmpty()) {
                                     updateGiftCard(0, giftCard.cardNumber, giftCard.cardPin)
-                                    log.info("CTXSpend: saving barcode for: ${giftCard.barcodeUrl}")
+                                    // In full only on CTX's staging server (rule 6.1).
+                                    val fullDetail = LogPrivacy.fullDetail(walletData.networkId)
+                                    val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl, fullDetail)
+                                    log.info("CTXSpend: saving barcode for: {}", barcodeForLog)
                                     saveBarcode(giftCard, 0)
                                     val startPurchaseTime =
                                         ctxSpendConfig.get(CTXSpendConfig.PREFS_LAST_PURCHASE_START) ?: -1
@@ -319,7 +345,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             GiftCardStatus.REJECTED, GiftCardStatus.EXPIRED -> {
                                 val expired = giftCard.status == GiftCardStatus.EXPIRED
                                 val outcome = if (expired) "expired" else "rejected"
-                                log.error("CTXSpend returned error: $outcome")
+                                log.error("CTX order {} for tx {} is {}", giftCard.id, txid, outcome)
                                 analyticsService.logError(
                                     CTXSpendException("CTXSpend returned error: $outcome", giftCard, ""),
                                     "CTX returned error: $outcome ${
@@ -361,7 +387,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             return@withContext
                         }
                         cancelTicker()
-                        log.error("CTXSpend returned null gift card")
+                        log.error("CTX returned no gift card for order {}, tx {}", orderId, txid)
                         uiState.value.copy(
                             queries = uiState.value.queries + 1,
                             error = CTXSpendException(
@@ -384,7 +410,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                         return@withContext
                     }
                     cancelTicker()
-                    log.error("Failed to fetch gift card info", ex)
+                    log.error("Failed to fetch gift card info for order {}, tx {}", orderId, txid, ex)
                     _uiState.update { it.copy(error = ex) }
                 }
             }
@@ -416,6 +442,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                 try {
                     val giftCards = piggyCardsRepository.getGiftCard(orderId)
                     val giftCard = giftCards.firstOrNull()
+                    logOrderStatus(ServiceName.PiggyCards, orderId, txid, giftCard?.status)
                     // Single state update with all changes
                     val newState = if (giftCard != null) {
                         when (giftCard.status) {
@@ -511,7 +538,8 @@ class GiftCardDetailsViewModel @Inject constructor(
                                     }
                                     if (!giftCard.cardNumber.isNullOrEmpty()) {
                                         updateGiftCard(cardIndex, giftCard.cardNumber, giftCard.cardPin)
-                                        log.info("PiggyCards: saving barcode for: ${giftCard.barcodeUrl}")
+                                        val barcodeForLog = LogPrivacy.url(giftCard.barcodeUrl)
+                                        log.info("PiggyCards: saving barcode for: {}", barcodeForLog)
                                         giftCard.barcodeUrl?.let {
                                             if (!saveBarcodeUrl(it, cardIndex)) {
                                                 saveBarcode(giftCard, cardIndex)
@@ -534,7 +562,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             }
 
                             GiftCardStatus.REJECTED -> {
-                                log.error("PiggyCards returned error: rejected")
+                                log.error("PiggyCards order {} for tx {} is rejected", orderId, txid)
                                 analyticsService.logError(
                                     CTXSpendException("PiggyCards returned error: rejected", giftCard, ""),
                                     "PiggyCards returned error: rejected ${
@@ -576,7 +604,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                             return@withContext
                         }
                         cancelTicker()
-                        log.error("PiggyCards returned null gift card")
+                        log.error("PiggyCards returned no gift card for order {}, tx {}", orderId, txid)
                         uiState.value.copy(
                             queries = uiState.value.queries + 1,
                             error = CTXSpendException(
@@ -599,7 +627,7 @@ class GiftCardDetailsViewModel @Inject constructor(
                         return@withContext
                     }
                     cancelTicker()
-                    log.error("Failed to fetch gift card info", ex)
+                    log.error("Failed to fetch gift card info for order {}, tx {}", orderId, txid, ex)
                     _uiState.update { it.copy(error = ex) }
                 }
             }
@@ -705,11 +733,11 @@ class GiftCardDetailsViewModel @Inject constructor(
                 }.join()
                 true
             } else {
-                log.error("ScanBarcode returned null: $barcodeUrl")
+                log.error("ScanBarcode returned null: {}", LogPrivacy.url(barcodeUrl))
                 false
             }
         } catch (ex: Exception) {
-            log.error("Failed to resize and decode barcode: $barcodeUrl", ex)
+            log.error("Failed to resize and decode barcode: {}", LogPrivacy.url(barcodeUrl), ex)
             false
         }
     }

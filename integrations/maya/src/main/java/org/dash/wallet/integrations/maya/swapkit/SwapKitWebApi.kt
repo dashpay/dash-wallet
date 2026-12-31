@@ -21,6 +21,8 @@ import com.google.gson.Gson
 import com.google.gson.JsonSyntaxException
 import kotlinx.coroutines.CancellationException
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import org.dash.wallet.integrations.maya.api.swapErrorCodes
+import org.dash.wallet.integrations.maya.api.swapErrorForLog
 import org.dash.wallet.integrations.maya.swapkit.model.SwapKitPriceItem
 import org.dash.wallet.integrations.maya.swapkit.model.SwapKitPriceRequest
 import org.dash.wallet.integrations.maya.swapkit.model.SwapKitPriceTokenRef
@@ -81,7 +83,7 @@ open class SwapKitWebApi @Inject constructor(
         return try {
             Gson().fromJson(body, SwapKitQuoteResponse::class.java)
         } catch (ex: JsonSyntaxException) {
-            log.warn("swapkit getQuote: could not parse error body: $ex")
+            log.warn("swapkit getQuote: could not parse error body: {}", ex.javaClass.simpleName)
             null
         }
     }
@@ -112,7 +114,7 @@ open class SwapKitWebApi @Inject constructor(
                 parsed
             }
         } catch (ex: JsonSyntaxException) {
-            log.warn("swapkit postSwap: could not parse error body: $ex")
+            log.warn("swapkit postSwap: could not parse error body: {}", ex.javaClass.simpleName)
             null
         }
     }
@@ -131,7 +133,7 @@ open class SwapKitWebApi @Inject constructor(
     }
 
     suspend fun track(request: SwapKitTrackRequest): SwapKitTrackResponse? {
-        return safeCall("track(${request.hash ?: request.depositAddress})", null) {
+        return safeCall("track(${request.hash ?: "no tx hash"})", null) {
             val response = endpoint.postTrack(request)
             if (response.isSuccessful) {
                 response.body()
@@ -140,10 +142,10 @@ open class SwapKitWebApi @Inject constructor(
                 // "data":{"code":"..."}} — log the code so stuck swaps are diagnosable
                 // without verbose OkHttp logging; the tracker retries on the next tick.
                 log.warn(
-                    "swapkit track({}) HTTP {}: {}",
-                    request.hash ?: request.depositAddress,
+                    "swapkit track {} HTTP {}, error: {}",
+                    request.hash ?: "no tx hash",
                     response.code(),
-                    response.errorBody()?.string()
+                    swapErrorCodes(response.errorBody()?.string())
                 )
                 null
             }
@@ -156,7 +158,7 @@ open class SwapKitWebApi @Inject constructor(
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Exception) {
-            log.error("swapkit $label: $ex")
+            log.error("swapkit {} failed: {}", label, swapErrorForLog(ex.toString()))
             if (ex !is IOException) {
                 analyticsService.logError(ex)
             }

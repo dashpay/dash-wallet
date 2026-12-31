@@ -97,15 +97,15 @@ internal fun verifyMayaDepositShape(
         return "VOUT0 is not a plain address output"
     }
     if (vaultOutput.address != vaultAddressBase58) {
-        return "VOUT0 pays ${vaultOutput.address}, expected the Asgard vault $vaultAddressBase58"
+        return "VOUT0 does not pay the Asgard vault"
     }
     if (vaultOutput.valueDuffs != vaultDuffs) {
-        return "VOUT0 carries ${vaultOutput.valueDuffs} duffs, expected $vaultDuffs"
+        return "VOUT0 does not carry the deposit amount"
     }
 
     val memoOutput = tx.outputs[1]
     if (memoOutput.valueDuffs != 0L) {
-        return "VOUT1 OP_RETURN must be zero-value, carries ${memoOutput.valueDuffs} duffs"
+        return "VOUT1 OP_RETURN must be zero-value"
     }
     if (!memoOutput.scriptPubkey.contentEquals(expectedOpReturnScript(memo))) {
         return "VOUT1 is not the OP_RETURN of the swap memo"
@@ -200,7 +200,12 @@ class MayaBlockchainApiImpl @Inject constructor(
     ): ResponseResource<SwapTradeUIModel> {
         // The wallet the swap was confirmed on, before the measurement and the quote below wait.
         val confirmedOn = session ?: walletPayments.get().currentWalletSession()
-        log.info("commitSwapTransaction($tradeId, $swapTradeUIModel")
+        log.info(
+            "commitSwapTransaction {}: {} -> {}",
+            tradeId,
+            swapTradeUIModel.inputCurrency,
+            swapTradeUIModel.outputAsset
+        )
         // A MAX sell arrives quoted at the FULL spendable balance (the UI fills
         // the amount from the balance so `maximum` can be detected by equality).
         // The mining fee has to come from somewhere, so re-quote at the measured
@@ -233,11 +238,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                     null
                 )
             }
-            log.info(
-                "maya max sell: re-quoting at the measured max deposit {} (was {})",
-                maxDeposit.toFriendlyString(),
-                swapTradeUIModel.amount.dash
-            )
+            log.info("maya max sell: re-quoting at the measured max deposit")
             swapTradeUIModel.amount.copy().apply { dash = maxDeposit.toBigDecimal() }
         } else {
             swapTradeUIModel.amount
@@ -284,8 +285,8 @@ class MayaBlockchainApiImpl @Inject constructor(
             // past the limit — fail with a real error the UI can surface.
             if (memoBytes.size > SdkL1SendService.MAX_MAYA_MEMO_BYTES) {
                 log.error(
-                    "maya swap memo too long: {} bytes (max {}): {}",
-                    memoBytes.size, SdkL1SendService.MAX_MAYA_MEMO_BYTES, memo
+                    "maya swap memo too long: {} bytes (max {})",
+                    memoBytes.size, SdkL1SendService.MAX_MAYA_MEMO_BYTES
                 )
                 return ResponseResource.Failure(
                     MayaException(
@@ -297,7 +298,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                     null
                 )
             }
-            log.info("memo: {}", memo)
+            log.info("maya swap memo of {} bytes", memoBytes.size)
 
             // Vault amount per https://docs.mayaprotocol.com/mayachain-dev-docs/concepts/sending-transactions:
             // the swap fee rides on top of the sell amount for a normal
@@ -330,10 +331,7 @@ class MayaBlockchainApiImpl @Inject constructor(
             if (swapTradeUIModel.maximum) {
                 val maxDeposit = sdkL1SendService.maxMayaDepositDuffs(memoBytes.size)
                 if (vaultDuffs > maxDeposit) {
-                    log.warn(
-                        "maya max sell aborted: quoted {} duffs exceeds the {} duffs now depositable",
-                        vaultDuffs, maxDeposit
-                    )
+                    log.warn("maya max sell aborted: less is depositable now than was quoted")
                     return ResponseResource.Failure(
                         MayaException(
                             "wallet balance changed; the deposit would fall below the quoted " +
@@ -384,10 +382,10 @@ class MayaBlockchainApiImpl @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                "signed bytes failed to decode: ${t.message}"
+                "signed bytes failed to decode: ${t.javaClass.simpleName}"
             }
             if (shapeError != null) {
-                log.error("maya swap deposit {} failed shape verification: {}", payment.txidHex, shapeError)
+                log.error("maya swap deposit {} has the wrong shape: {}", payment.txidHex, shapeError)
                 sdkL1SendService.releaseDeferredPayment(payment)
                 return ResponseResource.Failure(
                     MayaException("swap deposit failed pre-broadcast verification: $shapeError"),
@@ -411,7 +409,7 @@ class MayaBlockchainApiImpl @Inject constructor(
                 sdkL1SendService.releaseDeferredPayment(payment)
                 return refusal
             }
-            log.info("maya swap deposit {}: broadcasting ({} duffs to the vault)", payment.txidHex, depositDuffs)
+            log.info("maya swap deposit {}: broadcasting", payment.txidHex)
             // The broadcast, the last ownership check and the bridge in ONE hold of the wipe
             // barrier; the SDK service's own hold nests inside it. A wipe that refuses or cancels
             // it before the broadcast leaves nothing sent (the reservation and its mirrored locks

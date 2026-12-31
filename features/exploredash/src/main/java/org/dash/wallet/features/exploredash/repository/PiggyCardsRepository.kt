@@ -436,6 +436,7 @@ class PiggyCardsRepository @Inject constructor(
         merchantId: String
     ): List<GiftCardInfo> {
         val orderResponse = purchaseGiftCard(merchantId, order, fiatCurrency)
+        log.info("PiggyCards order {} created", orderResponse.id)
         val rate = api.getExchangeRate(fiatCurrency)
         exchangeRateMap[orderResponse.id] = rate
         delay(250)

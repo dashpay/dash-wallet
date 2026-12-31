@@ -64,12 +64,7 @@ class DEXReceiveFragment : Fragment() {
             depositAddress = args.depositAddress,
             memo = args.memo
         )
-        log.info(
-            "DEX buy: receive screen for asset={} sellAmount={} deposit={}",
-            args.asset,
-            args.sellAmount,
-            args.depositAddress
-        )
+        log.info("DEX buy: receive screen for asset={}", args.asset)
 
         return ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)

@@ -20,6 +20,8 @@ package de.schildbach.wallet.ui.more
 import de.schildbach.wallet.WalletApplication
 import de.schildbach.wallet.service.PackageInfoProvider
 import de.schildbach.wallet.service.platform.sdk.L1ShadowSyncService
+import de.schildbach.wallet.service.work.ReportCleanupWorker
+import de.schildbach.wallet.util.LogFiles
 import de.schildbach.wallet.service.platform.sdk.ReportParityBreakdown
 import de.schildbach.wallet.service.platform.sdk.StoredParityBreakdown
 import de.schildbach.wallet.service.platform.sdk.parityBreakdownReportSection
@@ -36,8 +38,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.bitcoinj.wallet.Wallet
+import org.dash.wallet.common.util.CredentialRedactor.MASK
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -46,11 +50,13 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 /**
  * The support report's wallet acquisition. The recovery screen opens the report
@@ -302,6 +308,45 @@ class ContactSupportViewModelTest {
         }
     }
 
+    /** A full or broken cache costs the attachments, never the text sections. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun anUnusableCache_keepsTheTextSections_andRedactsThem() {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        try {
+            val application = mockk<WalletApplication>(relaxed = true) {
+                every { isSafeModeRetryInProgress } returns false
+                every { isWalletLoadDegraded } returns false
+                every { wallet } returns null
+                // A file where the cache directory should be: nothing can be created under it.
+                every { cacheDir } returns tmp.newFile("not-a-directory")
+                every { filesDir } returns tmp.root
+                every { noBackupFilesDir } returns tmp.root
+            }
+            val viewModel = viewModel(application)
+            viewModel.stackTrace = "java.io.IOException: GET https://u:p@pay.example/i/private?token=t1"
+
+            val (text, attachments) = runBlocking {
+                viewModel.createReportOrFallback(
+                    "My password=typed by me",
+                    collectDeviceInfo = false,
+                    collectInstalledPackages = false,
+                    collectApplicationLog = true,
+                    collectWalletDump = false
+                )
+            }
+
+            assertTrue(text, text.startsWith("My password=typed by me\n"))
+            assertTrue(text, text.contains("[report directory not collected: "))
+            assertTrue(text, text.contains("=== stack trace ===\n\njava.io.IOException: GET https://pay.example\n"))
+            assertTrue(text, text.contains("=== launch breadcrumbs ==="))
+            assertFalse(text, text.contains("report generation failed"))
+            assertTrue(attachments.isEmpty())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
     /** The backstop: createReport failing outright still yields a report to send. */
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
@@ -309,10 +354,10 @@ class ContactSupportViewModelTest {
         Dispatchers.setMain(Dispatchers.Unconfined)
         try {
             val application = mockk<WalletApplication>(relaxed = true) {
-                every { isSafeModeRetryInProgress } returns false
+                // The view model's own read, then the report's.
+                every { isSafeModeRetryInProgress } returns false andThenThrows SecurityException("refused")
                 every { isWalletLoadDegraded } returns false
                 every { wallet } returns null
-                every { cacheDir } throws SecurityException("no cache dir")
             }
             val viewModel = viewModel(application)
 
@@ -341,10 +386,9 @@ class ContactSupportViewModelTest {
         Dispatchers.setMain(Dispatchers.Unconfined)
         try {
             val application = mockk<WalletApplication>(relaxed = true) {
-                every { isSafeModeRetryInProgress } returns false
+                every { isSafeModeRetryInProgress } returns false andThenThrows OutOfMemoryError("heap")
                 every { isWalletLoadDegraded } returns false
                 every { wallet } returns null
-                every { cacheDir } throws OutOfMemoryError("heap")
             }
             val viewModel = viewModel(application)
 
@@ -394,12 +438,46 @@ class ContactSupportViewModelTest {
     }
 
     @Test
-    fun copyTail_keepsTheNewestBytes() {
-        val source = tmp.newFile("run.log").apply { writeText("0123456789") }
+    fun copyTail_keepsTheNewestWholeLines() {
+        val source = tmp.newFile("run.log").apply { writeText("line1\nline2\n") }
         val dest = File(tmp.root, "sdk-run.log")
 
-        assertEquals(dest, copyTail(source, dest, maxBytes = 4))
-        assertEquals("6789", dest.readText())
+        // The cut lands inside line1, whose remainder is dropped.
+        assertEquals(dest, copyTail(source, dest, maxBytes = 8))
+        assertEquals("line2\n", dest.readText())
+    }
+
+    @Test
+    fun copyTail_keepsALineThatFitsExactly() {
+        val source = tmp.newFile("exact.log").apply { writeText("line1\nline2\n") }
+        val dest = File(tmp.root, "sdk-exact.log")
+
+        // The cut lands on line2's first byte.
+        copyTail(source, dest, maxBytes = 6)
+
+        assertEquals("line2\n", dest.readText())
+    }
+
+    @Test
+    fun copyTail_staysWithinTheLimit_whenMaskingMakesTheTextLonger() {
+        val source = tmp.newFile("grows.log").apply { writeText("otp=1\n".repeat(100)) }
+        val dest = File(tmp.root, "sdk-grows.log")
+
+        copyTail(source, dest, maxBytes = 300)
+
+        assertTrue("${dest.length()} bytes", dest.length() in 1..300)
+        assertTrue(dest.readLines().all { it == "otp=$MASK" })
+    }
+
+    @Test
+    fun copyTail_dropsACredentialCutFromItsKey() {
+        val source = tmp.newFile("cut.log").apply { writeText("{\"refreshToken\":\"live-token-value\"}\nok\n") }
+        val dest = File(tmp.root, "sdk-cut.log")
+
+        // The cut lands inside the value, after its key.
+        copyTail(source, dest, maxBytes = 15)
+
+        assertEquals("ok\n", dest.readText())
     }
 
     @Test
@@ -431,6 +509,180 @@ class ContactSupportViewModelTest {
 
         assertThrows(IOException::class.java) { writingTo(dest) { fail("never opened") } }
         assertTrue(File(dest, "earlier").exists())
+    }
+
+    @Test
+    fun newReportDir_givesEachReportItsOwnDirectory() {
+        val root = File(tmp.root, "report")
+
+        val first = newReportDir(root)
+        val second = newReportDir(root)
+
+        assertNotEquals(first, second)
+        assertTrue(first.isDirectory && second.isDirectory)
+        assertEquals(root, first.parentFile)
+    }
+
+    @Test
+    fun newReportDir_removesOnlyExpiredReports() {
+        val root = File(tmp.root, "report")
+        val now = System.currentTimeMillis()
+        val expired = newReportDir(root).also { File(it, "logcat.txt").writeText("old") }
+        expired.setLastModified(now - REPORT_RETENTION_MS - 1_000)
+        // A fixed-name file left directly under report/ by an older version.
+        val legacy = File(root, "logcat.txt").apply { writeText("legacy") }
+        legacy.setLastModified(now - REPORT_RETENTION_MS - 1_000)
+        val recent = newReportDir(root)
+
+        newReportDir(root, now)
+
+        assertFalse(expired.exists())
+        assertFalse(legacy.exists())
+        assertTrue(recent.exists())
+    }
+
+    @Test
+    fun pruneReportDirs_removesExpiredReports_withoutANewOne() {
+        val root = File(tmp.root, "report")
+        val expired = newReportDir(root).also { File(it, "wallet.log").writeText("old") }
+        val recent = newReportDir(root)
+        expired.setLastModified(System.currentTimeMillis() - REPORT_RETENTION_MS - 1_000)
+
+        pruneReportDirs(root)
+
+        assertEquals(listOf(recent), root.listFiles()?.toList())
+        pruneReportDirs(File(tmp.root, "never-created"))
+    }
+
+    @Test
+    fun aReportsCleanup_runsOnceItHasExpired() {
+        val report = newReportDir(File(tmp.root, "report"))
+        val made = report.lastModified()
+
+        assertTrue(ReportCleanupWorker.delayFor(report, made) > REPORT_RETENTION_MS)
+        // Scheduled again half a day later, after a wipe cancelled it: still a day after it was made.
+        val half = REPORT_RETENTION_MS / 2
+        val full = ReportCleanupWorker.delayFor(report, made)
+        assertEquals(full - half, ReportCleanupWorker.delayFor(report, made + half))
+        assertEquals(0L, ReportCleanupWorker.delayFor(report, made + 2 * REPORT_RETENTION_MS))
+    }
+
+    @Test
+    fun aReportsCleanup_deletesIt_evenIfAFileWasWrittenLate() {
+        val root = File(tmp.root, "report")
+        val report = newReportDir(root)
+        val other = newReportDir(root)
+        File(report, "wallet.log").writeText("written long after the directory was made")
+
+        ReportCleanupWorker.deleteReport(root, null)
+        assertTrue(report.exists())
+        ReportCleanupWorker.deleteReport(root, report.name)
+
+        assertFalse(report.exists())
+        assertTrue(other.exists())
+    }
+
+    @Test
+    fun reportLogFiles_takesBothDirectories_newestFirst_withDistinctNames() {
+        val live = tmp.newFolder("live")
+        val legacy = tmp.newFolder("legacy")
+        val old = File(legacy, "wallet.log").apply { writeText("old"); setLastModified(1_000_000) }
+        val new = File(live, "wallet.log").apply { writeText("new"); setLastModified(2_000_000) }
+        File(live, "empty.log").createNewFile()
+
+        assertEquals(listOf(new to "wallet.log", old to "older-wallet.log"), reportLogFiles(live, legacy))
+        assertEquals(listOf(new to "wallet.log"), reportLogFiles(live, File(tmp.root, "gone")))
+    }
+
+    @Test
+    fun legacyLogs_areDeletedOnceAsOldAsTheOldestArchive() {
+        val legacy = tmp.newFolder("legacy-log")
+        val now = System.currentTimeMillis()
+        val day = 24L * 60 * 60 * 1000
+        val expired = File(legacy, "wallet.0.log.gz").apply { writeText("a") }
+        expired.setLastModified(now - (LogFiles.MAX_HISTORY_DAYS + 1) * day)
+        val kept = File(legacy, "wallet.log").apply { writeText("b") }
+        kept.setLastModified(now - day)
+
+        LogFiles.pruneLegacy(legacy, now)
+        assertEquals(listOf(kept), legacy.listFiles()?.toList())
+
+        LogFiles.pruneLegacy(legacy, now + LogFiles.MAX_HISTORY_DAYS * day)
+        assertFalse(legacy.exists())
+    }
+
+    /** The provider may serve report copies, never the live log or an older version's. */
+    @Test
+    fun fileProvider_servesNoLogDirectory() {
+        val paths = listOf(File("res/xml/file_provider.xml"), File("wallet/res/xml/file_provider.xml"))
+            .first { it.exists() }.readText()
+
+        assertTrue(paths.contains("path=\"report/\""))
+        assertFalse(paths.contains("<files-path") || paths.contains("<root-path") || paths.contains("log"))
+    }
+
+    @Test
+    fun redactingCopy_masksCredentials_andKeepsOtherBytes() {
+        val text = "plain line\n{\"accessToken\":\"a1\"}\r\nAuthorization: Bearer b1\nno newline at end"
+        val out = ByteArrayOutputStream()
+
+        redactingCopy(text.byteInputStream(), out)
+
+        assertEquals(
+            "plain line\n{\"accessToken\":\"$MASK\"}\r\nAuthorization: $MASK\nno newline at end",
+            out.toString(Charsets.UTF_8.name())
+        )
+    }
+
+    @Test
+    fun redactingCopy_stopsAtMaxBytes() {
+        val out = ByteArrayOutputStream()
+
+        assertEquals(6L, redactingCopy("abc\ndef\nghi\n".byteInputStream(), out, maxBytes = 6))
+        assertEquals("abc\nde", out.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
+    fun copyLogRedacted_masksAPlainLog() {
+        val source = tmp.newFile("wallet.log").apply { writeText("refresh_token=r1&x=1\nok\n") }
+        val dest = File(tmp.newFolder("report-1"), "wallet.log")
+
+        assertEquals(dest, copyLogRedacted(source, dest))
+        assertEquals("refresh_token=$MASK&x=1\nok\n", dest.readText())
+    }
+
+    @Test
+    fun copyLogRedacted_masksARotatedArchive_andKeepsItCompressed() {
+        val source = File(tmp.root, "wallet.0.2026-12-01.log.gz")
+        GZIPOutputStream(source.outputStream()).use { it.write("{\"password\":\"p1\"}\n".toByteArray()) }
+        val dest = File(tmp.newFolder("report-2"), source.name)
+
+        copyLogRedacted(source, dest)
+
+        assertEquals(
+            "{\"password\":\"$MASK\"}\n",
+            GZIPInputStream(dest.inputStream()).use { it.readBytes().decodeToString() }
+        )
+    }
+
+    @Test
+    fun gzipTo_andCopyTail_redact() {
+        val source = tmp.newFile("big.log").apply { writeText("x-api-key: k1\n") }
+
+        val gz = gzipTo(source, File(tmp.root, "big.log.gz"))
+        val tail = copyTail(source, File(tmp.root, "tail.log"), maxBytes = 1_000)
+
+        assertEquals("x-api-key: $MASK\n", GZIPInputStream(gz.inputStream()).use { it.readBytes().decodeToString() })
+        assertEquals("x-api-key: $MASK\n", tail?.readText())
+    }
+
+    @Test
+    fun redactingCopy_masksJsonSplitAcrossLines() {
+        val out = ByteArrayOutputStream()
+
+        redactingCopy("{\"refreshToken\":\n\"live-refresh-token\"}\n".byteInputStream(), out)
+
+        assertEquals("{\"refreshToken\":\n\"$MASK\"}\n", out.toString(Charsets.UTF_8.name()))
     }
 
     @Test

@@ -28,7 +28,12 @@ object UpholdConstants {
     lateinit var PROFILE_URL: String
     lateinit var UPHOLD_CURRENCY_LIST: String
 
+    /** Whether the client talks to Uphold's sandbox, a test backend (HTTP logging rule 6.10). */
+    var isSandbox: Boolean = false
+        private set
+
     fun initialize(useSandbox: Boolean) {
+        isSandbox = useSandbox
         if (!useSandbox) {
             CLIENT_BASE_URL = "https://api.uphold.com/"
             INITIAL_URL = "https://uphold.com/authorize/" + CLIENT_ID +

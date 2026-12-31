@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.WalletDataProvider
+import org.dash.wallet.common.data.ServiceName
 import org.dash.wallet.common.data.TxId
 import org.dash.wallet.common.data.entity.BlockchainState
 import org.dash.wallet.common.data.entity.GiftCard
@@ -44,11 +45,13 @@ import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProvider
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderDao
 import org.dash.wallet.features.exploredash.data.dashspend.GiftCardProviderType
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GiftCardResponse
+import org.dash.wallet.features.exploredash.data.dashspend.model.GiftCardInfo
 import org.dash.wallet.features.exploredash.data.dashspend.model.UpdatedMerchantDetails
 import org.dash.wallet.features.exploredash.data.explore.GiftCardDao
 import org.dash.wallet.features.exploredash.data.explore.MerchantDao
 import org.dash.wallet.features.exploredash.data.explore.model.Merchant
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendApi
+import org.dash.wallet.features.exploredash.repository.CTXSpendException
 import org.dash.wallet.features.exploredash.repository.CTXSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepository
 import org.dash.wallet.features.exploredash.repository.DashSpendRepositoryFactory
@@ -58,6 +61,7 @@ import org.dash.wallet.features.exploredash.ui.dashspend.dialogs.GiftCardDetails
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
@@ -562,6 +566,35 @@ class DashSpendViewModelTest {
             // A saved link stops polling, so nothing else would deliver the challenge later.
             verify(api, never()).getGiftCardByOrderId(any())
             verify(api, never()).getGiftCardByTxId(any())
+        }
+    }
+
+    @Test
+    fun theSupportEmail_keepsTheOrderNumber_andMasksTheCard_andTheProvidersText() {
+        val ex = CTXSpendException(
+            "PiggyCards error 500 GET https://u:p@api.piggy.cards/dash/v1/orders/104233?token=t1",
+            ServiceName.PiggyCards,
+            500,
+            "{\"message\":\"Gift card 5 is out of stock\",\"claimCode\":\"6006491234567890\",\"access_token\":\"a1\"}"
+        ).apply {
+            txId = "tx-base58"
+            giftCardResponse = GiftCardInfo(
+                "104233",
+                cardNumber = "6006491234567890",
+                cardPin = "4321",
+                barcodeUrl = "https://b.example/6006491234567890.png",
+                redeemUrl = "https://r.example/claim/xyz",
+                paymentUrls = mapOf("DASH.DASH" to "dash:yPay?r=https://pay.example/i/ab12")
+            )
+        }
+
+        val email = viewModel(mock()).createReportEmail(ex)
+
+        listOf("order: 104233", "id: 104233", "tx-base58", "code: 500", "out of stock", "orders/104233").forEach {
+            assertTrue("$it is missing:\n$email", email.contains(it))
+        }
+        listOf("600649", "4321", "claim/xyz", "u:p@", "t1", "\"a1\"", "ab12").forEach {
+            assertFalse("$it reached the email:\n$email", email.contains(it))
         }
     }
 }

@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.dash.wallet.common.Configuration
 import org.dash.wallet.common.services.analytics.AnalyticsService
+import org.dash.wallet.common.util.CredentialRedactor
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
@@ -56,7 +57,8 @@ class ImgurService @Inject constructor(
                     val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
                     val jsonAdapter = moshi.adapter(ImgurUploadResponse::class.java)
                     val imgurUploadResponse = jsonAdapter.fromJson(responseBody.string())
-                    log.info("imgur: response: $imgurUploadResponse")
+                    // Not the response itself: its data carries the delete hash, which deletes the avatar.
+                    log.info("imgur: response success={}", imgurUploadResponse?.success)
                     if (imgurUploadResponse?.success == true && imgurUploadResponse.data != null) {
                         config.imgurDeleteHash = imgurUploadResponse.data.deletehash
                         val avatarUrl = imgurUploadResponse.data.link
@@ -102,7 +104,7 @@ class ImgurService @Inject constructor(
                     config.imgurDeleteHash = ""
                     throw Exception(deleteResponse.message)
                 } else {
-                    log.info("imgur: delete successful ($imgurDeleteUrl)")
+                    log.info("imgur: delete successful")
                     config.imgurDeleteHash = ""
                 }
             }
@@ -110,11 +112,11 @@ class ImgurService @Inject constructor(
             var canceled = false
             if (e is IOException) {
                 canceled = "Canceled".equals(e.message, true)
-                log.info("imgur: delete canceled ($imgurDeleteUrl)")
+                log.info("imgur: delete canceled")
             }
             if (!canceled) {
                 analytics.logError(e, "Failed to delete profile picture: ImgUr")
-                log.error("imgur: delete failed ($imgurDeleteUrl): ${e.message}")
+                log.error("imgur: delete failed: {}", CredentialRedactor.redact(e.message.orEmpty()))
             }
             throw e
         }

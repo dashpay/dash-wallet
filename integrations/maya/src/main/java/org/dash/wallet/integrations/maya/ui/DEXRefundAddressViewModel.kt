@@ -39,6 +39,7 @@ import org.dash.wallet.common.services.NetworkStateInt
 import org.dash.wallet.common.services.ReceiveAddressUnavailableException
 import org.dash.wallet.common.services.TransactionMetadataProvider
 import org.dash.wallet.integrations.maya.api.SwapProvider
+import org.dash.wallet.integrations.maya.api.swapErrorForLog
 import org.dash.wallet.integrations.maya.payments.MayaCurrencyList
 import org.slf4j.LoggerFactory
 import javax.inject.Inject
@@ -234,8 +235,8 @@ class DEXRefundAddressViewModel @Inject constructor(
                     )
                 }
                 is ResponseResource.Failure -> {
-                    // Log the raw SwapKit message for diagnostics; surface a friendly, localized one.
-                    log.error("createBuyOrder failed: {}", result.throwable.message)
+                    // Log the SwapKit message, without its amounts and addresses; surface a friendly, localized one.
+                    log.error("createBuyOrder failed, provider error: {}", swapErrorForLog(result.throwable.message))
                     _uiState.update {
                         it.copy(
                             isSubmitting = false,

@@ -40,7 +40,7 @@ data class GiftCardInfo(
             "paymentCryptoNetwork='$paymentCryptoNetwork', paymentId='$paymentId', " +
             "percentDiscount='$percentDiscount', rate='$rate', " +
             "fiatAmount='$fiatAmount', fiatCurrency='$fiatCurrency', " +
-            "paymentUrls=$paymentUrls, barcodeUrl=${if (barcodeUrl != null) "[REDACTED]" else null}, " +
+            "paymentUrls=${paymentUrls?.keys}, barcodeUrl=${if (barcodeUrl != null) "[REDACTED]" else null}, " +
             "cardNumber=${if (cardNumber != null) "[REDACTED]" else null}, " +
             "cardPin=${if (cardPin != null) "[REDACTED]" else null}, " +
             "redeemUrl=${if (redeemUrl != null) "[REDACTED]" else null}, " +

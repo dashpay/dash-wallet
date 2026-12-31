@@ -26,6 +26,7 @@ import de.schildbach.wallet.service.platform.sdk.WalletSecretWriteFence
 import de.schildbach.wallet.service.platform.sdk.fencedSdkSecretsWipe
 import de.schildbach.wallet.service.platform.work.PublishTransactionMetadataOperation
 import de.schildbach.wallet.service.platform.work.TransactionMetadataSaveQueue
+import de.schildbach.wallet.service.work.ReportCleanupWorker
 import de.schildbach.wallet.ui.dashpay.utils.DashPayConfig
 import de.schildbach.wallet.util.WalletWipeSequence
 import de.schildbach.wallet.util.WalletWipeState
@@ -528,6 +529,8 @@ object WalletApplicationExt {
             }
         }
         WorkManager.getInstance(this).cancelAllWork()
+        // Shared reports outlive the wallet for their day: schedule their deletion again.
+        ReportCleanupWorker.cleanUpAsync(this)
         // The wipe just emptied the DashPay DataStore mid-process, and the
         // debug-flag seeding only runs in DashPayConfig's init — without
         // this re-seed every USE_KOTLIN_SDK_* flag silently reads OFF for

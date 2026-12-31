@@ -21,6 +21,7 @@ import androidx.annotation.StringRes
 import com.google.gson.Gson
 import kotlinx.coroutines.flow.Flow
 import org.dash.wallet.common.data.ServiceName
+import org.dash.wallet.common.util.CredentialRedactor
 import org.dash.wallet.common.util.ResourceString
 import org.dash.wallet.features.exploredash.R
 import org.dash.wallet.features.exploredash.data.dashspend.ctx.model.GetMerchantResponse
@@ -35,6 +36,7 @@ import org.dash.wallet.features.exploredash.network.authenticator.TokenAuthentic
 import org.dash.wallet.features.exploredash.network.service.ctxspend.CTXSpendApi
 import org.dash.wallet.features.exploredash.ui.dashspend.GiftCardShoppingCart
 import org.dash.wallet.features.exploredash.utils.CTXSpendConfig
+import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -117,8 +119,10 @@ class CTXSpendException(
     val orderId: String?
         get() = giftCardResponse?.id
 
+    /** Logged with the exception, so CTX's error key and text only, never the response body (rule 6.10). */
     override fun toString(): String {
-        return "DashSpend error: $message\n  $giftCardResponse\n  $errorCode: $errorBody"
+        val reason = listOfNotNull(errorKey, errorKeyText).joinToString(": ").ifEmpty { "no error text" }
+        return "DashSpend error: $message\n  $giftCardResponse\n  $errorCode: ${CredentialRedactor.redact(reason)}"
     }
 
     companion object {
@@ -156,6 +160,7 @@ class CTXSpendRepository @Inject constructor(
     private val tokenAuthenticator: TokenAuthenticator
 ) : DashSpendRepository {
     companion object {
+        private val log = LoggerFactory.getLogger(CTXSpendRepository::class.java)
         private val REFRESH_TOKEN_EXPIRATION = TimeUnit.DAYS.toMillis(90)
     }
     private val giftCardMap = hashMapOf<String, GetMerchantResponse>()
@@ -226,6 +231,8 @@ class CTXSpendRepository @Inject constructor(
             cryptoCurrency = cryptoCurrency
         )
 
+        // The order number is what support needs to look the purchase up with CTX.
+        log.info("CTX order {} created: {}", response.id, response.status)
         val status = GiftCardStatus.valueOf(response.status.uppercase())
         // An order that is already over must not reach the payment step
         if (status == GiftCardStatus.REJECTED || status == GiftCardStatus.EXPIRED) {

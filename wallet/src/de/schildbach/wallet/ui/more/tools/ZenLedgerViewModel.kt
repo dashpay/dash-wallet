@@ -119,7 +119,7 @@ class ZenLedgerViewModel @Inject constructor(
                 log.info("zenledger: obtained token successfully")
                 val request = ZenLedgerCreatePortfolioRequest(addresses)
                 val signUpUrl = zenLedgerClient.getSignupUrl(request)
-                log.info("zenledger: obtained signup url successfully: {}", signUpUrl)
+                log.info("zenledger: obtained signup url: {}", signUpUrl != null)
                 signUpUrl
             } else {
                 null
