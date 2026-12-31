@@ -55,13 +55,6 @@ import javax.inject.Inject
 
 interface PlatformBroadcastService {
     /**
-     * [avatarBytes] is the RAW avatar image, when the caller has it. Only the
-     * Kotlin-SDK profile write uses it (it recomputes the avatarHash +
-     * fingerprint Rust-side); the dashj path keeps using the precomputed
-     * digest carried by [dashPayProfile]. Null keeps an avatar-bearing profile
-     * on dashj.
-     */
-    /**
      * Creates the DashPay profile of the wallet's identity or updates it, through the Kotlin SDK
      * only. One attempt. A [dashPayProfile] with a `createdAt` is an update. One without is a
      * profile the wallet has not seen: Platform is asked whether the identity has one, and it is

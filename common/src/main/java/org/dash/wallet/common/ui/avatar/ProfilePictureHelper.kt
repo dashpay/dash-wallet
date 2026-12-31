@@ -55,6 +55,14 @@ class ProfilePictureHelper {
         /** Cap on the blocking raw-avatar fetch in [avatarBytesBlocking]. */
         private const val AVATAR_FETCH_TIMEOUT_SECONDS = 10L
 
+        /**
+         * The largest image [avatarBytesBlocking] reads into memory. A profile picture is a
+         * few hundred kilobytes when the wallet uploaded it and a few megabytes when it is
+         * a photo. Its address is any server's to answer, so the answer is not trusted to
+         * be that small.
+         */
+        const val MAX_AVATAR_IMAGE_BYTES = 10L * 1024 * 1024
+
         fun avatarHashAndFingerprint(context: Context, pictureUrl: Uri, profileAvatarHash: ByteArray?, listener: OnResourceReadyListener? = null) {
             val watch = Stopwatch.createStarted()
             Glide.with(context)
@@ -95,19 +103,36 @@ class ProfilePictureHelper {
          * that shows the picture loads it from.
          *
          * BLOCKING (Glide's future) and bounded by [AVATAR_FETCH_TIMEOUT_SECONDS]
-         * — background threads only. Returns null on any failure/timeout; the
-         * profile write then does not publish the picture.
+         * — background threads only. Returns null on any failure/timeout, and for
+         * a download that is not a usable image ([imageBytesOrNull]); the profile
+         * write then does not publish the picture.
          */
         fun avatarBytesBlocking(context: Context, pictureUrl: Uri): ByteArray? = try {
-            Glide.with(context)
-                .asFile()
-                .load(avatarSourceUri(pictureUrl))
-                .submit()
-                .get(AVATAR_FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .readBytes()
+            imageBytesOrNull(
+                Glide.with(context)
+                    .asFile()
+                    .load(avatarSourceUri(pictureUrl))
+                    .submit()
+                    .get(AVATAR_FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            )
         } catch (e: Exception) {
             log.warn("failed to fetch raw avatar bytes", e)
             null
+        }
+
+        /**
+         * The bytes of the downloaded image [file], or null when it is empty or larger than
+         * [maxBytes]. The size is checked on the file, before any of it is read: a server
+         * can answer a picture's address with a file of any size, and reading that whole
+         * would take the memory from the rest of the wallet.
+         */
+        fun imageBytesOrNull(file: File, maxBytes: Long = MAX_AVATAR_IMAGE_BYTES): ByteArray? {
+            val length = file.length()
+            if (length == 0L || length > maxBytes) {
+                log.warn("the profile picture's download is {} bytes; an image of 1 to {} bytes is read", length, maxBytes)
+                return null
+            }
+            return file.readBytes()
         }
 
         /**

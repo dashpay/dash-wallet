@@ -351,7 +351,9 @@ Several classifications **message-match** SDK error text because the SDK lacks t
   A text or picture passed as null is **kept as published** by an update (the SDK lays the set fields over the
   published document), so an update cannot remove one. A picture goes out only with its image bytes, which the SDK
   computes both digests from: without them the update of a profile that already publishes the same picture URL names
-  no picture, and any other write is not sent (`pictureToWrite`). Sending a contact request: `NotBroadcast` throws
+  no picture, and any other write is not sent (`pictureToWrite`). The image is the download of the picture URL
+  without the crop parameter, read into memory only when it is 1 byte to 10 MB (`ProfilePictureHelper.imageBytesOrNull`);
+  anything else is no image. The worker computes no digests of its own. Sending a contact request: `NotBroadcast` throws
   `ContactRequestNotSentException` (nothing was submitted, sending again is safe), which
   `SendContactRequestWorker` retries up to 5 times, 10 s linear backoff (`retriesFailedSend`: the bind or the
   DashPay key provisioning the failed attempt started usually finishes meanwhile). `Ambiguous` throws the SDK's

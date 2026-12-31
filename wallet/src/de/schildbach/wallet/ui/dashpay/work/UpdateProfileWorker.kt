@@ -52,7 +52,6 @@ import java.security.GeneralSecurityException
 import java.util.*
 import androidx.core.net.toUri
 import de.schildbach.wallet.service.platform.IdentityRepository
-import java.math.BigInteger
 
 @HiltWorker
 class UpdateProfileWorker @AssistedInject constructor(
@@ -151,9 +150,9 @@ class UpdateProfileWorker @AssistedInject constructor(
         // Perform the image upload here
         val avatarUrlToUpload = inputData.getString(KEY_LOCAL_AVATAR_URL_TO_UPLOAD)?:""
         val uploadService = inputData.getString(KEY_UPLOAD_SERVICE)?:""
-        // The RAW avatar image — the Kotlin-SDK profile write recomputes the
+        // The RAW avatar image — the Kotlin-SDK profile write computes the
         // avatarHash + perceptual fingerprint Rust-side from these bytes
-        // instead of taking the precomputed pair below, so without them a
+        // and takes no precomputed pair, so without them a
         // picture is not written (see broadcastUpdatedProfile). When we just
         // uploaded the picture to Drive the local file IS those bytes (no round
         // trip needed); otherwise they are fetched from the avatar URL further down.
@@ -174,39 +173,8 @@ class UpdateProfileWorker @AssistedInject constructor(
             }
         }
 
-        // Recalculate avatarHash if missing but avatarUrl exists
-        val (finalAvatarHash, finalFingerprint) = if (avatarHash == null && avatarUrl.isNotEmpty()) {
-            try {
-                val uri = avatarUrl.toUri()
-                var computedHash: ByteArray? = null
-                var computedFingerprint: BigInteger? = null
-                val countDownLatch = java.util.concurrent.CountDownLatch(1)
-                
-                org.dash.wallet.common.ui.avatar.ProfilePictureHelper.avatarHashAndFingerprint(
-                    applicationContext, uri, null,
-                    object : org.dash.wallet.common.ui.avatar.ProfilePictureHelper.OnResourceReadyListener {
-                        override fun onResourceReady(avatarHash: org.dash.wallet.common.data.TxId?, avatarFingerprint: BigInteger?) {
-                            computedHash = avatarHash?.bytes
-                            computedFingerprint = avatarFingerprint
-                            countDownLatch.countDown()
-                        }
-                    }
-                )
-                
-                // Wait for hash computation (with timeout)
-                if (countDownLatch.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
-                    Pair(computedHash, computedFingerprint?.toByteArray())
-                } else {
-                    log.warn("Timeout waiting for avatar hash computation")
-                    Pair(null, null)
-                }
-            } catch (ex: Exception) {
-                log.error("Failed to compute avatar hash", ex)
-                Pair(null, null)
-            }
-        } else {
-            Pair(avatarHash, avatarFingerprint)
-        }
+        // The digests the edit screen computed travel with the row only, and none is computed
+        // here: the Kotlin SDK computes the published pair itself, from the image (avatarBytes).
 
         // getUniqueUsername() is the first key of the wrapper's usernameStatuses
         // map, which recoverUsernames() keys on the DPNS NORMALIZED label —
@@ -226,8 +194,8 @@ class UpdateProfileWorker @AssistedInject constructor(
                 displayName,
                 publicMessage,
                 avatarUrl,
-                finalAvatarHash,
-                finalFingerprint,
+                avatarHash,
+                avatarFingerprint,
                 createdAt
         )
 
