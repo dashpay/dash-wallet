@@ -19,6 +19,7 @@ package de.schildbach.wallet.ui.dashpay.utils
 import org.dashj.platform.sdk.platform.Names
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.util.Locale
 
 /**
  * Tests for [preferDisplayLabel] — the single rule the wallet uses to keep a
@@ -157,6 +158,28 @@ class UsernameDisplayTest {
         assertEquals(null, ownedRecordPrimary("brimoztest", listOf("br1m0ztest3"), normalize))
         assertEquals(null, ownedRecordPrimary(null, listOf("br1m0ztest3"), normalize))
         assertEquals(null, ownedRecordPrimary("brimoztest", emptyList(), normalize))
+    }
+
+    @Test
+    fun `the wallet's own normalizer folds a label as dashj does`() {
+        assertEquals("w1111am0s10", normalizeDpnsLabel("WilliamOslo"))
+        val labels = listOf(
+            "", "alice", "Alice-42", "b0b", "bob", "BOB", "o0O", "l1Li1I", "Olio", "0110", "HELLO-World-2026",
+            "a-b-c", "xn--caf-dma", "1234567890", "ABCDEFGHIJKLMNOPQRSTUVWXYZ-abcdefghijklmnopqrstuvwxyz"
+        )
+        labels.forEach { assertEquals(it, normalize(it), normalizeDpnsLabel(it)) }
+    }
+
+    @Test
+    fun `a Turkish phone folds a label the same way`() {
+        val default = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            assertEquals("1111", normalizeDpnsLabel("ILil"))
+            assertEquals(normalize("WILLIAM"), normalizeDpnsLabel("WILLIAM"))
+        } finally {
+            Locale.setDefault(default)
+        }
     }
 
     @Test

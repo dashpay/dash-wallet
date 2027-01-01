@@ -27,6 +27,7 @@ import de.schildbach.wallet.service.platform.sdk.SdkUsernameQueries
 import de.schildbach.wallet.service.platform.sdk.boundWalletIdOrNull
 import de.schildbach.wallet.service.platform.sdk.fetchIdentityCreditBalance
 import de.schildbach.wallet.service.platform.sdk.heldIdentityIds
+import de.schildbach.wallet.ui.dashpay.utils.normalizeDpnsLabel
 import de.schildbach.wallet.ui.dashpay.utils.registeredLabel
 import de.schildbach.wallet.ui.more.connections.DashConnectRepository
 import kotlinx.coroutines.async
@@ -38,8 +39,6 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import org.bitcoinj.core.Base58
-import org.dashj.platform.sdk.platform.DomainDocument
-import org.dashj.platform.sdk.platform.Names
 import org.slf4j.LoggerFactory
 import java.math.BigInteger
 import javax.inject.Inject
@@ -132,7 +131,7 @@ class SdkSignWallet @Inject constructor(
         if (!isOwn) return@readOrNull registered.firstOrNull()
         val profile = identities.getLocalUserProfile()?.takeIf { it.userId == identityId }
         val known = listOfNotNull(profile?.username, identities.getUsername()).filter { it.isNotEmpty() }
-        if (known.isEmpty()) registered.firstOrNull() else registeredLabel(known, registered, Names::normalizeString)
+        if (known.isEmpty()) registered.firstOrNull() else registeredLabel(known, registered, ::normalizeDpnsLabel)
     }
 
     override suspend fun people(identityIds: List<String>): Map<String, SignPerson> = coroutineScope {
@@ -159,7 +158,7 @@ class SdkSignWallet @Inject constructor(
 
     /** The names Platform has for [identityId], or null when it did not answer. */
     private suspend fun registeredNames(identityId: String): List<String>? =
-        usernames.getDomainDocumentsByOwnerOrNull(identityId)?.map { DomainDocument(it).label }
+        usernames.getLabelsByOwnerOrNull(identityId)
 
     private suspend fun <T> readOrNull(what: String, read: suspend () -> T?): T? = try {
         read()

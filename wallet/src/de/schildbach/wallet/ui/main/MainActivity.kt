@@ -699,28 +699,31 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         val pending = waitingConnect.take(uri, openedFromUrl) ?: return
         lifecycleScope.launch {
             val enabled = ConnectAvailability.awaitEnabled()
-            fun refuse() {
-                waitingConnect.handOver()
-                Toast.makeText(this@MainActivity, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
-            }
             if (enabled) {
                 // Cancels this coroutine (LifecycleDestroyedException) if destroyed while waiting.
                 lifecycle.withResumed {
                     // Read again: it may have closed while this screen was away.
-                    if (ConnectAvailability.isEnabled) navigateToConnections(pending) else refuse()
+                    if (ConnectAvailability.isEnabled) navigateToConnections(pending) else refuseConnect()
                 }
             } else {
-                refuse()
+                refuseConnect()
             }
         }
+    }
+
+    /** Refuses the waiting DashConnect link aloud: the cutover has not happened yet. */
+    private fun refuseConnect() {
+        waitingConnect.handOver()
+        Toast.makeText(this, R.string.dash_connect_link_not_supported_yet, Toast.LENGTH_LONG).show()
     }
 
     /**
      * Navigates to the Connections screen, or for a `dashpay://sign` request to its own, with a
      * scanned/opened DashConnect URI. On a cold start the nav host is not
-     * ready while handleIntent runs from onCreate, so retry once the view hierarchy is laid out.
-     * [pending] stays saved with this screen's state until the navigation succeeded, so a screen
-     * recreated before the retry still opens it.
+     * ready while handleIntent runs from onCreate, so retry once the view hierarchy is laid out
+     * and the screen is resumed, with the gate read again ([openConnectionsWhenEnabled]).
+     * [pending] stays saved with this screen's state until the navigation succeeded or the retry
+     * gave it up, so a screen recreated before then still handles it.
      */
     private fun navigateToConnections(pending: ConnectLink, isRetry: Boolean = false) {
         try {
@@ -738,8 +741,18 @@ class MainActivity : AbstractBindServiceActivity(), ActivityCompat.OnRequestPerm
         } catch (e: IllegalStateException) {
             waitingConnect.takeBack(pending)
             if (!isRetry) {
-                // Not once this screen is destroyed: the recreated one opens the saved link.
-                window.decorView.post { if (!isDestroyed) navigateToConnections(pending, isRetry = true) }
+                window.decorView.post {
+                    // Not once this screen is destroyed: the recreated one opens the saved link.
+                    lifecycleScope.launch {
+                        lifecycle.withResumed {
+                            if (ConnectAvailability.isEnabled) {
+                                navigateToConnections(pending, isRetry = true)
+                            } else {
+                                refuseConnect()
+                            }
+                        }
+                    }
+                }
             } else {
                 log.warn("could not navigate to connections for DashConnect uri", e)
                 // Given up aloud, so that it does not keep later requests out.
